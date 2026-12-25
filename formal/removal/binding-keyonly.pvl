@@ -1,0 +1,29 @@
+(* Weakened: a vault's move is proven by a MAC under the keyfile key of the
+   epoch it moved from alone, without the document's secret. A keyfile the
+   user picked may be held outside the vault, so its holder proves a move of
+   a vault it never had. *)
+
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: bitstring, m: bitstring) =
+  successorBound(old, e, c, s, m).
+
+letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).
+
+letfun nextKey(old: bitstring, fresh: bitstring) = fresh.
+
+(* A replacement counts only under the recovery key, never the old account
+   key, which a lost device may hold. *)
+letfun replacementAuthority(recovery: spkey, oldIdentity: spkey) = recovery.
+
+(* An enrolment counts only with the device's own signature over its
+   fields (its enrolment request). *)
+letfun deviceSigned(device: spkey, cert: bitstring, deviceSig: bitstring) =
+  verify(device, cert, deviceSig).
+
+(* The move proof under the keyfile key alone. *)
+letfun moveProof(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
+                 e: bitstring, c: bitstring) =
+  kfMac(fromKey, labelMove, moveFields(v, docOf(fromCap), newDoc, e, c)).
+
+letfun moveProven(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
+                  e: bitstring, c: bitstring, tag: bitstring) =
+  (tag = kfMac(fromKey, labelMove, moveFields(v, docOf(fromCap), newDoc, e, c))).

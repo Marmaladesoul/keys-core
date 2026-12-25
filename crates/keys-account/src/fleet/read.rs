@@ -63,6 +63,9 @@
 //!   listed, so one writer's damaged envelope can't hide another's.
 //! - **Secrets made moot aren't kept:** those at an epoch below the vault's,
 //!   which can't open its current document, and those for a removed device.
+//! - **A vault's password is the highest version that opens**
+//!   ([`super::password`]), of those current devices wrote at the vault's
+//!   epoch; those below it aren't kept.
 //!
 //! And the fleet document's successors' ([`super::successor`]):
 //! - **A document's own epoch** is the epoch of the account's successor
@@ -113,18 +116,20 @@ use super::record::{
     DeviceId, DeviceInfo, FleetRecord, Holding, LeftDocument, RecordError, RekeyProof, VaultEpoch,
     VaultId, VaultLook,
 };
-use keys_pairing::vault_seal::{KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MoveKey};
+use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, MoveKey, PasswordKey, VaultFactors};
 use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
+use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
 use super::replacement::{AccountReplacement, ReplacedBy, SealedAccountKeys};
-use super::secrets::{EpochBinding, VaultSecrets};
+use super::secrets::{EpochBinding, EpochChecks, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::enrolment::DeviceEnrolment;
 use crate::statement::{
     DOC_ID_BYTES, FleetKind, Placement, Statement, StatementError, StatementKind,
     UncheckedStatement,
 };
+use crate::ticket::WriteAccess;
 use crate::vault_head::Roster;
 use keys_pairing::fleet_key::SUCCESSOR_CHECK_BYTES;
 
@@ -207,9 +212,8 @@ pub struct FleetVault {
     pub epoch: u64,
     /// The document the vault syncs through at that epoch.
     pub doc_id: [u8; DOC_ID_BYTES],
-    /// The account's commitment to the epoch's keyfile key
-    /// ([`VaultEpoch::commits_to`]).
-    pub keyfile_commitment: [u8; KEYFILE_COMMITMENT_BYTES],
+    /// What the epoch's keys must match, as the account signed it.
+    pub checks: EpochChecks,
     /// The proofs of the move to that document from each of the last ones it
     /// left, the latest first, as the epoch carries them; none for the
     /// vault's first epoch.
@@ -238,6 +242,10 @@ pub struct FleetVault {
     /// current device has said ([`super::SwitchIntent`]): the latest intent for
     /// it, with its writer, in ascending order of device id.
     pub switches: Vec<DeviceSwitch>,
+    /// The vault's password at its current epoch, as current devices wrote
+    /// it, each with its writer, in ascending order of device id. Any device
+    /// can write one that doesn't open: [`Self::open_password`] picks.
+    pub passwords: Vec<(DeviceId, VaultPassword)>,
 }
 
 /// A vault a read's entries name without its epoch record.
@@ -253,13 +261,20 @@ pub struct UnindexedVault {
 }
 
 /// A vault's secrets for one device at its current epoch, opened from one
-/// record ([`FleetVault::open_secrets`]). No `Debug`: both are secret.
+/// record ([`FleetVault::open_secrets`]). No `Debug`: all of it is secret.
 pub struct OpenedSecrets {
     /// The vault document's ticket, giving write access to the epoch's
     /// document.
     pub ticket: Zeroizing<Vec<u8>>,
-    /// The vault's keyfile key.
-    pub keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
+    /// The vault's keyfile key, and the key its password is sealed under.
+    pub factors: VaultFactors,
+}
+
+/// A vault's current password, opened from its record
+/// ([`FleetVault::open_password`]). No `Debug`: it is secret.
+pub struct OpenedPassword {
+    pub password: Zeroizing<Vec<u8>>,
+    pub version: PasswordVersion,
 }
 
 /// Why a vault's keyfile key isn't taken for a device.
@@ -280,46 +295,73 @@ impl FleetVault {
         self.moved_from.iter().any(|proof| proof.claims_from(doc))
     }
 
-    /// Whether the vault moved off `doc` to its epoch's document on the word
-    /// of somebody a holder of `held_key` gave its move key: the epoch names
-    /// `doc` among the documents it left, and one of its proofs is made
-    /// under `held_key`'s move key ([`RekeyProof::proves`]). What a device
-    /// syncing on `doc`, its copy under `held_key`, must see before acting
-    /// on a move.
+    /// Whether the vault moved to its epoch's document from `held`, the
+    /// document whose write access is given and whose epoch's keyfile key is
+    /// `held_key`, on the word of somebody a holder there gave its move key:
+    /// the epoch's proof from that document is made under that move key
+    /// ([`RekeyProof::proves`]). What a device syncing on `held`, its copy
+    /// under `held_key`, must see before acting on a move.
     ///
-    /// That proof is usually the one from `doc`. It is another's where the
-    /// device had already changed its copy to a re-key's keyfile, and the
-    /// vault was re-keyed again before it joined that re-key's document:
-    /// `held_key` is then that document's. The key is what decides, as a key
-    /// belongs to one document.
+    /// Both belong to one document, so a device that has already changed its
+    /// copy to a re-key's keyfile, but not joined that re-key's document yet,
+    /// proves a later move with the keyfile it changed from, which its client
+    /// keeps until the document is joined.
     #[must_use]
-    pub fn move_proven_from(
-        &self,
-        doc: &[u8; DOC_ID_BYTES],
-        held_key: &[u8; KEYFILE_KEY_BYTES],
-    ) -> bool {
-        let move_key = MoveKey::of(held_key);
-        self.claims_moved_from(doc)
-            && self
-                .moved_from
-                .iter()
-                .any(|proof| self.proven_by(proof, &move_key))
+    pub fn move_proven_from(&self, held: &WriteAccess, held_key: &[u8; KEYFILE_KEY_BYTES]) -> bool {
+        let move_key = MoveKey::of(held_key, &held.secret);
+        self.moved_from
+            .iter()
+            .any(|proof| proof.claims_from(&held.doc_id) && self.proven_by(proof, &move_key))
     }
 
     /// Whether `proof` proves the vault's move to its epoch's document under
     /// `move_key`.
     fn proven_by(&self, proof: &RekeyProof, move_key: &MoveKey) -> bool {
-        proof.proves(
-            move_key,
-            &self.vault_id,
-            &self.doc_id,
-            self.epoch,
-            &self.keyfile_commitment,
-        )
+        proof.proves(move_key, &self.binding(), &self.checks)
+    }
+
+    /// The vault's current password: of the records that open under the
+    /// epoch's password key, `key`, the one of the highest version. `None` if
+    /// none opens: they may not have reached this reader yet.
+    #[must_use]
+    pub fn open_password(&self, key: &PasswordKey) -> Option<OpenedPassword> {
+        self.passwords
+            .iter()
+            .filter_map(|(writer, record)| {
+                Some(OpenedPassword {
+                    password: record.open(writer, key)?,
+                    version: record.version(),
+                })
+            })
+            .max_by_key(|opened| opened.version)
+    }
+
+    /// Whether `writer`'s own word has the password's version `version`, and
+    /// it opens under the epoch's password key, `key`.
+    pub(super) fn has_password_of(
+        &self,
+        writer: &DeviceId,
+        key: &PasswordKey,
+        version: PasswordVersion,
+    ) -> bool {
+        self.passwords
+            .iter()
+            .filter(|(by, _)| by == writer)
+            .any(|(by, record)| record.version() == version && record.open(by, key).is_some())
+    }
+
+    /// The slot `writer`'s password record at the vault's epoch is in, if it
+    /// has one there.
+    pub(super) fn password_slot_of(&self, writer: &DeviceId) -> Option<PasswordSlot> {
+        self.passwords
+            .iter()
+            .find(|(by, _)| by == writer)
+            .map(|(_, record)| record.slot())
     }
 
     /// The secrets `device` sealed itself at the vault's epoch, if it did.
-    pub(super) fn sealed_by_itself(&self, device: &DeviceId) -> Option<&VaultSecrets> {
+    #[must_use]
+    pub fn sealed_by_itself(&self, device: &DeviceId) -> Option<&VaultSecrets> {
         let member = self.members.iter().find(|m| m.device_id == *device)?;
         let own = member.sealed.iter().find(|(sealer, _)| sealer == device);
         own.map(|(_, secrets)| secrets)
@@ -366,8 +408,7 @@ impl FleetVault {
     /// vault's current epoch.
     #[must_use]
     pub fn commits_to(&self, keyfile_key: &[u8; KEYFILE_KEY_BYTES]) -> bool {
-        self.binding()
-            .commits_to(keyfile_key, &self.keyfile_commitment)
+        self.binding().commits_to(keyfile_key, &self.checks)
     }
 
     /// Whether `device` may hold this vault's secrets: it is one of the
@@ -450,7 +491,7 @@ impl FleetVault {
     /// The vault document's ticket for this device, `me`, at the vault's
     /// current epoch: the first that opens, from any of its sealers (in
     /// `devices`, the current devices), and gives write access to the
-    /// epoch's document, as `write_document` reads a ticket (the document it
+    /// epoch's document, as `write_access` reads a ticket (the document it
     /// gives write access to, if any). Any current device can seal a ticket
     /// that opens, so only one for the document the account signed for this
     /// epoch is taken; two sealers' tickets for it may differ in the peers
@@ -461,12 +502,12 @@ impl FleetVault {
         &self,
         devices: &[FleetDevice],
         me: &DeviceSyncKeys,
-        write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+        write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
     ) -> Option<Zeroizing<Vec<u8>>> {
         let binding = self.binding();
         self.sealed_for(devices, me.device_id())
             .filter_map(|(sealer, secrets)| secrets.open_ticket(me, sealer, &binding))
-            .find(|ticket| write_document(ticket) == Some(self.doc_id))
+            .find(|ticket| self.access(ticket, &write_access).is_some())
     }
 
     /// The vault's keyfile key for this device, `me` with vault key
@@ -490,17 +531,18 @@ impl FleetVault {
         let binding = self.binding();
         self.sealed_for(devices, *me)
             .find_map(|(sealer, secrets)| {
-                secrets.open_keyfile_key(me, my_key, sealer, &binding, &self.keyfile_commitment)
+                secrets.open_keyfile_key(me, my_key, sealer, &binding, &self.checks)
             })
             .ok_or(KeyfileKeyRefused::NothingOpens)
     }
 
-    /// The vault document's ticket and the vault's keyfile key for this
-    /// device, `me` with vault key `my_key`, at the vault's current epoch,
-    /// both opened from one record. Only a record whose ticket gives write
-    /// access to the epoch's document (as `write_document` reads a ticket)
-    /// and whose key the account committed to for the epoch counts; a key
-    /// that doesn't match is dropped ([`Self::open_keyfile_key`]).
+    /// The vault document's ticket and the vault's factors for this device,
+    /// `me` with vault key `my_key`, at the vault's current epoch, all opened
+    /// from one record. Only a record whose ticket gives write access to the
+    /// epoch's document (as `write_access` reads a ticket) and whose factors
+    /// are the ones a holder of the vault made the epoch with counts
+    /// ([`EpochBinding::made_with`]); any other is dropped, its keyfile key
+    /// with it.
     ///
     /// # Errors
     ///
@@ -511,9 +553,9 @@ impl FleetVault {
         devices: &[FleetDevice],
         me: &DeviceSyncKeys,
         my_key: &DeviceVaultKey,
-        write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+        write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
     ) -> Result<OpenedSecrets, KeyfileKeyRefused> {
-        self.opened_by_sealer(devices, me, my_key, write_document)
+        self.opened_by_sealer(devices, me, my_key, write_access)
             .next()
             .map(|(_, opened)| opened)
             .ok_or(KeyfileKeyRefused::NothingOpens)
@@ -526,28 +568,60 @@ impl FleetVault {
         devices: &'a [FleetDevice],
         me: &'a DeviceSyncKeys,
         my_key: &'a DeviceVaultKey,
-        write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]> + 'a,
+        write_access: impl Fn(&[u8]) -> Option<WriteAccess> + 'a,
     ) -> impl Iterator<Item = (DeviceId, OpenedSecrets)> + 'a {
         let binding = self.binding();
         let me_id = me.device_id();
         self.sealed_for(devices, me_id)
             .filter_map(move |(sealer, secrets)| {
-                let ticket = secrets
-                    .open_ticket(me, sealer, &binding)
-                    .filter(|ticket| write_document(ticket) == Some(self.doc_id))?;
-                let keyfile_key = secrets.open_keyfile_key(
+                let ticket = secrets.open_ticket(me, sealer, &binding)?;
+                let access = self.access(&ticket, &write_access)?;
+                let factors = secrets.open_factors(
                     &me_id,
                     my_key,
                     sealer,
                     &binding,
-                    &self.keyfile_commitment,
+                    &self.checks,
+                    &access.secret,
                 )?;
-                let opened = OpenedSecrets {
-                    ticket,
-                    keyfile_key,
-                };
-                Some((*sealer, opened))
+                Some((*sealer, OpenedSecrets { ticket, factors }))
             })
+    }
+
+    /// The factors sealed for this device, `me` with vault key `my_key`, by
+    /// each of `devices` whose record opens to the ones the epoch was made
+    /// with, as a device that holds the vault (`access`, to its document)
+    /// opens them.
+    pub(super) fn factors_by_sealer<'a>(
+        &'a self,
+        devices: &'a [FleetDevice],
+        me: DeviceId,
+        my_key: &'a DeviceVaultKey,
+        access: &'a WriteAccess,
+    ) -> impl Iterator<Item = (DeviceId, VaultFactors)> + 'a {
+        let binding = self.binding();
+        self.sealed_for(devices, me)
+            .filter_map(move |(sealer, secrets)| {
+                let factors = secrets.open_factors(
+                    &me,
+                    my_key,
+                    sealer,
+                    &binding,
+                    &self.checks,
+                    &access.secret,
+                )?;
+                Some((*sealer, factors))
+            })
+    }
+
+    /// What `ticket` gives, as `write_access` reads it, if it writes to the
+    /// epoch's document.
+    pub(super) fn access(
+        &self,
+        ticket: &[u8],
+        write_access: &impl Fn(&[u8]) -> Option<WriteAccess>,
+    ) -> Option<WriteAccess> {
+        write_access(ticket).filter(|access| access.doc_id == self.doc_id)
     }
 
     /// Each current sealer and its record for `member`.
@@ -604,6 +678,17 @@ impl FleetVault {
         self.holdings
             .iter()
             .any(|(holder, holding)| holder == device && !holding.released)
+    }
+
+    /// Whether `device` has ever had the vault, by its own word: it says it
+    /// holds it, or let it go, at any epoch, or sealed itself its secrets at
+    /// the current one. What others sealed it says nothing of that. Its
+    /// holding is in a new fleet document because the device carries it over
+    /// as it follows ([`super::carry_over`]).
+    #[must_use]
+    pub fn had_by(&self, device: &DeviceId) -> bool {
+        self.sealed_by_itself(device).is_some()
+            || self.holdings.iter().any(|(holder, _)| holder == device)
     }
 }
 
@@ -910,7 +995,7 @@ impl FleetView {
     /// The account's new fleet document for this device, `me`, which has
     /// accepted fleet epochs up to `accepted_epoch`: from the first of its
     /// successor secrets (from current devices) that opens to a key and a
-    /// write ticket, as `write_document` reads a ticket (the document it
+    /// write ticket, as `write_access` reads a ticket (the document it
     /// gives write access to, if any), that the successor names together.
     ///
     /// # Errors
@@ -922,7 +1007,7 @@ impl FleetView {
         &self,
         accepted_epoch: u64,
         me: &DeviceSyncKeys,
-        write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+        write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
     ) -> Result<FollowedSuccessor, SuccessorRefused> {
         let successor = self
             .successor
@@ -948,7 +1033,7 @@ impl FleetView {
                         .then_some(*sealer)?,
                 };
                 let (key, ticket) = secrets.open(&self.doc_id, successor, me, &sealer)?;
-                let doc_id = write_document(&ticket)?;
+                let doc_id = write_access(&ticket)?.doc_id;
                 successor.names(&key, &doc_id).then_some(FollowedSuccessor {
                     epoch: successor.epoch(),
                     doc_id,
@@ -2004,7 +2089,7 @@ fn view(
                 vault_id: id,
                 epoch: epoch.epoch(),
                 doc_id: epoch.doc_id(),
-                keyfile_commitment: epoch.keyfile_commitment(),
+                checks: epoch.checks(),
                 moved_from: epoch.moved_from().to_vec(),
                 look: latest(kept.iter().filter_map(|o| match &o.record {
                     FleetRecord::VaultLook(look) if look.vault_id == id => Some((o, look.clone())),
@@ -2015,6 +2100,7 @@ fn view(
                 sealed_ahead: sealed_ahead(kept, &roster_devices, &id, epoch.epoch()),
                 carried: carried(kept, &roster_devices, &EpochBinding::from(&epoch)),
                 switches: switches(kept, &roster_devices, &id),
+                passwords: passwords(kept, &epoch.binding()),
             }
         })
         .collect();
@@ -2124,9 +2210,9 @@ impl Moot {
 
     /// Whether a record is moot: a settled Person's invite, or anything of a
     /// removed one (see [`MootPeople::makes_moot`]), a vault's secrets below its epoch or for
-    /// a removed device, a removed device's successor secrets (unless a recovery-signed
+    /// a removed device, a vault's password below its epoch, a removed device's successor secrets (unless a recovery-signed
     /// replacement here names it) or sealed account keys, or a vault's carried members below
-    /// its epoch. Secrets and carried members above
+    /// its epoch. Secrets, passwords and carried members above
     /// the epoch this reader has are kept: the epoch's record may not have
     /// reached it yet.
     fn makes_moot(&self, record: &FleetRecord) -> bool {
@@ -2138,6 +2224,10 @@ impl Moot {
                         .get(&secrets.vault_id())
                         .is_some_and(|epoch| secrets.epoch() < *epoch)
             }
+            FleetRecord::VaultPassword(password) => self
+                .epochs
+                .get(&password.vault_id())
+                .is_some_and(|epoch| password.epoch() < *epoch),
             FleetRecord::SuccessorSecrets(secrets) => {
                 self.removed.contains(&secrets.member())
                     && !self
@@ -2183,6 +2273,22 @@ fn members(
             VaultMember { device_id, sealed }
         })
         .collect()
+}
+
+/// The password records of the vault at `epoch`, from what is kept (each a
+/// current device's own), by writer. A writer has two at most, one a slot.
+fn passwords(kept: &[Opened], epoch: &EpochBinding) -> Vec<(DeviceId, VaultPassword)> {
+    let mut passwords: Vec<_> = kept
+        .iter()
+        .filter_map(|o| match &o.record {
+            FleetRecord::VaultPassword(password) if password.is_at(epoch) => {
+                Some((o.signer, (**password).clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    passwords.sort_by_key(|(writer, _)| *writer);
+    passwords
 }
 
 /// The current devices some current device sealed vault `vault_id`'s

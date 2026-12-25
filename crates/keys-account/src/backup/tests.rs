@@ -720,8 +720,11 @@ fn indexed(id: u8, epoch: u64) -> crate::fleet::FleetVault {
         vault_id: [id; VAULT_ID_BYTES],
         epoch,
         doc_id: NEW_DOC,
-        // A backup never looks at the commitment.
-        keyfile_commitment: [0; 32],
+        // A backup never looks at the checks.
+        checks: crate::fleet::EpochChecks {
+            keyfile_commitment: [0; 32],
+            holder_proof: [0; 32],
+        },
         moved_from: Vec::new(),
         look: None,
         holdings: Vec::new(),
@@ -729,6 +732,7 @@ fn indexed(id: u8, epoch: u64) -> crate::fleet::FleetVault {
         sealed_ahead: Vec::new(),
         carried: Vec::new(),
         switches: Vec::new(),
+        passwords: Vec::new(),
     }
 }
 

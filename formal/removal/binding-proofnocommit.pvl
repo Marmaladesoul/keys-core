@@ -22,8 +22,8 @@ letfun deviceSigned(device: spkey, cert: bitstring, deviceSig: bitstring) =
 (* The move proof without the commitment. *)
 letfun moveProof(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
                  e: bitstring, c: bitstring) =
-  kfMac(fromKey, labelMove, moveFieldsBare(v, docOf(fromCap), newDoc, e)).
+  kfTag(moveKey(fromKey, fromCap), moveFieldsBare(v, docOf(fromCap), newDoc, e)).
 
-letfun moveProven(fromKey: bitstring, fromDoc: bitstring, v: bitstring, newDoc: bitstring,
+letfun moveProven(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
                   e: bitstring, c: bitstring, tag: bitstring) =
-  (tag = kfMac(fromKey, labelMove, moveFieldsBare(v, fromDoc, newDoc, e))).
+  (tag = kfTag(moveKey(fromKey, fromCap), moveFieldsBare(v, docOf(fromCap), newDoc, e))).

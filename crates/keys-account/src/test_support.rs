@@ -1,18 +1,21 @@
 //! What the tests of several modules share: the fixed keys their known
 //! answers are computed from, and small helpers.
 
+use std::sync::LazyLock;
+
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
-use keys_pairing::vault_seal::{
-    EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, keyfile_commitment,
-};
+use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, MoveKey, PasswordKey, VaultFactors};
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, RecoverySecret};
+use zeroize::Zeroizing;
 
 use crate::backup::BackupKeyRecord;
 use crate::fleet::{
-    AccountReplacement, CodeAuthority, LeftDocument, MovedFrom, RekeyProof, ReplacementSigner,
-    VaultEpoch, VaultId,
+    AccountReplacement, CodeAuthority, DeviceId, EpochBinding, EpochChecks, HeldSecrets,
+    LeftDocument, MovedFrom, RekeyProof, ReplacementSigner, SealSecretsError, VaultEpoch, VaultId,
+    VaultSecrets,
 };
 use crate::statement::DOC_ID_BYTES;
+use crate::ticket::WriteAccess;
 use crate::{DeviceEnrolment, EnrolmentRequest};
 
 /// The stored forms' format version: 4, whose signing keys are composite
@@ -84,6 +87,79 @@ pub(crate) fn unhex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// The master password of the tests' vaults.
+pub(crate) const PASSWORD: &[u8] = b"correct horse battery staple";
+
+/// The password key of the tests' epochs that don't mint their own.
+pub(crate) static PASSWORD_KEY: LazyLock<PasswordKey> =
+    LazyLock::new(|| PasswordKey::mint().expect("rng"));
+
+/// `keyfile_key` beside [`PASSWORD_KEY`].
+pub(crate) fn factors(keyfile_key: &[u8; KEYFILE_KEY_BYTES]) -> VaultFactors {
+    VaultFactors {
+        keyfile_key: Zeroizing::new(*keyfile_key),
+        password_key: PASSWORD_KEY.clone(),
+    }
+}
+
+/// What the write ticket of the stand-in document `doc` gives.
+pub(crate) fn access(doc: &[u8; DOC_ID_BYTES]) -> WriteAccess {
+    WriteAccess {
+        doc_id: *doc,
+        secret: Zeroizing::new(doc.map(|byte| !byte)),
+    }
+}
+
+/// `account`'s epoch `epoch` of `vault_id` on the stand-in document `doc`,
+/// under [`factors`]`(keyfile_key)`, moved from `moved_from`.
+pub(crate) fn sign_epoch(
+    account: &AccountKeys,
+    vault_id: &VaultId,
+    doc: &[u8; DOC_ID_BYTES],
+    epoch: u64,
+    keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+    moved_from: &[LeftDocument],
+) -> VaultEpoch {
+    let (access, factors) = (access(doc), factors(keyfile_key));
+    VaultEpoch::sign(account, vault_id, &access, epoch, &factors, moved_from)
+}
+
+/// What the account signs of [`factors`]`(keyfile_key)` in epoch `epoch` of
+/// `vault_id` on the stand-in document `doc`.
+pub(crate) fn checks(
+    keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+    vault_id: &VaultId,
+    doc: &[u8; DOC_ID_BYTES],
+    epoch: u64,
+) -> EpochChecks {
+    let at = EpochBinding {
+        vault_id: *vault_id,
+        doc_id: *doc,
+        epoch,
+    };
+    at.checks(&factors(keyfile_key), &access(doc).secret)
+}
+
+/// `epoch`'s secrets with [`factors`]`(keyfile_key)`, sealed by `sealer` for
+/// `member`.
+pub(crate) fn seal_secrets(
+    sealer: &DeviceId,
+    epoch: &EpochBinding,
+    checks: &EpochChecks,
+    member: &DeviceEnrolment,
+    ticket: &[u8],
+    keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+    move_keys: &[MoveKey],
+) -> Result<VaultSecrets, SealSecretsError> {
+    let held = HeldSecrets {
+        ticket,
+        doc_secret: &access(&epoch.doc_id).secret,
+        factors: &factors(keyfile_key),
+        move_keys,
+    };
+    VaultSecrets::seal(sealer, epoch, checks, member, &held)
+}
+
 /// The move proof an epoch carries when `vault_id` moves from `from_doc`
 /// (whose epoch's keyfile key is `from_key`) to `new_doc` at `new_epoch`
 /// under `new_key`. It depends on no account key, so any account signs it.
@@ -95,16 +171,8 @@ pub(crate) fn rekey_proof(
     new_epoch: u64,
     new_key: &[u8; KEYFILE_KEY_BYTES],
 ) -> RekeyProof {
-    let from = left(from_doc, from_key);
-    VaultEpoch::sign(
-        &kat_account(),
-        vault_id,
-        new_doc,
-        new_epoch,
-        new_key,
-        &[from],
-    )
-    .moved_from()[0]
+    let from = [left(from_doc, from_key)];
+    sign_epoch(&kat_account(), vault_id, new_doc, new_epoch, new_key, &from).moved_from()[0]
 }
 
 /// The document `doc` as one a vault left, whose epoch's keyfile key is
@@ -114,26 +182,9 @@ pub(crate) fn left(
     keyfile_key: &[u8; KEYFILE_KEY_BYTES],
 ) -> LeftDocument {
     LeftDocument::from(&MovedFrom {
-        doc_id: *doc,
+        access: &access(doc),
         keyfile_key,
     })
-}
-
-/// The commitment an epoch at `new_epoch` on `new_doc` makes to `key`.
-pub(crate) fn commitment(
-    key: &[u8; KEYFILE_KEY_BYTES],
-    vault_id: &VaultId,
-    new_doc: &[u8; DOC_ID_BYTES],
-    new_epoch: u64,
-) -> [u8; KEYFILE_COMMITMENT_BYTES] {
-    keyfile_commitment(
-        key,
-        &EpochPlace {
-            vault_id,
-            epoch: new_epoch,
-            doc_id: new_doc,
-        },
-    )
 }
 
 /// The backup generation a replacement the code signs raises an account

@@ -28,12 +28,13 @@ use keys_pairing::{AccountKeys, DeviceVaultKey};
 
 use super::index::is_current;
 use super::intent::SwitchIntent;
+use super::password::PasswordSlot;
 use super::read::FleetView;
 use super::record::{DeviceId, FleetRecord, LeftDocument};
 use super::removal::{RekeyedVault, moved_epoch, next_epoch};
 use super::secrets::SealSecretsError;
 use crate::DeviceEnrolment;
-use crate::statement::DOC_ID_BYTES;
+use crate::ticket::WriteAccess;
 
 /// Why a vault can't be re-keyed as asked. Nothing is planned.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -53,6 +54,10 @@ pub enum VaultRekeyRefused {
     /// committed to for the vault's current epoch.
     #[error("the vault's keyfile key isn't the one the account committed to")]
     KeyfileDiffers,
+    /// The master password given isn't the vault's current one in the
+    /// account.
+    #[error("the vault's password isn't the account's current one")]
+    PasswordDiffers,
     /// This device isn't among the members chosen: whoever re-keys a vault
     /// stays a member of it.
     #[error("this device isn't among the members chosen")]
@@ -81,17 +86,17 @@ pub enum VaultRekeyRefused {
 /// `vault_key`), as read in `view`, in the order to write them: a switch
 /// intent for each member whose latest one says it shouldn't sync the vault,
 /// or it would never be offered what it is sealed; the vault's secrets at its
-/// next epoch sealed to each member, this device's own after the others';
-/// and last the epoch, signed by `account`, which is what moves the vault.
+/// next epoch sealed to each member, this device's own after the others'; its
+/// password there; and last the epoch, signed by `account`, which is what
+/// moves the vault.
 ///
-/// `vault.keyfile_key` must be newly minted for each call
-/// ([`keys_pairing::vault_seal::mint_keyfile_key`]), a call repeated after a
-/// failure included. A key used before may be held by a device this re-key
+/// `vault.factors` must be newly minted for each call
+/// ([`keys_pairing::vault_seal::VaultFactors::mint`]), a call repeated after a
+/// failure included. One used before may be held by a device this re-key
 /// leaves out: one left out since, or one sealed it by the call that failed.
 /// Nothing here can tell.
 ///
-/// `write_document` reads a ticket: the document it gives write access to,
-/// if any.
+/// `write_access` reads a ticket: what it gives, if it is a write ticket.
 ///
 /// Cut short before the epoch is in, nothing has moved, and asking again
 /// plans another new document above it. A device's seals to one member share
@@ -99,7 +104,10 @@ pub enum VaultRekeyRefused {
 /// gone, and with it the move keys of the documents the vault left before
 /// (unless another device sealed it them): the next re-key then proves its
 /// move from the vault's present document alone. The epoch is written
-/// straight after for that reason. In the same way a member that hasn't
+/// straight after for that reason. The present password's record isn't, being in
+/// this device's other slot, but its key goes with the seal: unless another
+/// device sealed it that, this device is no member at the present epoch until
+/// the re-key is asked again. In the same way a member that hasn't
 /// taken up the present epoch yet, and was sealed it by this device alone,
 /// has nothing for it until the re-key is asked again. Once the epoch is in, the re-key is done: this
 /// device takes it up as every member does, from the secrets sealed to it,
@@ -113,7 +121,7 @@ pub fn plan_vault_rekey(
     me: &DeviceEnrolment,
     vault_key: &DeviceVaultKey,
     vault: &RekeyedVault<'_>,
-    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<Vec<FleetRecord>, VaultRekeyRefused> {
     if DeviceEnrolment::open(&me.to_bytes(), &account.identity_public_key()).is_err() {
         return Err(VaultRekeyRefused::NotTheAccount);
@@ -125,18 +133,26 @@ pub fn plan_vault_rekey(
     let current = view
         .vaults
         .iter()
-        .find(|v| v.vault_id == vault.vault_id && v.doc_id == vault.from.doc_id)
+        .find(|v| v.vault_id == vault.vault_id && v.doc_id == vault.from.access.doc_id)
         .ok_or(VaultRekeyRefused::NotIndexedHere)?;
     if !current.commits_to(vault.from.keyfile_key) {
         return Err(VaultRekeyRefused::KeyfileDiffers);
     }
-    if vault.doc_id == current.doc_id
-        || current.claims_moved_from(&vault.doc_id)
-        || write_document(vault.ticket) != Some(vault.doc_id)
+    // Where no record opens, there is nothing to check the password against.
+    if current
+        .factors_by_sealer(&view.devices, me_id, vault_key, vault.from.access)
+        .next()
+        .and_then(|(_, factors)| current.open_password(&factors.password_key))
+        .is_some_and(|password| *password.password != *vault.password)
     {
-        return Err(VaultRekeyRefused::NotANewDocument);
+        return Err(VaultRekeyRefused::PasswordDiffers);
     }
-    if vault.keyfile_key == vault.from.keyfile_key {
+    let access = write_access(vault.ticket)
+        .filter(|access| access.doc_id == vault.doc_id)
+        .filter(|access| access.doc_id != current.doc_id)
+        .filter(|access| !current.claims_moved_from(&access.doc_id))
+        .ok_or(VaultRekeyRefused::NotANewDocument)?;
+    if *vault.factors.keyfile_key == *vault.from.keyfile_key {
         return Err(VaultRekeyRefused::SameKeyfile);
     }
     if !vault.members.contains(&me_id) {
@@ -157,7 +173,10 @@ pub fn plan_vault_rekey(
     let mut left = vec![LeftDocument::from(&vault.from)];
     left.extend(current.left_documents(&view.devices, &me_id, vault_key));
     left.truncate(super::MAX_MOVE_PROOFS);
-    let (epoch, secrets) = moved_epoch(account, &me_id, vault, next, &left, &members)?;
+    let slot = current
+        .password_slot_of(&me_id)
+        .map_or(PasswordSlot::A, PasswordSlot::other);
+    let moved = moved_epoch(account, &me_id, vault, &access, next, &left, &members, slot)?;
     let switched_on = vault
         .members
         .iter()
@@ -169,5 +188,5 @@ pub fn plan_vault_rekey(
                 on: true,
             })
         });
-    Ok(switched_on.chain(secrets).chain([epoch]).collect())
+    Ok(switched_on.chain(moved).collect())
 }

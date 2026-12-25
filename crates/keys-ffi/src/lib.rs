@@ -83,8 +83,8 @@ pub use fleet::{
     FleetDeviceInfo, FleetDeviceRecord, FleetEntryRecord, FleetHoldingRecord, FleetKey,
     FleetMemberState, FleetReadResult, FleetRecordInput, FleetRefusal, FleetRefusalRecord,
     FleetReplacement, FleetReplacementAuthority, FleetSettingRecord, FleetSwitch, FleetVaultLook,
-    FleetVaultMember, FleetVaultRecord, PeerHead, SealedFleetEntry, fleet_entry_max_bytes,
-    fleet_entry_to_fetch, fleet_last_seen_due, read_fleet,
+    FleetVaultMember, FleetVaultRecord, PeerHead, SealedFleetEntry, SignedVaultEpoch,
+    fleet_entry_max_bytes, fleet_entry_to_fetch, fleet_last_seen_due, read_fleet,
 };
 pub use identity::{VaultIdentityVerdict, verify_vault_identity};
 pub use kdf::{
@@ -123,8 +123,8 @@ pub use people::{
 };
 pub use protector::{VaultFieldProtector, VaultProtectorError};
 pub use removal::{
-    FleetCarryOver, FleetReadCompleteness, FleetRemovalPlan, FleetRemovalRace, FleetSuccession,
-    FleetUnindexedVault, FollowedFleet, HeldVaultInput, RekeyedVaultInput, SealedFleetBatch,
+    FleetReadCompleteness, FleetRemovalPlan, FleetRemovalRace, FleetSuccession,
+    FleetUnindexedVault, FollowedFleet, RekeyedVaultInput, SealedFleetBatch,
 };
 pub use save_owed::{SaveOwedError, SaveOwedOutcome, SavedState};
 pub use sync_account::{
@@ -143,10 +143,10 @@ pub use sync_service::{
     SyncActivity, SyncActivityKind, SyncDirs, SyncFileProblem, SyncIdKind, SyncIdentityError,
     SyncIdentityStore, SyncIngestOutcome, SyncMergeFailure, SyncMergeStatus, SyncNodePhase,
     SyncNodeProblem, SyncNodeStatus, SyncNudge, SyncPeerKdfChange, SyncPeerPresence, SyncPhase,
-    SyncProblem, SyncPublishStatus, SyncRefusalKind, SyncRemoval, SyncService, SyncStatusObserver,
-    SyncTransportFailure, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
-    SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
-    SyncWaitReason, VaultSyncStatus,
+    SyncProblem, SyncPublishStatus, SyncRefusalKind, SyncRemoval, SyncSealedFactors, SyncService,
+    SyncStatusObserver, SyncTransportFailure, SyncVaultFileError, SyncVaultFileSnapshot,
+    SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
+    SyncVerbError, SyncWaitReason, VaultSyncStatus,
 };
 pub use sync_succession::{SyncFleetMove, SyncRekeyedVault, SyncRemovalRefused};
 pub use sync_switch::{
@@ -160,7 +160,7 @@ pub use totp::{
     totp_seconds_remaining,
 };
 pub use vault_create::{create_vault, create_vault_deterministic};
-pub use vault_secrets::FleetVaultSecrets;
+pub use vault_secrets::{FleetVaultSecrets, max_vault_password_bytes};
 
 uniffi::setup_scaffolding!();
 

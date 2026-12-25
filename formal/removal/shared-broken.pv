@@ -1,0 +1,12 @@
+(* shared-authenticity.pv with the classical break in the attacker's hands
+   from the start. Expected to fail, all three: the break gives the old
+   document's secret from its id, and the attacker has the keyfile, so it
+   has all a holder has. A vault is past this at its first re-key, which
+   makes a keyfile nobody outside it holds (rekey-broken.pv). *)
+
+query d: bitstring, e: bitstring, k: bitstring, k2: bitstring;
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k2));
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k));
+  event(Joined(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k)).
+
+process ClassicalBroken | SharedKeyfileWorld

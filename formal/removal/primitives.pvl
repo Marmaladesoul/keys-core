@@ -86,23 +86,28 @@ fun hash(bitstring): bitstring.
 
 (* HMAC-SHA256(HKDF-SHA256(keyfile key, label), lv_cat(fields))
    (keys-pairing vault_seal): a perfect MAC under a key derived from the
-   keyfile key for each use, so neither stands for the other. The one
-   derived for moves, the move key, is also carried on its own, so the two
-   steps are apart: it gives neither the keyfile key nor the other. *)
+   keyfile key for each use, so neither stands for the other. The one for
+   moves, the move key, derives from the document's secret as well, and is
+   also carried on its own, so the two steps are apart: it gives neither
+   secret, nor the other key. *)
 fun labelled(bitstring, bitstring): bitstring.
 fun kfTag(bitstring, bitstring): bitstring.
 const labelCommit: bitstring.
 const labelMove: bitstring.
 letfun kfMac(k: bitstring, label: bitstring, fields: bitstring) =
   kfTag(labelled(k, label), fields).
-letfun moveKey(k: bitstring) = labelled(k, labelMove).
+fun both(bitstring, bitstring): bitstring [data].
+letfun moveKey(k: bitstring, cap: bitstring) = labelled(both(k, cap), labelMove).
 (* What the commitment covers: vault, epoch, document. *)
 fun commitFields(bitstring, bitstring, bitstring): bitstring [data].
 letfun commitment(k: bitstring, v: bitstring, e: bitstring, doc: bitstring) =
   kfMac(k, labelCommit, commitFields(v, e, doc)).
 (* What the move proof covers: vault, the document moved from, the new
    document, the new epoch and the new epoch's keyfile commitment
-   (keys-pairing vault_seal::move_proof). Not the epoch moved from: a
+   (keys-pairing vault_seal::VaultMove). The implementation's covers the new
+   epoch's holder proof beside the commitment, which fixes the password key
+   as the commitment does the keyfile key: here one key and one commitment
+   stand for both. Not the epoch moved from: a
    document and its keyfile key belong to one epoch, so the document moved
    from, and the key the MAC is under, already say which epoch that was,
    and anyone able to replay a proof made at an epoch holds that epoch's

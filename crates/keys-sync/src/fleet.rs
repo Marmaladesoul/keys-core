@@ -108,9 +108,9 @@ const MIB: u64 = 1024 * 1024;
 
 /// The most of its entries' stated sizes a read takes from one writer it
 /// knows; past it, as past [`MAX_ENTRIES_PER_KNOWN_WRITER`], its new
-/// entries are skipped ([`AccountProblem::TooManyEntries`]). About 1.6
-/// times what the device that writes the most writes, in an account at its
-/// limits.
+/// entries are skipped ([`AccountProblem::TooManyEntries`]). About one and
+/// a half times what the device that writes the most writes, in an account at
+/// its limits.
 pub const MAX_BYTES_PER_KNOWN_WRITER: u64 = 16 * MIB;
 
 /// The most of their entries' stated sizes a read takes from the writers
@@ -1825,20 +1825,25 @@ mod tests {
     /// sizes post-quantum records were measured at. The biggest honest
     /// writer is a device that removed another and re-keyed every vault:
     /// the successor and tombstone, every account record, and per vault the
-    /// epoch, carried members, look, its holding, the vault's secrets for
-    /// each member and a switch intent for each device (all it carries over
-    /// as its own). Every other device writes a holding and its own seal of
-    /// the secrets per vault, and its own name and info. The remover's entries must also leave the room a
-    /// move keeps free for its taking part after.
+    /// epoch, carried members, look, its holding, the vault's password (in
+    /// both its slots, once it has re-keyed the vault again since), the
+    /// vault's secrets for each member and a switch intent for each device
+    /// (all it carries over as its own). Every other device writes a holding,
+    /// its own seal of the secrets and the password per vault, and its own
+    /// name and info. The remover's entries must also leave the room a move
+    /// keeps free for its taking part after.
     #[test]
     fn the_largest_account_supported_fits_every_cap() {
         use keys_account::fleet::{MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS};
         const ENROLMENT: u64 = 14_691;
-        const VAULT_SECRETS_FOR_ONE: u64 = 7_431;
+        const VAULT_SECRETS_FOR_ONE: u64 = 7_463;
         const CARRIED_MEMBERS: u64 = 7_214;
-        const VAULT_EPOCH: u64 = 6_990;
+        const VAULT_EPOCH: u64 = 7_022;
         const SEALED_ACCOUNT_KEYS: u64 = 6_747;
         const HOLDING: u64 = 4_130;
+        const VAULT_PASSWORD: u64 = 4_106;
+        // Both of its writer's slots for the vault.
+        const PASSWORDS_BY_REMOVER: u64 = 2;
         const VAULT_LOOK: u64 = 3_511;
         const DEVICE_NAME: u64 = 3_518;
         // Not measured: a device name's size bounds it, the same signature
@@ -1846,23 +1851,29 @@ mod tests {
         const SWITCH_INTENT: u64 = DEVICE_NAME;
         // Settings and People, each at a holding's size, generously many.
         const OTHER_ACCOUNT_RECORDS: u64 = 10;
-        // The byte caps leave room for records to grow, half as much again;
-        // the entry cap is the one the account's size was chosen to fit.
-        const BYTES_HEADROOM_PERCENT: u64 = 150;
+        // The byte caps leave room for records to grow, two fifths as much
+        // again; the entry cap is the one the account's size was chosen to
+        // fit.
+        const BYTES_HEADROOM_PERCENT: u64 = 140;
         const WHOLE_PERCENT: u64 = 100;
 
         let devices = MAX_ACCOUNT_DEVICES as u64;
         let vaults = MAX_ACCOUNT_VAULTS as u64;
-        // Epoch, carried members, look and holding.
-        let vault_bytes = VAULT_EPOCH + CARRIED_MEMBERS + VAULT_LOOK + HOLDING;
-        let vault_entries = 4;
+        // Epoch, carried members, look, holding and passwords.
+        let vault_bytes = VAULT_EPOCH
+            + CARRIED_MEMBERS
+            + VAULT_LOOK
+            + HOLDING
+            + PASSWORDS_BY_REMOVER * VAULT_PASSWORD;
+        let vault_entries = 4 + PASSWORDS_BY_REMOVER;
         let remover_bytes = 2 * HOLDING
             + devices * (ENROLMENT + SEALED_ACCOUNT_KEYS + 2 * DEVICE_NAME)
             + OTHER_ACCOUNT_RECORDS * HOLDING
             + vaults * (vault_bytes + devices * (VAULT_SECRETS_FOR_ONE + SWITCH_INTENT));
         let remover_entries =
             2 + devices * 4 + OTHER_ACCOUNT_RECORDS + vaults * (vault_entries + 2 * devices);
-        let other_bytes = vaults * (HOLDING + VAULT_SECRETS_FOR_ONE) + 2 * DEVICE_NAME;
+        let other_bytes =
+            vaults * (HOLDING + VAULT_SECRETS_FOR_ONE + VAULT_PASSWORD) + 2 * DEVICE_NAME;
         let account_bytes = remover_bytes + (devices - 1) * other_bytes;
 
         assert!(

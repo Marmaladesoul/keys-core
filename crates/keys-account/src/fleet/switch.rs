@@ -2,8 +2,8 @@
 //!
 //! **Switching on** ([`plan_switch_on`]) is a device that holds a vault
 //! sealing the vault's secrets at its current epoch (the epoch document's
-//! write ticket and the keyfile's key) to another current device the user
-//! chose, and saying that device should sync it (a switch intent,
+//! write ticket, the keyfile's key and the key the vault's password is sealed
+//! under) to another current device the user chose, and saying that device should sync it (a switch intent,
 //! [`super::SwitchIntent`]). From then on that device is a member: it can
 //! take the vault up ([`switched_on`] lists it there), and a removal of it
 //! re-keys the vault.
@@ -26,10 +26,12 @@
 //! choice is a current device other than this one.
 //!
 //! The device switching it on must hold the vault as the account indexes
-//! it: a ticket for the epoch's document, and a keyfile key that agrees
-//! with every one sealed to it there, its own seal among them (it has
-//! taken its part, [`super::plan_take_part`]). So it hands on exactly what
-//! the account's members already hold.
+//! it: a ticket for the epoch's document, its own seal of the epoch's factors
+//! there (it has taken its part, [`super::plan_take_part`]), and the keyfile
+//! and master password the vault opens with, which must be the account's. So
+//! it hands on exactly what the account's members already hold, and a vault
+//! whose password this device doesn't have at hand (the user has shut it)
+//! isn't switched on from here.
 //!
 //! A device that let the vault go is switched on again by the intent: the
 //! seal it was given before still stands at that epoch, and the intent,
@@ -41,14 +43,13 @@
 
 use keys_pairing::DeviceVaultKey;
 
-use super::index::{committed_sealers, is_current};
+use super::index::{HeldVault, is_current};
 use super::intent::SwitchIntent;
 use super::read::FleetView;
 use super::record::{DeviceId, FleetRecord, VaultId, move_keys};
-use super::removal::HeldVault;
-use super::secrets::{SealSecretsError, VaultSecrets};
+use super::secrets::{HeldSecrets, SealSecretsError, VaultSecrets};
 use crate::DeviceEnrolment;
-use crate::statement::DOC_ID_BYTES;
+use crate::ticket::WriteAccess;
 
 /// Why a vault can't be switched on for a device as asked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -69,7 +70,7 @@ pub enum SwitchRefused {
     #[error("the vault isn't indexed on the document this device holds it on")]
     NotIndexedHere,
     /// This device's own seal to itself at the vault's current epoch
-    /// doesn't open here as the key the account committed to: it hasn't
+    /// doesn't open here as the factors the epoch was made with: it hasn't
     /// taken its part yet.
     #[error("this device isn't a member of the vault at its current epoch")]
     NotMemberHere,
@@ -77,6 +78,10 @@ pub enum SwitchRefused {
     /// committed to for the vault's current epoch.
     #[error("the vault's keyfile key isn't the one the account committed to")]
     KeyfileDiffers,
+    /// The master password the vault opens with here isn't the vault's
+    /// current one in the account.
+    #[error("the vault's password isn't the account's current one")]
+    PasswordDiffers,
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
 }
@@ -93,8 +98,8 @@ pub struct SwitchOn {
 }
 
 /// Switching `held` on for `member`, by this device (`me`, vault key
-/// `vault_key`), as read in `view`. `write_document` reads a ticket: the
-/// document it gives write access to, if any.
+/// `vault_key`), as read in `view`. `write_access` reads a ticket: what it
+/// gives, if it is a write ticket.
 ///
 /// # Errors
 /// [`SwitchRefused`].
@@ -104,7 +109,7 @@ pub fn plan_switch_on(
     vault_key: &DeviceVaultKey,
     held: &HeldVault<'_>,
     member: &DeviceId,
-    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<SwitchOn, SwitchRefused> {
     if !is_current(view, me) {
         return Err(SwitchRefused::NotCurrent);
@@ -120,28 +125,26 @@ pub fn plan_switch_on(
         .ok_or(SwitchRefused::MemberNotCurrent)?
         .enrolment
         .clone();
-    let vault = view
+    let (vault, access) = view
         .vaults
         .iter()
         .find(|v| v.vault_id == held.vault_id)
-        .filter(|v| write_document(held.ticket) == Some(v.doc_id))
+        .and_then(|v| Some((v, v.access(held.ticket, &write_access)?)))
         .ok_or(SwitchRefused::NotIndexedHere)?;
-    let binding = vault.binding();
-    let commitment = &vault.keyfile_commitment;
-    let sealers = committed_sealers(
-        Some(vault),
-        &view.devices,
-        &binding,
-        commitment,
-        &me_id,
-        vault_key,
-    );
-    if !sealers.contains(&me_id) {
-        return Err(SwitchRefused::NotMemberHere);
-    }
-    // Sealing to another device only ever passes on the committed key.
-    if !binding.commits_to(held.keyfile_key, commitment) {
+    let (_, factors) = vault
+        .factors_by_sealer(&view.devices, me_id, vault_key, &access)
+        .find(|(sealer, _)| *sealer == me_id)
+        .ok_or(SwitchRefused::NotMemberHere)?;
+    if !vault.commits_to(held.keyfile_key) {
         return Err(SwitchRefused::KeyfileDiffers);
+    }
+    // Where no record opens, none has reached this device yet: there is
+    // nothing to check the password against.
+    if vault
+        .open_password(&factors.password_key)
+        .is_some_and(|current| *current.password != *held.password)
+    {
+        return Err(SwitchRefused::PasswordDiffers);
     }
     let sealed_already = vault
         .members
@@ -154,12 +157,15 @@ pub fn plan_switch_on(
     } else {
         Some(Box::new(FleetRecord::VaultSecrets(VaultSecrets::seal(
             &me_id,
-            &binding,
-            commitment,
+            &vault.binding(),
+            &vault.checks,
             &member_enrolment,
-            held.ticket,
-            held.keyfile_key,
-            &move_keys(&vault.left_documents(&view.devices, &me_id, vault_key)),
+            &HeldSecrets {
+                ticket: held.ticket,
+                doc_secret: &access.secret,
+                factors: &factors,
+                move_keys: &move_keys(&vault.left_documents(&view.devices, &me_id, vault_key)),
+            },
         )?)))
     };
     Ok(SwitchOn {

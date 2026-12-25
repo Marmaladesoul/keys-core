@@ -7,7 +7,6 @@
 
 query d: bitstring, e: bitstring, k: bitstring;
   event(CaughtUp(docOf(thirdCap), e, k)) ==> false;
-  event(CaughtUpPartWay(docOf(thirdCap), e, k)) ==> false;
   event(TookUpPast(d, e, k)) ==> false;
   event(CaughtUpLate(d)) ==> event(HolderMoved(d, e, k));
   event(FollowedFromLeft(d)) ==> event(HolderMoved(d, e, k)).

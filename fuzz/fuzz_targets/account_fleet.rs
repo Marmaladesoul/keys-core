@@ -9,7 +9,7 @@
 //! an earlier one and a cancel, with the friendship's place at two epochs,
 //! one awaiting verification, one who invited the account, one retired, and
 //! one removed for good, whose pin a later removal outranks), a vault's secrets sealed for a member,
-//! that member's holding of Alice's present copy, the account's successor
+//! the vault's password sealed under the key in them, that member's holding of Alice's present copy, the account's successor
 //! record with the next document's key and ticket sealed for Bob, the
 //! account's carried members for the vault (Alice, Bob and the removed
 //! Carol), and Lost or Stolen's records: a replacement the recovery key
@@ -39,15 +39,16 @@ use std::sync::OnceLock;
 use keys_account::fleet::{
     AccountAnchor, AccountReplacement, CarriedMembers, CodeAuthority, CopyState, DeviceId,
     DeviceInfo, DeviceName, EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetRefused,
-    FleetSuccessor, FriendshipLink, Holding, InviteKnock, IssuedInvite, LastCopy, LeftDocument,
-    PersonId, PersonName, PersonPin, PersonRemoved, PersonRetired, PersonState, ReceivedInvite,
-    ReplacementAuthority, ReplacementSigner, SealedAccountKeys, Setting, SuccessorSecrets,
-    SwitchIntent, Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
+    FleetSuccessor, FriendshipLink, HeldSecrets, Holding, InviteKnock, IssuedInvite, LastCopy,
+    LeftDocument, PasswordSlot, PasswordVersion, PersonId, PersonName, PersonPin, PersonRemoved,
+    PersonRetired, PersonState, ReceivedInvite, ReplacementAuthority, ReplacementSigner,
+    SealedAccountKeys, Setting, SuccessorSecrets, SwitchIntent, Tombstone, VaultEpoch,
+    VaultPassword, VaultSecrets, read_fleet, seal_record,
 };
 use keys_account::friendship::FriendshipPlace;
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
-use keys_account::{DeviceEnrolment, EnrolmentRequest};
-use keys_pairing::vault_seal::MoveKey;
+use keys_account::{DeviceEnrolment, EnrolmentRequest, WriteAccess};
+use keys_pairing::vault_seal::{MoveKey, PasswordKey, VaultFactors};
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, FriendshipKey, Invite, PairingAddress};
 use libfuzzer_sys::fuzz_target;
 
@@ -74,8 +75,12 @@ const VAULT_EPOCH: u64 = 4;
 /// The key of the vault's keyfile, which its epoch commits to.
 const VAULT_KEYFILE_KEY: [u8; 32] = [0x42; 32];
 const VAULT_DOC: [u8; 32] = [0xd2; 32];
-/// The document the vault left at its last re-key, and its keyfile's key.
+const VAULT_DOC_SECRET: [u8; 32] = [0xd3; 32];
+const VAULT_PASSWORD: &[u8] = b"the vault's password";
+/// The document the vault left at its last re-key, its write secret and its
+/// keyfile's key.
 const LEFT_VAULT_DOC: [u8; 32] = [0xd4; 32];
+const LEFT_VAULT_DOC_SECRET: [u8; 32] = [0xd5; 32];
 const LEFT_KEYFILE_KEY: [u8; 32] = [0x43; 32];
 /// The fuzzer's choices that come before its bytes.
 const MODES: u8 = 5;
@@ -172,6 +177,18 @@ fn fixture() -> &'static Fixture {
         let (them, _) = AccountKeys::generate().expect("scripted random");
         let successor =
             FleetSuccessor::sign(&account, &DOC, 1, &next_key, &NEXT_DOC).expect("epoch 1");
+        let vault_factors = VaultFactors {
+            keyfile_key: VAULT_KEYFILE_KEY.into(),
+            password_key: PasswordKey::mint().expect("scripted random"),
+        };
+        let vault_access = WriteAccess {
+            doc_id: VAULT_DOC,
+            secret: VAULT_DOC_SECRET.into(),
+        };
+        let left = LeftDocument {
+            doc_id: LEFT_VAULT_DOC,
+            move_key: MoveKey::of(&LEFT_KEYFILE_KEY, &LEFT_VAULT_DOC_SECRET),
+        };
         let mut account_records = vec![
             enrol(&alice, alice_endpoint, authors[0]),
             enrol(&bob, usable_key(), authors[1]),
@@ -180,13 +197,10 @@ fn fixture() -> &'static Fixture {
             FleetRecord::VaultEpoch(VaultEpoch::sign(
                 &account,
                 &VAULT,
-                &VAULT_DOC,
+                &vault_access,
                 VAULT_EPOCH,
-                &VAULT_KEYFILE_KEY,
-                &[LeftDocument {
-                    doc_id: LEFT_VAULT_DOC,
-                    move_key: MoveKey::of(&LEFT_KEYFILE_KEY),
-                }],
+                &vault_factors,
+                &[left],
             )),
             FleetRecord::PersonPin(
                 PersonPin::sign(
@@ -355,12 +369,24 @@ fn fixture() -> &'static Fixture {
         };
         let for_bob = VaultSecrets::seal(
             &alice_enrolment.device_id(),
-            &EpochBinding::from(epoch),
-            &epoch.keyfile_commitment(),
+            &epoch.binding(),
+            &epoch.checks(),
             bob_enrolment,
-            b"vaultdocumentticket",
-            &VAULT_KEYFILE_KEY,
-            &[MoveKey::of(&LEFT_KEYFILE_KEY)],
+            &HeldSecrets {
+                ticket: b"vaultdocumentticket",
+                doc_secret: &VAULT_DOC_SECRET,
+                factors: &vault_factors,
+                move_keys: &[MoveKey::of(&LEFT_KEYFILE_KEY, &LEFT_VAULT_DOC_SECRET)],
+            },
+        )
+        .expect("seals");
+        let password = VaultPassword::seal(
+            &alice_enrolment.device_id(),
+            &epoch.binding(),
+            PasswordSlot::A,
+            PasswordVersion::first().expect("scripted random"),
+            &vault_factors.password_key,
+            VAULT_PASSWORD,
         )
         .expect("seals");
         genuine.push(write(
@@ -368,6 +394,12 @@ fn fixture() -> &'static Fixture {
             authors[0],
             10,
             &FleetRecord::VaultSecrets(for_bob),
+        ));
+        genuine.push(write(
+            &alice,
+            authors[0],
+            12,
+            &FleetRecord::VaultPassword(Box::new(password)),
         ));
         let alice_id = alice_enrolment.device_id();
         genuine.push(write(
@@ -531,6 +563,11 @@ fn fixture() -> &'static Fixture {
             read.view.vaults[0].members.len(),
             1,
             "Bob is the vault's member"
+        );
+        assert_eq!(
+            read.view.vaults[0].passwords.len(),
+            1,
+            "the vault's password, as Alice wrote it"
         );
         let mut carried = [&alice, &bob].map(|device| device.public_keys().device_id());
         carried.sort_unstable();

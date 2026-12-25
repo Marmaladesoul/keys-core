@@ -31,13 +31,15 @@ use keys_ffi::{
 use crate::account_net::{
     Device, Fleet, FleetState, Names, Written, unhex, wait_for_all, write_raw,
 };
-use crate::pairing::kebab;
+use crate::pairing::{hex, kebab};
 
 /// The vault in the index.
 const VAULT_ID: [u8; 16] = [0x7a; 16];
 /// The keyfile the vault's epochs commit to; nothing here seals it, so any
 /// keyfile will do.
 const VAULT_KEYFILE: &[u8] = b"keyhole account-fleet keyfile";
+/// Likewise its password.
+const VAULT_PASSWORD: &[u8] = b"keyhole account-fleet password";
 const VAULT_NAME: &str = "Family";
 const VAULT_ICON: &str = "house";
 const VAULT_COLOUR: u32 = 0x002a_7ab0;
@@ -208,14 +210,25 @@ fn info_record(platform: &str) -> FleetRecordInput {
     }
 }
 
-fn epoch_record(account: &PairingAccountKeys, doc: &[u8], epoch: u64) -> Result<FleetRecordInput> {
+/// The vault's epoch `epoch` on `doc`, a document `device` made. Its
+/// secrets aren't written: nothing here opens them.
+async fn epoch_record(
+    account: &PairingAccountKeys,
+    device: &Device,
+    doc: &[u8],
+    epoch: u64,
+) -> Result<FleetRecordInput> {
+    let ticket = device.node.share_doc(hex(doc), true).await?;
+    let signed = account.sign_vault_epoch(
+        VAULT_ID.to_vec(),
+        ticket.into_bytes(),
+        epoch,
+        VAULT_KEYFILE.to_vec(),
+        VAULT_PASSWORD.to_vec(),
+        device.enrol(account)?,
+    )?;
     Ok(FleetRecordInput::VaultEpoch {
-        vault_epoch: account.sign_vault_epoch(
-            VAULT_ID.to_vec(),
-            doc.to_vec(),
-            epoch,
-            VAULT_KEYFILE.to_vec(),
-        )?,
+        vault_epoch: signed.vault_epoch,
     })
 }
 
@@ -315,9 +328,8 @@ async fn play(case: FleetCase, world: &World) -> Result<()> {
             alice.read(fleet, names, epochs).await?;
         }
         FleetCase::Replayed => {
-            let moved = alice
-                .write(fleet, epoch_record(account, &epochs.second, 2)?)
-                .await?;
+            let epoch = epoch_record(account, &alice.device, &epochs.second, 2).await?;
+            let moved = alice.write(fleet, epoch).await?;
             bob.wait_for(fleet, &[moved]).await?;
             bob.read(fleet, names, epochs).await?;
             // The thief puts Alice's epoch-1 record back under her author.
@@ -368,7 +380,7 @@ async fn alice_creates(
             .write(fleet, name_record(&alice.device, "Alice's Mac"))
             .await?,
     ];
-    let first_epoch_input = epoch_record(account, &epochs.first, 1)?;
+    let first_epoch_input = epoch_record(account, &alice.device, &epochs.first, 1).await?;
     let first_epoch = alice.write(fleet, first_epoch_input).await?;
     let first_epoch_value = alice
         .device

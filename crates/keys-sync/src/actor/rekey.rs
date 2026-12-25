@@ -8,35 +8,36 @@ use keys_account::DeviceCode;
 use keys_account::fleet::{
     self, FleetRead, FleetVault, KeyfileKeyRefused, MovedFrom, VaultRekeyRefused, plan_vault_rekey,
 };
-use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, mint_keyfile_key};
+use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, VaultFactors};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use super::indexing::put_all;
-use super::{Actor, Input, answer};
+use super::{Actor, Input, answer, doc_ticket};
 use crate::ids::{DocId, VaultId};
-use crate::index::KeyfileKey;
+use crate::keyfile::HeldFactors;
 use crate::rekey::{MoveWord, OfferedMove, RekeyRefused, RekeyVault, RekeyVaultError};
 use crate::service::VerbError;
 use crate::succession::RemovalSet;
-use crate::transport::{Transport, TransportBinder};
+use crate::transport::{Transport, TransportBinder, WriteAccess};
 
 pub(super) type RekeyReply = oneshot::Sender<Result<(), RekeyVaultError>>;
 
 /// The document made for a vault being re-keyed, with its write ticket, and
-/// what the vault moves from: the document it syncs on and its keyfile key.
+/// what the vault moves from: the document it syncs on and what it opens with
+/// there.
 pub(crate) struct RekeyDoc<T> {
     /// The node that made it.
     transport: Arc<T>,
     doc: DocId,
     ticket: Zeroizing<String>,
-    from_doc: DocId,
-    from_key: KeyfileKey,
+    from: WriteAccess,
+    from_factors: HeldFactors,
 }
 
 impl<B: TransportBinder> Actor<B> {
     /// Re-keys a vault on its own; see
-    /// [`crate::SyncService::rekey_vault`]. First the vault's keyfile key,
+    /// [`crate::SyncService::rekey_vault`]. First what the vault opens with,
     /// from the key provider, and a new document and its ticket, from the
     /// node.
     pub(super) fn rekey_vault(&mut self, request: RekeyVault, reply: RekeyReply) {
@@ -54,18 +55,19 @@ impl<B: TransportBinder> Actor<B> {
             let made = async {
                 // Indexed, so its keyfile is the one sealed for it: one that
                 // opens without one has changed.
-                let from_key = keys
-                    .of(&request.vault)
+                let from_factors = keys
+                    .factors(&request.vault)
                     .await?
                     .ok_or(VaultRekeyRefused::KeyfileDiffers)?;
+                let (_, from) = doc_ticket(timeout, &*transport, from_doc).await?;
                 let doc = answer(timeout, transport.create_doc()).await?;
                 match answer(timeout, transport.share_ticket(doc)).await {
                     Ok(ticket) => Ok(RekeyDoc {
                         transport: Arc::clone(&transport),
                         doc,
                         ticket: Zeroizing::new(ticket),
-                        from_doc,
-                        from_key,
+                        from,
+                        from_factors,
                     }),
                     Err(e) => {
                         let _ = answer(timeout, transport.drop_doc(doc)).await;
@@ -101,7 +103,7 @@ impl<B: TransportBinder> Actor<B> {
         let planned = (|| {
             let (transport, now_on) = self.kept_vault_asked(&request.vault)?;
             // The vault moved meanwhile.
-            if now_on != made.from_doc {
+            if now_on.0 != made.from.doc_id {
                 return Err(VerbError::Superseded.into());
             }
             let read = self.read_to_move_from(RemovalSet::Nobody)?;
@@ -112,7 +114,7 @@ impl<B: TransportBinder> Actor<B> {
                 .named_fleet_vault_on(&read, &request.vault, now_on)
                 .ok_or(VaultRekeyRefused::NotIndexedHere)?;
             // The random source failing is also what fails a seal.
-            let keyfile_key = mint_keyfile_key().map_err(|_| VerbError::Unsealable)?;
+            let factors = VaultFactors::mint().map_err(|_| VerbError::Unsealable)?;
             let records = plan_vault_rekey(
                 &read.view,
                 &request.account,
@@ -122,14 +124,15 @@ impl<B: TransportBinder> Actor<B> {
                     vault_id,
                     doc_id: made.doc.0,
                     ticket: made.ticket.as_bytes(),
-                    keyfile_key: &keyfile_key,
+                    factors: &factors,
+                    password: &made.from_factors.password,
                     members: request.members.clone(),
                     from: MovedFrom {
-                        doc_id: made.from_doc.0,
-                        keyfile_key: &made.from_key,
+                        access: &made.from,
+                        keyfile_key: &made.from_factors.keyfile_key,
                     },
                 },
-                |ticket| transport.write_ticket_document(ticket).map(|doc| doc.0),
+                |ticket| transport.write_access(ticket),
             )?;
             Ok::<_, RekeyVaultError>((transport, self.seal_all(&records)?))
         })();
@@ -152,28 +155,27 @@ impl<B: TransportBinder> Actor<B> {
     /// The vault `read` indexes, by the id the client's list names `vault`
     /// by, on a document other than the one the list syncs it on, which
     /// the account says it moved there from that one
-    /// ([`FleetVault::claims_moved_from`]). With `held_key`, the key
-    /// provider's keyfile key for the vault, the move must be proven under
-    /// it ([`FleetVault::move_proven_from`]): what this device checks before
-    /// it changes its copy to the new keyfile. Where the copy changed
-    /// already, `held_key` is the new epoch's own key
-    /// ([`FleetVault::commits_to`]), so asking again after a crash gives the
-    /// same keyfile back. Without it (the old key may be gone), only the new
-    /// key's commitment is checked, where the secrets are opened. On the
-    /// user's `word` the move needs neither a claim nor a proof, but it must
-    /// be the one they vouched for, with the code of the device they did.
+    /// ([`FleetVault::claims_moved_from`]). With `held`, the write access to
+    /// that document and the keyfile key this device held the vault with
+    /// there, the move must be proven under them
+    /// ([`FleetVault::move_proven_from`]): what this device checks before it
+    /// is given the new factors, and again before it joins the new document.
+    /// Without, the claim alone is checked, for a refusal that needs neither.
+    /// On the user's `word` the move needs neither a claim nor a proof, but it
+    /// must be the one they vouched for, with the code of the device they
+    /// did.
     pub(super) fn rekey_in<'r>(
         &self,
         read: &'r FleetRead,
         vault: &VaultId,
         word: MoveWord,
-        held_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
+        held: Option<(&WriteAccess, &[u8; KEYFILE_KEY_BYTES])>,
     ) -> Result<&'r FleetVault, RekeyRefused> {
         let doc = self.synced_doc(vault).ok_or(RekeyRefused::NotMovedOn)?;
         let moved = self
             .indexed_elsewhere(read, vault, doc)
             .ok_or(RekeyRefused::NotMovedOn)?;
-        let proven = match (word, held_key) {
+        let proven = match (word, held) {
             (MoveWord::User(vouch), _) => {
                 if vouch.moved != OfferedMove::of(moved) {
                     return Err(RekeyRefused::OfferChanged);
@@ -183,9 +185,10 @@ impl<B: TransportBinder> Actor<B> {
                 }
                 true
             }
-            (MoveWord::Proof, Some(key)) => {
-                moved.move_proven_from(&doc.0, key)
-                    || (moved.claims_moved_from(&doc.0) && moved.commits_to(key))
+            // Of the document this device syncs on now: a proof from one it
+            // has left moves it nowhere.
+            (MoveWord::Proof, Some((access, key))) => {
+                access.doc_id == doc.0 && moved.move_proven_from(access, key)
             }
             (MoveWord::Proof, None) => moved.claims_moved_from(&doc.0),
         };

@@ -59,7 +59,7 @@ await b "^serve: took part$"
 await a "^serve: roster 2$"
 stop a
 stop b
-as a; serve a "$A" "$VA" --add-device "$ROOM_C"
+as a; serve a "$A" "$VA" --add-device "$ROOM_C" --switch-on "$C"
 as b; serve b "$B" "$VB" --switch-on "$A"
 as c; serve c "$C" "$VC" --join-account "$ROOM_C" --name Device-C --join "$WORK/ticket"
 await c "^serve: account paired$"

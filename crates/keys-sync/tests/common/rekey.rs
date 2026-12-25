@@ -1,15 +1,18 @@
 //! Helpers for re-keying a vault by hand: the account moves it to a new
 //! document under a new keyfile it commits to, proven as asked, and a
-//! sealer seals the new document's ticket and keyfile key to the members,
-//! as a removal that re-keys it writes them.
+//! sealer writes the vault's password there and seals the new document's
+//! ticket and factors to the members, as a removal that re-keys it writes
+//! them.
 
+use keys_account::DeviceCode;
 use keys_account::fleet::{
-    EpochBinding, FleetRecord, MovedFrom, VaultId as FleetVaultId, VaultSecrets,
+    EpochBinding, EpochChecks, FleetRecord, HeldSecrets, MovedFrom, PasswordSlot, PasswordVersion,
+    VaultId as FleetVaultId, VaultPassword, VaultSecrets,
 };
-use keys_sync::{DocId, Transport};
+use keys_sync::{DocId, MoveWord, RekeyOffer, RekeyedVault, Transport, VaultId, VerbError, Vouch};
 
-use super::index::{KEYFILE_KEY, indexed};
-use super::{Pair, Peer, ticket_for, until};
+use super::index::{KEYFILE_KEY, PASSWORD, factors, indexed, once_read};
+use super::{Device, Pair, Peer, access, ticket_for, until};
 
 /// The new keyfile's key the re-key seals.
 pub const NEW_KEYFILE_KEY: [u8; 32] = [0x6b; 32];
@@ -49,6 +52,17 @@ pub async fn rekey_by(
     rekey_to(NEW_EPOCH, sealer, p, fleet_vault, members, proof).await
 }
 
+/// [`rekey_to`], with `password` the vault's there, or none written at all.
+pub async fn rekey_with_password(
+    p: &Pair,
+    fleet_vault: FleetVaultId,
+    members: &[&Peer],
+    proof: MoveProof,
+    password: Option<&[u8]>,
+) -> DocId {
+    rekey_as(NEW_EPOCH, &p.a, p, fleet_vault, members, proof, password).await
+}
+
 /// The account moves `fleet_vault` to a new document at `epoch`, with
 /// `sealer` making the new document, proving the move as `proof` says,
 /// and sealing it to each of `members`.
@@ -59,6 +73,27 @@ pub async fn rekey_to(
     fleet_vault: FleetVaultId,
     members: &[&Peer],
     proof: MoveProof,
+) -> DocId {
+    rekey_as(
+        epoch,
+        sealer,
+        p,
+        fleet_vault,
+        members,
+        proof,
+        Some(PASSWORD),
+    )
+    .await
+}
+
+async fn rekey_as(
+    epoch: u64,
+    sealer: &Peer,
+    p: &Pair,
+    fleet_vault: FleetVaultId,
+    members: &[&Peer],
+    proof: MoveProof,
+    password: Option<&[u8]>,
 ) -> DocId {
     let doc = sealer.net.new_doc();
     let node = sealer.service.node().await.expect("node");
@@ -81,8 +116,9 @@ pub async fn rekey_to(
         MoveProof::FromIndexedUnderNew => NEW_KEYFILE_KEY,
         _ => KEYFILE_KEY,
     };
-    let moved_from = from.map(|doc_id| MovedFrom {
-        doc_id,
+    let from = from.map(|doc| access(DocId(doc)));
+    let moved_from = from.as_ref().map(|access| MovedFrom {
+        access,
         keyfile_key: &from_key,
     });
     let ticket = node.share_ticket(doc).await.expect("ticket");
@@ -90,16 +126,38 @@ pub async fn rekey_to(
         .account
         .moved_epoch(fleet_vault, doc, epoch, moved_from.as_ref());
     let binding = EpochBinding::from(&epoch);
-    let epoch_commitment = epoch.keyfile_commitment();
+    let checks = epoch.checks();
     sealer
         .service
         .write_fleet(FleetRecord::VaultEpoch(epoch))
         .await
         .expect("epoch");
+    if let Some(password) = password {
+        write_password(sealer, &binding, password).await;
+    }
     for member in members {
-        seal(sealer, &binding, &epoch_commitment, member, &ticket).await;
+        seal(sealer, &binding, &checks, member, &ticket).await;
     }
     doc
+}
+
+/// `writer` writes `password` as the first at the epoch by hand `binding`
+/// names.
+async fn write_password(writer: &Peer, binding: &EpochBinding, password: &[u8]) {
+    let written = VaultPassword::seal(
+        &writer.device.enrolment.device_id(),
+        binding,
+        PasswordSlot::A,
+        PasswordVersion::first().expect("rng"),
+        &factors(NEW_KEYFILE_KEY).password_key,
+        password,
+    )
+    .expect("sealed");
+    writer
+        .service
+        .write_fleet(FleetRecord::VaultPassword(Box::new(written)))
+        .await
+        .expect("password");
 }
 
 /// `sealer` seals `member` the re-key it reads `fleet_vault` at, beside
@@ -107,25 +165,27 @@ pub async fn rekey_to(
 pub async fn seal_too(sealer: &Peer, fleet_vault: FleetVaultId, member: &Peer) {
     let read = indexed(sealer, fleet_vault).expect("indexed");
     let ticket = ticket_for(DocId(read.doc_id));
-    let commitment = &read.keyfile_commitment;
-    seal(sealer, &read.binding(), commitment, member, &ticket).await;
+    seal(sealer, &read.binding(), &read.checks, member, &ticket).await;
 }
 
 async fn seal(
     sealer: &Peer,
     binding: &EpochBinding,
-    commitment: &[u8; 32],
+    checks: &EpochChecks,
     member: &Peer,
     ticket: &str,
 ) {
     let secrets = VaultSecrets::seal(
         &sealer.device.enrolment.device_id(),
         binding,
-        commitment,
+        checks,
         &member.device.enrolment,
-        ticket.as_bytes(),
-        &NEW_KEYFILE_KEY,
-        &[],
+        &HeldSecrets {
+            ticket: ticket.as_bytes(),
+            doc_secret: &access(DocId(binding.doc_id)).secret,
+            factors: &factors(NEW_KEYFILE_KEY),
+            move_keys: &[],
+        },
     )
     .expect("sealed");
     sealer
@@ -133,4 +193,60 @@ async fn seal(
         .write_fleet(FleetRecord::VaultSecrets(secrets))
         .await
         .expect("secrets");
+}
+
+/// What taking up `v`'s re-key on `peer` takes.
+pub fn rekeyed(peer: &Peer, v: &VaultId) -> RekeyedVault {
+    RekeyedVault {
+        vault: v.clone(),
+        vault_key: peer.device.vault_key(),
+        word: MoveWord::Proof,
+        previous_keyfile: peer.keys.kept_aside(),
+        typed_password: None,
+    }
+}
+
+/// What taking up `v`'s re-key on `peer` takes once the user vouched for it.
+pub fn vouched(peer: &Peer, v: &VaultId, vouch: Vouch) -> RekeyedVault {
+    RekeyedVault {
+        word: MoveWord::User(vouch),
+        ..rekeyed(peer, v)
+    }
+}
+
+/// What `peer` offers its user of `v`'s re-key.
+pub async fn offered(peer: &Peer, v: &VaultId) -> Result<RekeyOffer, VerbError> {
+    once_read(|| {
+        let vault_key = rekeyed(peer, v).vault_key;
+        peer.service.rekey_offer(v.clone(), vault_key)
+    })
+    .await
+}
+
+/// The user's word on `peer`'s offer of `v`'s re-key, with the code read off
+/// `device`, which is all that gave it.
+pub async fn word_for(peer: &Peer, v: &VaultId, device: &Device) -> Vouch {
+    let offer = offered(peer, v).await.expect("offered");
+    assert_eq!(offer.from, [device.fleet_id()]);
+    Vouch {
+        moved: offer.moved,
+        device: device.fleet_id(),
+        code: DeviceCode::of(&device.fleet_id()),
+    }
+}
+
+/// Whether `peer` reads `count` seals for itself at the re-key's epoch
+/// ([`NEW_EPOCH`]) of `fleet_vault`. The epoch is checked too: until the
+/// re-key reaches `peer`, its read still holds the vault at the epoch it
+/// was indexed at, where each member already has its seal, so a count
+/// alone would be met before the move or its seals have been read.
+pub fn sealed_to(peer: &Peer, fleet_vault: FleetVaultId, count: usize) -> bool {
+    indexed(peer, fleet_vault).is_some_and(|vault| {
+        vault.epoch == NEW_EPOCH
+            && vault
+                .members
+                .iter()
+                .find(|member| member.device_id == peer.device.fleet_id())
+                .is_some_and(|member| member.sealed.len() == count)
+    })
 }

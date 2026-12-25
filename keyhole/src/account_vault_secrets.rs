@@ -5,13 +5,15 @@
 //! Alice creates the account, its fleet document and a vault document, and
 //! writes the vault's first epoch with its first members, herself and Bob:
 //! for each, the vault document's write ticket sealed to the member's relay
-//! key and the vault's keyfile key sealed to its vault key. She says she
-//! holds the vault, keyfile and all. Carol is enrolled
+//! key, and the vault's keyfile key and the key its master password is
+//! sealed under sealed to its vault key; and the password, once. She says
+//! she holds the vault, keyfile and all. Carol is enrolled
 //! too, but isn't a member. Bob opens his ticket with his relay key (what a
 //! locked device can do), joins the vault document with it and says so in a
-//! holding statement; then, as if unlocked, opens the keyfile key with his
-//! vault key, stores it as a raw keyfile (`--member-keyfile`) and says he
-//! holds the epoch's keyfile.
+//! holding statement; then, as if unlocked, opens the keyfile key and the
+//! password with his vault key, stores them (the key as a raw keyfile,
+//! `--member-keyfile`, and `--member-password`) and says he holds the
+//! epoch's keyfile.
 //!
 //! Each case adds one thing:
 //! - `switched-on`: Alice switches the vault onto Carol;
@@ -20,11 +22,11 @@
 //!   readable after a device's first unlock) but not her vault key moves
 //!   Alice's record for Bob to the vault's next epoch, or to another vault;
 //! - `swapped`: the same thief writes Bob a record whose ticket envelope is
-//!   Alice's keyfile-key envelope;
+//!   Alice's factors envelope;
 //! - `own-secrets`: Carol, a current device, tries to seal Bob a write
-//!   ticket for a document of her own; then, the vault switched onto her,
-//!   a keyfile other than the one the epoch commits to; then seals him the
-//!   vault's own secrets beside Alice's;
+//!   ticket for a document of her own, then the vault's own while she is no
+//!   member; then, the vault switched onto her, seals him the vault's
+//!   secrets beside Alice's;
 //! - `rekeyed`: the vault moves to epoch 2 with a new document, sealed for
 //!   Alice alone.
 //!
@@ -36,15 +38,17 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::DownloadPolicy;
 use keys_ffi::vault_secrets_layout::{
-    DOC_ID_AT, EPOCH_AT, MEMBER_AT, SEALED_KEYFILE_KEY_AT as KEYFILE_AT,
+    DOC_ID_AT, EPOCH_AT, MEMBER_AT, SEALED_FACTORS_AT as FACTORS_AT,
     SEALED_TICKET_LENGTH_AT as TICKET_LENGTH_AT,
 };
 use keys_ffi::{
     AccountFfiError, DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetMemberState, FleetReadResult,
-    FleetRecordInput, PairingAccountKeys, generate_pairing_account,
+    FleetRecordInput, PairingAccountKeys, SignedVaultEpoch, generate_pairing_account,
 };
 
-use crate::account_net::{Device, Fleet, FleetState, Names, Written, unhex, wait_for_all};
+use crate::account_net::{
+    Device, Fleet, FleetState, Names, Written, signed_epoch_records, unhex, wait_for_all,
+};
 use crate::pairing::kebab;
 
 /// The vault, and another for a record moved to it.
@@ -65,10 +69,11 @@ pub enum SecretsCase {
     WrongEpoch,
     /// The same thief moves it to another vault.
     WrongVault,
-    /// The same thief gives Bob Alice's keyfile-key envelope as his ticket.
+    /// The same thief gives Bob Alice's factors envelope as his ticket.
     Swapped,
-    /// Carol seals Bob a ticket for her own document, then, a member, a
-    /// keyfile the epoch doesn't commit to, then the vault's own secrets.
+    /// Carol tries to seal Bob a ticket for her own document, and the
+    /// vault's before she is a member; then, a member, seals him the vault's
+    /// secrets.
     OwnSecrets,
     /// The vault re-keyed for Alice alone.
     Rekeyed,
@@ -129,7 +134,7 @@ impl Member {
     }
 
     /// Opens what it can of its secrets for `vault`: the ticket with its
-    /// relay key, the keyfile key with its vault key.
+    /// relay key, the keyfile key and the password with its vault key.
     fn open(&self, read: &FleetReadResult, vault: &[u8]) -> Opened {
         let ticket = read
             .secrets
@@ -140,19 +145,27 @@ impl Member {
             self.device.sync_keys.clone(),
             self.vault_key.clone(),
         );
-        let keyfile_key_opened = match &keyfile_key {
-            Ok(_) => "yes",
-            Err(_) => "no",
-        };
+        let keyfile_key = keyfile_key.ok();
+        let password = read
+            .secrets
+            .open_password(
+                vault.to_vec(),
+                self.device.sync_keys.clone(),
+                self.vault_key.clone(),
+            )
+            .ok()
+            .flatten();
         println!(
-            "{}: opened ticket={} keyfile-key={keyfile_key_opened}",
+            "{}: opened ticket={} keyfile-key={} password={}",
             self.name(),
             yes(ticket.is_some()),
+            yes(keyfile_key.is_some()),
+            yes(password.is_some()),
         );
-        let keyfile_key = keyfile_key.ok();
         Opened {
             ticket,
             keyfile_key,
+            password,
         }
     }
 
@@ -181,6 +194,7 @@ impl Member {
 struct Opened {
     ticket: Option<Vec<u8>>,
     keyfile_key: Option<Vec<u8>>,
+    password: Option<Vec<u8>>,
 }
 
 fn yes(opened: bool) -> &'static str {
@@ -235,74 +249,69 @@ struct World {
     /// The vault document's id at epoch 1, and its write ticket.
     vault_doc: String,
     vault_ticket: String,
-    /// The vault's keyfile, as the vault itself is keyed with it.
+    /// The vault's keyfile and password, as the vault itself is keyed with
+    /// them.
     keyfile: Vec<u8>,
+    password: Vec<u8>,
     /// Alice's record for Bob at epoch 1, as she sealed it.
     for_bob: Vec<u8>,
 }
 
 impl World {
-    fn epoch(&self, vault: &[u8], doc: &str, epoch: u64) -> Result<Vec<u8>> {
+    /// Epoch `epoch` of `vault` on the document `ticket` writes to, made by
+    /// Alice.
+    fn epoch(&self, vault: &[u8], ticket: &str, epoch: u64) -> Result<SignedVaultEpoch> {
         Ok(self.account.sign_vault_epoch(
             vault.to_vec(),
-            unhex(doc)?,
+            ticket.as_bytes().to_vec(),
             epoch,
             self.keyfile.clone(),
+            self.password.clone(),
+            self.alice.device.enrol(&self.account)?,
         )?)
+    }
+
+    /// Writes what Alice made of an epoch.
+    async fn write_epoch(&self, signed: SignedVaultEpoch) -> Result<Vec<Written>> {
+        let mut written = Vec::new();
+        for record in signed_epoch_records(signed) {
+            written.push(self.alice.write(&self.fleet, record).await?);
+        }
+        Ok(written)
     }
 
     /// `sealer`'s record of the vault's secrets for `member`, at the epoch
     /// `sealer` reads.
     async fn seal(&self, sealer: &Member, member: &Member, ticket: &str) -> Result<Vec<u8>> {
-        self.seal_keyfile(sealer, member, ticket, &self.keyfile)
-            .await
-    }
-
-    /// As [`Self::seal`], with `keyfile` in place of the vault's.
-    async fn seal_keyfile(
-        &self,
-        sealer: &Member,
-        member: &Member,
-        ticket: &str,
-        keyfile: &[u8],
-    ) -> Result<Vec<u8>> {
         let read = sealer.read_quietly(self).await?;
         Ok(read.secrets.seal_for(
             VAULT_ID.to_vec(),
             member.id(),
-            sealer.id(),
+            sealer.device.sync_keys.clone(),
+            sealer.vault_key.clone(),
             ticket.as_bytes().to_vec(),
-            keyfile.to_vec(),
         )?)
     }
 }
 
 /// Carol's own secrets for Bob: what the seam refuses her (a ticket for her
-/// own document; once the vault is switched onto her, a keyfile other than
-/// the one the epoch commits to), then the vault's secrets beside Alice's.
+/// own document; the vault's, while she isn't a member), then, once the vault
+/// is switched onto her, the vault's secrets beside Alice's.
 async fn own_secrets(world: &World) -> Result<()> {
     let carol = &world.carol;
     let own_doc = carol.device.node.create_doc().await?;
     let own_ticket = carol.device.node.share_doc(own_doc, true).await?;
-    match world.seal(carol, &world.bob, &own_ticket).await {
-        Err(_) => println!("carol: seal refused ticket=her-own-document"),
-        Ok(_) => bail!("Carol sealed a ticket for a document of her own"),
-    }
+    refused_as(
+        world.seal(carol, &world.bob, &own_ticket).await,
+        &AccountFfiError::VaultTicketInvalid,
+        "carol: seal refused ticket=her-own-document",
+    )?;
+    refused_as(
+        world.seal(carol, &world.bob, &world.vault_ticket).await,
+        &AccountFfiError::VaultSecretsNotOpened,
+        "carol: seal refused not-a-member",
+    )?;
     switch_onto_carol(world).await?;
-    refused_as(
-        world
-            .seal_keyfile(carol, &world.bob, &world.vault_ticket, b"")
-            .await,
-        &AccountFfiError::KeyfileEmpty,
-        "carol: seal refused keyfile=empty",
-    )?;
-    refused_as(
-        world
-            .seal_keyfile(carol, &world.bob, &world.vault_ticket, b"carol's keyfile")
-            .await,
-        &AccountFfiError::KeyfileNotCommitted,
-        "carol: seal refused keyfile=not-committed",
-    )?;
     let own = world.seal(carol, &world.bob, &world.vault_ticket).await?;
     let written = carol.write(&world.fleet, secrets(own)).await?;
     world.bob.wait_for(world, &[written]).await?;
@@ -339,7 +348,7 @@ fn epoch_input(vault_epoch: Vec<u8>) -> FleetRecordInput {
 
 /// Account creation on Alice, then the vault with Alice and Bob as its
 /// first members; Bob and Carol enrolled; everything synced to both.
-async fn create(keyfile: Vec<u8>) -> Result<World> {
+async fn create(keyfile: Vec<u8>, password: Vec<u8>) -> Result<World> {
     let account = generate_pairing_account()?.keys;
     let alice = Member::start("alice").await?;
     let bob = Member::start("bob").await?;
@@ -371,6 +380,7 @@ async fn create(keyfile: Vec<u8>) -> Result<World> {
         vault_doc,
         vault_ticket,
         keyfile,
+        password,
         for_bob: Vec::new(),
     };
     println!("alice: vault ticket bytes={}", world.vault_ticket.len());
@@ -384,17 +394,8 @@ async fn create(keyfile: Vec<u8>) -> Result<World> {
                 .await?,
         );
     }
-    let epoch = world.epoch(&VAULT_ID, &world.vault_doc, 1)?;
-    written.push(
-        world
-            .alice
-            .write(&world.fleet, epoch_input(epoch.clone()))
-            .await?,
-    );
-    let for_alice = world
-        .seal(&world.alice, &world.alice, &world.vault_ticket)
-        .await?;
-    written.push(world.alice.write(&world.fleet, secrets(for_alice)).await?);
+    let epoch = world.epoch(&VAULT_ID, &world.vault_ticket, 1)?;
+    written.extend(world.write_epoch(epoch).await?);
     world.for_bob = world
         .seal(&world.alice, &world.bob, &world.vault_ticket)
         .await?;
@@ -413,13 +414,15 @@ async fn create(keyfile: Vec<u8>) -> Result<World> {
 }
 
 /// Bob's first sync and unlock: opens the ticket, joins the vault document
-/// with it, says so; opens the keyfile key, stores it, says so.
-async fn bob_joins(world: &World, member_keyfile: &Path) -> Result<()> {
+/// with it, says so; opens the keyfile key and password, stores them, says
+/// so.
+async fn bob_joins(world: &World, stores: &MemberStores<'_>) -> Result<()> {
     let bob = &world.bob;
     let read = bob.read(world).await?;
     let Opened {
         ticket,
         keyfile_key,
+        password,
     } = bob.open(&read, &VAULT_ID);
     let ticket = ticket.context("Bob's ticket didn't open")?;
     let joined = bob
@@ -439,8 +442,10 @@ async fn bob_joins(world: &World, member_keyfile: &Path) -> Result<()> {
     world.alice.read(world).await?;
 
     let keyfile_key = keyfile_key.context("Bob's keyfile key didn't open")?;
-    std::fs::write(member_keyfile, &keyfile_key)
-        .with_context(|| format!("write {}", member_keyfile.display()))?;
+    let password = password.context("the vault's password didn't open for Bob")?;
+    for (path, secret) in [(stores.keyfile, keyfile_key), (stores.password, password)] {
+        std::fs::write(path, secret).with_context(|| format!("write {}", path.display()))?;
+    }
     let unlocked = bob.holds(world, true).await?;
     world.alice.wait_for(world, &[unlocked]).await?;
     world.alice.read(world).await?;
@@ -477,14 +482,14 @@ fn rewritten(world: &World, range: std::ops::Range<usize>, with: &[u8]) -> Vec<u
     bytes
 }
 
-async fn play(case: SecretsCase, world: &World, member_keyfile: &Path) -> Result<()> {
+async fn play(case: SecretsCase, world: &World, stores: &MemberStores<'_>) -> Result<()> {
     for member in [&world.alice, &world.bob, &world.carol] {
         let read = member.read(world).await?;
         if member.name() == "carol" {
             member.open(&read, &VAULT_ID);
         }
     }
-    bob_joins(world, member_keyfile).await?;
+    bob_joins(world, stores).await?;
     // A thief with Alice's signing key: her sync keys, read back as a
     // client reads them after the device's first unlock.
     let thief = DeviceSyncKeys::from_stored(world.alice.device.keys.sync_stored_form())?;
@@ -504,17 +509,21 @@ async fn play(case: SecretsCase, world: &World, member_keyfile: &Path) -> Result
             carol.open(&read, &VAULT_ID);
         }
         SecretsCase::WrongEpoch => {
-            let next = world.alice.device.node.create_doc().await?;
-            let epoch = world.epoch(&VAULT_ID, &next, 2)?;
+            let alice = &world.alice.device.node;
+            let next = alice.create_doc().await?;
+            let next_ticket = alice.share_doc(next.clone(), true).await?;
+            let epoch = world.epoch(&VAULT_ID, &next_ticket, 2)?.vault_epoch;
             let moved = world.alice.write(&world.fleet, epoch_input(epoch)).await?;
             world.bob.wait_for(world, &[moved]).await?;
-            let mut later = rewritten(world, EPOCH_AT..KEYFILE_AT, &2u64.to_be_bytes());
+            let mut later = rewritten(world, EPOCH_AT..FACTORS_AT, &2u64.to_be_bytes());
             later[DOC_ID_AT..MEMBER_AT].copy_from_slice(&unhex(&next)?);
             let read = written_then_read(world, &world.alice, &thief, later).await?;
             world.bob.open(&read, &VAULT_ID);
         }
         SecretsCase::WrongVault => {
-            let other = world.epoch(&OTHER_VAULT_ID, &world.vault_doc, 1)?;
+            let other = world
+                .epoch(&OTHER_VAULT_ID, &world.vault_ticket, 1)?
+                .vault_epoch;
             let written = world.alice.write(&world.fleet, epoch_input(other)).await?;
             world.bob.wait_for(world, &[written]).await?;
             let elsewhere = rewritten(world, 0..DOC_ID_AT, &OTHER_VAULT_ID);
@@ -522,11 +531,11 @@ async fn play(case: SecretsCase, world: &World, member_keyfile: &Path) -> Result
             world.bob.open(&read, &OTHER_VAULT_ID);
         }
         SecretsCase::Swapped => {
-            let keyfile_envelope = &world.for_bob[KEYFILE_AT..TICKET_LENGTH_AT];
+            let factors_envelope = &world.for_bob[FACTORS_AT..TICKET_LENGTH_AT];
             let mut swapped = world.for_bob[..TICKET_LENGTH_AT].to_vec();
-            let length = u16::try_from(keyfile_envelope.len()).expect("an envelope's length fits");
+            let length = u16::try_from(factors_envelope.len()).expect("an envelope's length fits");
             swapped.extend_from_slice(&length.to_be_bytes());
-            swapped.extend_from_slice(keyfile_envelope);
+            swapped.extend_from_slice(factors_envelope);
             let read = written_then_read(world, &world.alice, &thief, swapped).await?;
             world.bob.open(&read, &VAULT_ID);
         }
@@ -539,14 +548,8 @@ async fn play(case: SecretsCase, world: &World, member_keyfile: &Path) -> Result
                 .node
                 .share_doc(next.clone(), true)
                 .await?;
-            let epoch = world.epoch(&VAULT_ID, &next, 2)?;
-            let rekeyed = world.alice.write(&world.fleet, epoch_input(epoch)).await?;
-            // Sealed at the epoch Alice now reads.
-            let for_alice = world.seal(&world.alice, &world.alice, &next_ticket).await?;
-            let written = [
-                rekeyed,
-                world.alice.write(&world.fleet, secrets(for_alice)).await?,
-            ];
+            let epoch = world.epoch(&VAULT_ID, &next_ticket, 2)?;
+            let written = world.write_epoch(epoch).await?;
             world.bob.wait_for(world, &written).await?;
             let read = world.bob.read(world).await?;
             world.bob.open(&read, &VAULT_ID);
@@ -557,14 +560,25 @@ async fn play(case: SecretsCase, world: &World, member_keyfile: &Path) -> Result
     Ok(())
 }
 
-/// `account-vault-secrets`: run one case end to end. `vault_keyfile` is the
-/// vault's keyfile; Bob stores the keyfile key he opens at
-/// `member_keyfile`.
-pub async fn run(case: SecretsCase, vault_keyfile: &Path, member_keyfile: &Path) -> Result<()> {
+/// Where Bob stores what he opens: the keyfile's key, as a raw keyfile, and
+/// the vault's password.
+pub struct MemberStores<'a> {
+    pub keyfile: &'a Path,
+    pub password: &'a Path,
+}
+
+/// `account-vault-secrets`: run one case end to end. `vault_keyfile` and
+/// `password` are the vault's; Bob stores what he opens in `stores`.
+pub async fn run(
+    case: SecretsCase,
+    vault_keyfile: &Path,
+    password: String,
+    stores: &MemberStores<'_>,
+) -> Result<()> {
     let keyfile = std::fs::read(vault_keyfile)
         .with_context(|| format!("read keyfile {}", vault_keyfile.display()))?;
-    let world = create(keyfile).await?;
-    play(case, &world, member_keyfile).await?;
+    let world = create(keyfile, password.into_bytes()).await?;
+    play(case, &world, stores).await?;
     println!("result: done");
     Ok(())
 }

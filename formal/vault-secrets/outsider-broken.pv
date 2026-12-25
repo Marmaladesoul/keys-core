@@ -1,0 +1,12 @@
+(* outsider.pv with the classical break in the attacker's hands from the
+   start. The first is expected to fail: the break gives the document's
+   secret from its id, and the attacker has the keyfile, so it has all a
+   holder has. A vault is past this at its first re-key, which makes a
+   keyfile nobody outside it holds. The password stays secret: it is sealed
+   under a key that is neither. *)
+
+query e: bitstring, k: bitstring;
+  event(MemberTook(e, k)) ==> event(HolderChose(e, k)).
+weaksecret thePassword.
+
+process ClassicalBroken | OutsiderWorld
