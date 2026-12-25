@@ -718,6 +718,21 @@ mod written_not_recorded_tests {
             .expect("drop the record-fault trigger");
     }
 
+    /// Whether the KDBX file at `path` opens under `password` — the honest
+    /// "which factor does the on-disk file take now?" check, a fresh open of
+    /// the bytes rather than anything the engine remembers.
+    fn opens_under(path: &str, password: &str) -> bool {
+        let Ok(opened) = Kdbx::open(path) else {
+            return false;
+        };
+        let Ok(headered) = opened.read_header() else {
+            return false;
+        };
+        headered
+            .unlock(&CompositeKey::from_password(password.as_bytes()))
+            .is_ok()
+    }
+
     /// Field values for a throwaway entry, built-in icon, no custom fields.
     fn new_entry(title: &str) -> NewEntryFields {
         NewEntryFields {
@@ -844,6 +859,20 @@ mod written_not_recorded_tests {
         // is exactly why the caller must be told the write took effect.
         let after = std::fs::read(&s.vault_path).expect("read vault after re-key");
         assert_ne!(after, before, "the re-key wrote the file despite the fault");
+
+        // The file now opens under the NEW password and no longer under the
+        // OLD one: the re-key took effect on disk. This is the lock-out
+        // precondition — a caller that kept the old factor would be stranded —
+        // and so exactly why the typed outcome must tell the caller the write
+        // took effect.
+        assert!(
+            opens_under(&s.vault_path, NEW_PASSWORD),
+            "the re-keyed file opens under the new password",
+        );
+        assert!(
+            !opens_under(&s.vault_path, PASSWORD),
+            "the old password no longer opens the re-keyed file",
+        );
     }
 
     /// The same for the plain direct save verb `save_to_kdbx`: a landed write
@@ -866,6 +895,123 @@ mod written_not_recorded_tests {
         assert!(
             matches!(err, crate::EngineError::SaveWrittenNotRecorded),
             "a direct-verb save written-but-unrecorded must be typed, got {err:?}",
+        );
+    }
+
+    /// After a record fault leaves a save written-but-unrecorded, the NEXT
+    /// ordinary save on the same engine heals it: the merged-file mark the
+    /// faulted write set (before the correspondence step the fault aborts)
+    /// lets this save recognise its own on-disk file and record it, rather
+    /// than refusing it forever as changed.
+    #[test]
+    fn a_written_not_recorded_save_is_healed_by_the_next_save() {
+        let s = synced();
+        mutate(&s);
+
+        let conn = keyed_conn(&s.db_path);
+        install_record_fault(&conn);
+        let err = s
+            .runtime
+            .block_on(
+                s.engine
+                    .save_to_kdbx(s.vault_path.clone(), PASSWORD.to_owned(), None),
+            )
+            .expect_err("the record fault surfaces as written-not-recorded");
+        assert!(
+            matches!(err, crate::EngineError::SaveWrittenNotRecorded),
+            "expected the typed outcome, got {err:?}",
+        );
+        assert!(
+            s.engine.persistence_state().expect("state").is_dirty,
+            "the faulted save left the mirror still owing a write",
+        );
+
+        // Clear the fault; the next save must record what the faulted one
+        // wrote and leave the mirror no longer owing.
+        drop_record_fault(&conn);
+        s.runtime
+            .block_on(
+                s.engine
+                    .save_to_kdbx(s.vault_path.clone(), PASSWORD.to_owned(), None),
+            )
+            .expect("the next save heals the written-not-recorded state");
+        assert!(
+            !s.engine.persistence_state().expect("state").is_dirty,
+            "the heal left the mirror no longer owing a write",
+        );
+    }
+
+    /// `save_to_new_kdbx` (a new vault file) surfaces the typed outcome on a
+    /// record fault too, not `Internal`.
+    #[test]
+    fn a_save_to_new_kdbx_written_but_not_recorded_is_typed_not_internal() {
+        let s = synced();
+        let new_path = format!("{}.new", s.vault_path);
+
+        let conn = keyed_conn(&s.db_path);
+        install_record_fault(&conn);
+        let err = s
+            .runtime
+            .block_on(s.engine.save_to_new_kdbx(
+                new_path.clone(),
+                PASSWORD.to_owned(),
+                None,
+                true,
+                None,
+            ))
+            .expect_err("the record fault surfaces an error");
+        assert!(
+            matches!(err, crate::EngineError::SaveWrittenNotRecorded),
+            "a new-file save written-but-unrecorded must be typed, got {err:?}",
+        );
+        assert!(
+            std::path::Path::new(&new_path).exists(),
+            "the new file's bytes landed despite the fault",
+        );
+    }
+
+    /// `sync_with_disk`'s write-back arm surfaces the typed outcome on a record
+    /// fault too. A local edit the file lacks, plus another app's edit to the
+    /// file, makes sync merge the two and then write the merged result back —
+    /// the write-back arm — where the fault lands on its record step. (A bare
+    /// local edit with the file unchanged is the save path, not sync's, so sync
+    /// would report `UpToDate` and write nothing.)
+    #[test]
+    fn a_sync_write_back_written_but_not_recorded_is_typed_not_internal() {
+        let s = synced();
+        mutate(&s);
+
+        // Another app adds an entry to the file, so the mirror (which also
+        // holds the local edit) and the file each have something the other
+        // lacks: sync merges, then owes the file the merged result.
+        let mut theirs = Kdbx::open(&s.vault_path)
+            .expect("open the file")
+            .read_header()
+            .expect("read its header")
+            .unlock(&CompositeKey::from_password(PASSWORD.as_bytes()))
+            .expect("unlock it");
+        let root = theirs.vault().root.id;
+        theirs
+            .add_entry(root, NewEntry::new("from another app"))
+            .expect("add an entry");
+        std::fs::write(&s.vault_path, theirs.save_to_bytes().expect("serialise"))
+            .expect("write another app's file");
+
+        let conn = keyed_conn(&s.db_path);
+        install_record_fault(&conn);
+        let err = s
+            .runtime
+            .block_on(s.engine.sync_with_disk(
+                s.vault_path.clone(),
+                PASSWORD.to_owned(),
+                None,
+                None,
+                None,
+            ))
+            .expect_err("the record fault surfaces an error");
+        assert!(
+            matches!(err, crate::EngineError::SaveWrittenNotRecorded),
+            "a sync write-back written-but-unrecorded must be typed, got {err:?}",
         );
     }
 

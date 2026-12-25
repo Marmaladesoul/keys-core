@@ -195,6 +195,50 @@ fn fixture() -> Fixture {
     }
 }
 
+/// A new vault file whose settle fails AFTER the durable write surfaces the
+/// typed `SaveWrittenNotRecorded`, not a bare error: the file's bytes are on
+/// disk, so the caller must keep it rather than treat the save as failed.
+///
+/// The fault is a trigger armed from the pre-settle interpose — after
+/// `record_after_write` has already run clean — so it lands precisely on the
+/// new-file settle tail (`settle_new_file`), the step that used to escape the
+/// written-not-recorded wrap and reach a client as `Internal`.
+#[test]
+fn a_new_vault_file_whose_settle_fails_is_written_not_recorded() {
+    let mut f = fixture();
+    let new_path = f.kdbx_path.with_file_name("new-vault.kdbx");
+    let mut envelope = Kdbx::create_empty_v4_with_protector(&composite(), "new", Some(plain()))
+        .expect("create a new envelope");
+
+    let db_path = f.db_path.clone();
+    crate::save::arm_pre_settle_interpose(move || {
+        let conn = keyed_conn(&db_path);
+        conn.execute_batch(
+            "CREATE TRIGGER fail_settle BEFORE INSERT ON setting \
+             WHEN NEW.key = 'kdbx_state_signature_mtime_ms' \
+             BEGIN SELECT RAISE(ABORT, 'injected settle fault'); END;",
+        )
+        .expect("install the settle-fault trigger");
+    });
+
+    let err = crate::save::save_new(
+        &mut f.engine,
+        &new_path,
+        &mut envelope,
+        crate::save::NewFileRole::VaultFile,
+        None,
+    )
+    .expect_err("a settle fault after the write surfaces an error");
+    assert!(
+        matches!(err, crate::EngineError::SaveWrittenNotRecorded(_)),
+        "a new-file settle-tail failure must be typed written-not-recorded, got {err:?}",
+    );
+    assert!(
+        new_path.exists(),
+        "the new vault file's bytes landed despite the settle fault",
+    );
+}
+
 /// A peer's replica of the saved vault, with `seed` retitled and given
 /// another username.
 fn peer(f: &Fixture, title: &str, username: &str) -> Vault {
