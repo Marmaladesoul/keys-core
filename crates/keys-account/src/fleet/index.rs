@@ -31,6 +31,7 @@ use keys_pairing::vault_seal::{KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES};
 use keys_pairing::{AccountKeys, DeviceVaultKey};
 
 use super::intent::SwitchIntent;
+use super::limits::AccountFull;
 use super::read::{FleetDevice, FleetVault, FleetView};
 use super::record::{
     DeviceId, FleetRecord, HeadHash, Holding, MAX_PEER_HEADS, VaultEpoch, VaultId, move_keys,
@@ -101,6 +102,11 @@ pub enum IndexRefused {
     /// sealed it.
     #[error("the vault's keyfile key isn't the one the account committed to")]
     KeyfileDiffers,
+    /// The vault isn't indexed, and the account indexes the most vaults it
+    /// may ([`super::MAX_ACCOUNT_VAULTS`]): a vault already indexed is
+    /// still finished or taken part in.
+    #[error(transparent)]
+    Full(#[from] AccountFull),
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
 }
@@ -173,6 +179,7 @@ pub fn plan_index(
             if let Some(moved) = moved_off(view, &vault.doc_id) {
                 return Err(IndexRefused::DocMovedOff(moved));
             }
+            view.room_for_vault()?;
             let epoch = VaultEpoch::sign(
                 account,
                 &vault.vault_id,

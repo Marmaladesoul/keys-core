@@ -5140,6 +5140,63 @@ mod index {
         assert_eq!(plan(&fleet, &whole), Ok(vec![]));
     }
 
+    /// Epochs for `count` vaults other than [`VAULT`], each on a document of
+    /// its own.
+    fn other_vaults(fleet: &Fleet, count: usize) -> Vec<FleetRecord> {
+        (0..count)
+            .map(|n| {
+                let n = u8::try_from(n).expect("few enough");
+                FleetRecord::VaultEpoch(VaultEpoch::sign(
+                    &fleet.account,
+                    &[n; 16],
+                    &[n; 32],
+                    FIRST_VAULT_EPOCH,
+                    &KEYFILE_KEY,
+                    &[],
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_vault_past_the_most_an_account_indexes_is_refused_and_one_indexed_still_finishes() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let almost = written(
+            &fleet,
+            &read,
+            &fleet.alice,
+            2,
+            &other_vaults(&fleet, MAX_ACCOUNT_VAULTS - 1),
+        );
+        assert_eq!(almost.view.room_for_vault(), Ok(()));
+        assert!(plan(&fleet, &almost).is_ok());
+
+        let full = written(
+            &fleet,
+            &read,
+            &fleet.alice,
+            2,
+            &other_vaults(&fleet, MAX_ACCOUNT_VAULTS),
+        );
+        assert_eq!(full.view.room_for_vault(), Err(AccountFull::Vaults));
+        assert_eq!(
+            plan(&fleet, &full),
+            Err(IndexRefused::Full(AccountFull::Vaults))
+        );
+
+        // The 50th, its epoch written before the account filled: what is
+        // left of it is still planned.
+        let mut records = other_vaults(&fleet, MAX_ACCOUNT_VAULTS - 1);
+        records.push(plan(&fleet, &read).expect("plans").remove(0));
+        let epoch_only = written(&fleet, &read, &fleet.alice, 2, &records);
+        assert_eq!(epoch_only.view.room_for_vault(), Err(AccountFull::Vaults));
+        assert_eq!(
+            kinds(&plan(&fleet, &epoch_only).expect("plans")),
+            [FleetKind::VaultSecrets, FleetKind::Holding]
+        );
+    }
+
     #[test]
     fn indexing_is_refused_where_it_would_mislead() {
         let fleet = Fleet::new();

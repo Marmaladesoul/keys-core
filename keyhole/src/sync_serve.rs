@@ -264,6 +264,11 @@ pub struct Serve {
     /// Put the vault into the account's index once the run has its
     /// document.
     pub index_vault: bool,
+    /// Grow the account by fiat to this many current devices
+    /// ([`crate::sync_fill`]).
+    pub fill_devices: Option<usize>,
+    /// Grow the account by fiat to this many indexed vaults.
+    pub fill_vaults: Option<usize>,
     /// Let the vault go once it runs and the fleet indexes it, or, indexed
     /// by this run, without waiting for the fleet to say so: release it, and
     /// on success move the vault file aside, with its mirror if that holds
@@ -400,13 +405,11 @@ pub async fn run(serve: Serve) -> Result<()> {
             bail!("the device already has a document for the vault")
         }
         (DocSource::Create(ticket_file), None) => {
-            service.set_desired(Vec::new()).await?;
-            let doc = service.create_doc(VAULT_ID.to_owned()).await?;
-            write_whole(&doc_file, hex(&doc).as_bytes())?;
-            println!("serve: doc {}", hex(&doc));
-            let ticket = service.share_ticket(VAULT_ID.to_owned()).await?;
-            write_whole(ticket_file, ticket.as_bytes())?;
-            println!("serve: ticket written");
+            if !create_and_share(&service, &doc_file, ticket_file).await? {
+                service.shutdown().await;
+                println!("serve: stopped");
+                return Ok(());
+            }
         }
         (DocSource::Join(ticket_file), None) => {
             service.set_desired(Vec::new()).await?;
@@ -420,6 +423,9 @@ pub async fn run(serve: Serve) -> Result<()> {
         }
     }
 
+    if serve.fill_devices.is_some() || serve.fill_vaults.is_some() {
+        crate::sync_fill::fill(&service, device, serve.fill_devices, serve.fill_vaults).await?;
+    }
     if !serve.also_reads.is_empty() {
         let accounts = other_accounts(&serve.also_reads)?;
         println!("serve: reading other accounts {}", accounts.len());
@@ -449,6 +455,46 @@ pub async fn run(serve: Serve) -> Result<()> {
     service.shutdown().await;
     println!("serve: stopped");
     result
+}
+
+/// Makes the vault a document and writes a ticket for it to `ticket_file`;
+/// whether it made one ([`create_doc`]).
+async fn create_and_share(
+    service: &SyncService,
+    doc_file: &Path,
+    ticket_file: &Path,
+) -> Result<bool> {
+    service.set_desired(Vec::new()).await?;
+    let Some(doc) = create_doc(service).await? else {
+        return Ok(false);
+    };
+    write_whole(doc_file, hex(&doc).as_bytes())?;
+    println!("serve: doc {}", hex(&doc));
+    let ticket = service.share_ticket(VAULT_ID.to_owned()).await?;
+    write_whole(ticket_file, ticket.as_bytes())?;
+    println!("serve: ticket written");
+    Ok(true)
+}
+
+/// Makes the vault a document, as a client does when the user turns its
+/// sync on: asked again while the account hasn't been read yet. A refusal
+/// is printed (`serve: create refused (…)`), and nothing is made: the vault
+/// goes on unsynced, its file untouched.
+async fn create_doc(service: &SyncService) -> Result<Option<Vec<u8>>> {
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    loop {
+        match service.create_doc(VAULT_ID.to_owned()).await {
+            Ok(doc) => return Ok(Some(doc)),
+            Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(SYNC_POLL).await;
+            }
+            Err(error @ SyncVerbError::AccountFull { .. }) => {
+                println!("serve: create refused ({error:?})");
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// The vault's document as `doc_file` keeps it, or as the core's `doc_of`
@@ -858,6 +904,8 @@ struct Reported {
     node: String,
     account: String,
     roster: Option<usize>,
+    /// How many vaults the account indexes, as the last read in full said.
+    vaults: Option<usize>,
     /// The last `yet-to-follow=` line.
     standing: String,
     epoch: Option<u64>,
@@ -894,6 +942,16 @@ impl Reported {
                 println!("serve: roster {size}");
             }
             self.roster = roster;
+        }
+        let vaults = crate::sync_account::read_in_full(service)
+            .then(|| service.account_status().read)
+            .flatten()
+            .map(|read| read.vaults.len());
+        if vaults.is_some() && vaults != self.vaults {
+            if let Some(count) = vaults {
+                println!("serve: account vaults {count}");
+            }
+            self.vaults = vaults;
         }
         let account_status = service.account_status();
         let standing = describe_standing(&account_status);

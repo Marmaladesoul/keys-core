@@ -242,6 +242,11 @@ pub enum AccountFfiError {
     /// user writes that vault off by name and adds it to the account again.
     #[error("a vault's epoch can't go any higher; write it off and add it again")]
     RemovalVaultEpochExhausted,
+    /// The device running the removal would write more to the new document
+    /// than a reader takes from one device: the account holds more vaults
+    /// than it supports. Nothing was written; remove vaults first.
+    #[error("the account holds too much for a removal to carry over")]
+    RemovalTooLarge,
 }
 
 impl From<kp::StoredKeysError> for AccountFfiError {

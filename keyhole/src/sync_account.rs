@@ -43,7 +43,8 @@ use keys_ffi::keys_iroh_sync::{
 };
 use keys_ffi::{
     FleetKey, FleetReadResult, PairingAccountKeys, PairingDeviceKeys, SyncAccount, SyncAccountNode,
-    SyncAccountPhase, SyncAccountProblem, SyncAccountStatus, SyncService, generate_pairing_account,
+    SyncAccountPhase, SyncAccountProblem, SyncAccountStatus, SyncService, SyncVerbError,
+    generate_pairing_account,
 };
 
 use crate::account::{
@@ -154,7 +155,7 @@ pub async fn set_up(
         AccountSource::Fresh { .. } => {}
     }
     if let Some(rendezvous) = &setup.add_device {
-        links.push(add_device(service, dir, rendezvous, reach, setup.flipped).await?);
+        links.extend(add_device(service, dir, rendezvous, reach, setup.flipped).await?);
     }
     if let Some(sheet) = &setup.sheet {
         let fresh = match &setup.source {
@@ -164,7 +165,11 @@ pub async fn set_up(
         links.extend(pair_sheet(service, dir, fresh, sheet, reach).await?);
     }
     if !links.is_empty() {
-        wait_for_pair(service, reach).await?;
+        let partners: Vec<Vec<u8>> = links
+            .iter()
+            .map(|verified| verified.link.peer_endpoint_id())
+            .collect();
+        wait_for_pair(service, reach, &partners).await?;
         hold_until_read(Arc::clone(service), reach, links);
     }
     Ok(())
@@ -288,16 +293,37 @@ async fn join_from(
     Ok(())
 }
 
+/// A ticket for the fleet document, for a pairing bundle: asked again while
+/// the account hasn't been read yet. Refused once the account has the most
+/// devices it may, which is printed (`serve: add device refused (…)`): no
+/// pairing starts and nothing is sent.
+async fn fleet_ticket(service: &SyncService) -> Result<Option<String>> {
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    loop {
+        match service.share_fleet().await {
+            Ok(ticket) => return Ok(Some(ticket)),
+            Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(SYNC_POLL).await;
+            }
+            Err(error @ SyncVerbError::AccountFull { .. }) => {
+                println!("serve: add device refused ({error:?})");
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// Add Device on the side already in the account: pairs on the service's
 /// node, sends the bundle with a ticket for the fleet document, and writes
-/// the new device's enrolment.
+/// the new device's enrolment. Nothing, if the account has no room for it.
 async fn add_device(
     service: &SyncService,
     dir: &Path,
     rendezvous: &Path,
     reach: Reach,
     flipped: bool,
-) -> Result<Verified> {
+) -> Result<Option<Verified>> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
     // A client offers Add Device once the account's document is open: on a
@@ -309,7 +335,9 @@ async fn add_device(
         }
         tokio::time::sleep(SYNC_POLL).await;
     }
-    let ticket = service.share_fleet().await?;
+    let Some(ticket) = fleet_ticket(service).await? else {
+        return Ok(None);
+    };
     let node = service.account_node().await?;
     let (enrolment, verified) = pair_in(
         node.as_ref(),
@@ -323,7 +351,7 @@ async fn add_device(
     )
     .await?;
     write_enrolment(service, enrolment).await?;
-    Ok(verified)
+    Ok(Some(verified))
 }
 
 /// Adds the other device over a verified pairing: sends the bundle with a
@@ -338,7 +366,9 @@ async fn hand_over_into_fleet(
 ) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
-    let ticket = service.share_fleet().await?;
+    let Some(ticket) = fleet_ticket(service).await? else {
+        return Ok(());
+    };
     let enrolment = hand_over(
         verified,
         TRUSTED,
@@ -441,11 +471,15 @@ fn side(fresh: Option<&str>) -> &'static str {
 /// Waits until the service's read of the fleet holds both paired devices,
 /// each with its name and what it says about itself: what each side wrote
 /// takes a moment to sync across.
-async fn wait_for_pair(service: &SyncService, reach: Reach) -> Result<()> {
+async fn wait_for_pair(service: &SyncService, reach: Reach, partners: &[Vec<u8>]) -> Result<()> {
     let deadline = tokio::time::Instant::now() + reach.wait();
     loop {
         let status = service.account_status();
-        if status.read.as_ref().is_some_and(paired) {
+        if status
+            .read
+            .as_ref()
+            .is_some_and(|read| paired(read, partners))
+        {
             println!("serve: account paired");
             return Ok(());
         }
@@ -459,15 +493,18 @@ async fn wait_for_pair(service: &SyncService, reach: Reach) -> Result<()> {
     }
 }
 
-/// Every device the fleet lists has said its name and what it is, and
-/// there are at least the two a pairing makes: a device paired into a
-/// larger account sees the others too.
-fn paired(read: &FleetReadResult) -> bool {
+/// The fleet lists at least the two devices a pairing makes, and the
+/// device at the other end of each pairing (by the endpoint it paired
+/// from) has said its name and what it is. Only those: a device in a
+/// larger account may never say what it is (a made-up one, written by
+/// fiat), and the others' records come with them anyway.
+fn paired(read: &FleetReadResult, partners: &[Vec<u8>]) -> bool {
     read.devices.len() >= PAIRED_FLEET_DEVICES
-        && read
-            .devices
-            .iter()
-            .all(|d| d.name.is_some() && d.info.is_some())
+        && partners.iter().all(|partner| {
+            read.devices.iter().any(|d| {
+                d.enrolment.endpoint_id == *partner && d.name.is_some() && d.info.is_some()
+            })
+        })
 }
 
 /// Keeps `links` open, while the service runs on, until its read of the

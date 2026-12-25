@@ -183,6 +183,26 @@ pub enum SyncIngestOutcome {
     ConflictsHeld,
 }
 
+/// What the account holds the most it may of: nothing more of it can be
+/// added. An account already past either goes on opening, syncing and
+/// removing; only adding is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncAccountFull {
+    /// It has the most devices it may (16).
+    Devices,
+    /// It indexes the most vaults it may (50).
+    Vaults,
+}
+
+impl From<keys_account::fleet::AccountFull> for SyncAccountFull {
+    fn from(full: keys_account::fleet::AccountFull) -> Self {
+        match full {
+            keys_account::fleet::AccountFull::Devices => Self::Devices,
+            keys_account::fleet::AccountFull::Vaults => Self::Vaults,
+        }
+    }
+}
+
 /// Whether a removal finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SyncRemoval {
@@ -527,6 +547,11 @@ pub enum SyncVerbError {
     TooManyRemovals,
     #[error("too many vaults")]
     TooManyVaults,
+    /// The account holds the most it may of what this would add: nothing
+    /// was made or shared (`create_doc`: the vault stays unsynced;
+    /// `share_fleet`: no bundle goes).
+    #[error("the account holds the most it can ({full:?})")]
+    AccountFull { full: SyncAccountFull },
     #[error("the vault was removed, or the caller stopped waiting")]
     Superseded,
     #[error("a create or join for the vault is still running")]
@@ -1402,6 +1427,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::StateUnwritable => Self::StateUnwritable,
             ks::VerbError::TooManyRemovals => Self::TooManyRemovals,
             ks::VerbError::TooManyVaults => Self::TooManyVaults,
+            ks::VerbError::AccountFull(full) => Self::AccountFull { full: full.into() },
             ks::VerbError::Superseded => Self::Superseded,
             ks::VerbError::PairingInFlight => Self::PairingInFlight,
             ks::VerbError::NoSuchKdfChange => Self::NoSuchKdfChange,

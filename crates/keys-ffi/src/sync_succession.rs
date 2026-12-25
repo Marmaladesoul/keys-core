@@ -226,6 +226,10 @@ pub enum SyncRemovalRefused {
     /// A re-keyed vault's ticket isn't the write ticket of its new
     /// document.
     VaultTicketInvalid { vault_id: Vec<u8> },
+    /// This device would write more to the account's new document than a
+    /// reader takes from one device: the account holds more vaults than it
+    /// supports. Nothing was written; remove vaults first.
+    TooLarge,
 }
 
 fn ids(vaults: Vec<keys_account::fleet::VaultId>) -> Vec<Vec<u8>> {
@@ -284,6 +288,7 @@ impl From<RemovalRefused> for SyncVerbError {
             RemovalRefused::VaultTicketNotForDocument(id) => R::VaultTicketInvalid {
                 vault_id: id.to_vec(),
             },
+            RemovalRefused::TooLarge => R::TooLarge,
             // Sealing or signing failed: no record was made.
             RemovalRefused::Seal(_) | RemovalRefused::Record(_) | RemovalRefused::Random => {
                 return Self::Unsealable;

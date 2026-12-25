@@ -295,6 +295,13 @@ pub enum RemovalRefused {
     /// which only its holders have.
     #[error("a re-keyed vault's move isn't from an epoch the remover holds")]
     MoveUnproven(VaultId),
+    /// The device running the removal would write more entries to the new
+    /// document than a reader takes from one writer, so no device would
+    /// ever read the account in full again: it is past the size an account
+    /// may grow to ([`super::MAX_ACCOUNT_VAULTS`]). Nothing is written; the
+    /// user removes vaults first.
+    #[error("the account holds too much for a removal to carry over")]
+    TooLarge,
     /// The system random source failed while signing: nothing was made.
     #[error("the system random source failed")]
     Random,

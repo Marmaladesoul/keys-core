@@ -38,6 +38,7 @@ mod pairing_frames;
 mod pairing_net;
 mod save_owed;
 mod sync_account;
+mod sync_fill;
 mod sync_serve;
 mod sync_succession;
 
@@ -1833,6 +1834,15 @@ enum Command {
         /// epoch.
         #[arg(long)]
         index_vault: bool,
+        /// Before anything else the run does with the vault, write made-up
+        /// devices' enrolments, signed by the account, until it has this
+        /// many current devices: past the account's limit if asked.
+        #[arg(long)]
+        fill_devices: Option<usize>,
+        /// As `--fill-devices`, with made-up vaults' epochs on documents
+        /// nobody syncs, until the account indexes this many.
+        #[arg(long)]
+        fill_vaults: Option<usize>,
         /// Let the vault go once it runs and the fleet indexes it (with
         /// --index-vault, at once), then keep the copy aside and end the run.
         #[arg(long)]
@@ -2323,6 +2333,8 @@ async fn main() -> Result<()> {
             add_device,
             flipped,
             index_vault,
+            fill_devices,
+            fill_vaults,
             release,
             move_vault_unproven,
             exhaust_vault_epoch,
@@ -2393,6 +2405,8 @@ async fn main() -> Result<()> {
                 keyfile,
                 keyfile_path: keyfile_path.clone(),
                 index_vault,
+                fill_devices,
+                fill_vaults,
                 release,
                 move_vault_unproven: match (move_vault_unproven, exhaust_vault_epoch) {
                     (true, _) => Some(sync_serve::UnprovenEpoch::Next),

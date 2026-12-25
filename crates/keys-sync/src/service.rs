@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use keys_account::Roster;
-use keys_account::fleet::{FleetRecord, HeadHash, PersonId, SwitchIntent, SwitchIntentRefused};
+use keys_account::fleet::{
+    AccountFull, FleetRecord, HeadHash, PersonId, SwitchIntent, SwitchIntentRefused,
+};
 use keys_account::friendship::FriendshipPlace;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceVaultKey};
@@ -95,6 +97,13 @@ pub enum VerbError {
     /// More vaults than the core keeps records for.
     #[error("too many vaults")]
     TooManyVaults,
+    /// The account's latest read shows it holds the most it may of what
+    /// this would add ([`keys_account::fleet::MAX_ACCOUNT_DEVICES`],
+    /// [`keys_account::fleet::MAX_ACCOUNT_VAULTS`]): nothing was made or
+    /// shared. Only adding is refused; the client says the account holds
+    /// the most it can.
+    #[error(transparent)]
+    AccountFull(AccountFull),
     /// The vault was removed before this pairing finished, or no one was
     /// still waiting for its answer; a document the vault didn't already
     /// hold was let go.
@@ -387,10 +396,13 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// A ticket for the account's fleet document: its write secret, for a
-    /// pairing bundle and nothing else.
+    /// pairing bundle and nothing else. Refused, so no bundle goes, once the
+    /// account has the most devices it may.
     ///
     /// # Errors
-    /// [`VerbError::NoAccount`], or the transport's.
+    /// [`VerbError::NoAccount`]; [`VerbError::FleetUnread`] before the
+    /// account's first read (ask again); [`VerbError::AccountFull`] with
+    /// [`AccountFull::Devices`]; or the transport's.
     pub async fn share_fleet(&self) -> Result<String, VerbError> {
         self.ask(|reply| Input::ShareFleet { reply }).await
     }
@@ -536,7 +548,14 @@ impl<B: TransportBinder> SyncService<B> {
     /// created publishes at once. A vault that opens without a keyfile is
     /// refused ([`VerbError::KeyfileRequired`]), as it is by [`Self::join`]
     /// and [`Self::share_ticket`]. It returns once the core has written its
-    /// own record of the document, as [`Self::join`] does.
+    /// own record of the document, as [`Self::join`] does. With an account
+    /// named, a vault is synced only to be indexed, so nothing is made
+    /// while the account's latest read indexes the most vaults it may
+    /// ([`VerbError::AccountFull`] with [`AccountFull::Vaults`]), nor
+    /// until a read of it missed nothing ([`VerbError::FleetUnread`]: ask
+    /// again): the
+    /// vault stays as it is, unsynced. Two devices adding at once can each
+    /// pass this, so indexing checks again ([`Self::index_vault`]).
     ///
     /// # Errors
     /// [`VerbError`].
