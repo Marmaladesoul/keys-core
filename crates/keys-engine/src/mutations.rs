@@ -897,14 +897,15 @@ pub(crate) fn create_entry_with_attachments(
     fingerprint_key: &[u8; 32],
     protector: &dyn FieldProtector,
     group_uuid: Uuid,
-    fields: NewEntryFields,
+    mut fields: NewEntryFields,
+    custom_icon_png: Option<&[u8]>,
     edits: AttachmentEdits,
     now: i64,
     new_uuid: Uuid,
     carry_attachment_names: bool,
     expires_at: Option<i64>,
     limit: usize,
-) -> Result<(Uuid, EntryRevision), EngineError> {
+) -> Result<(Uuid, EntryRevision, bool), EngineError> {
     for cf in &fields.custom_fields {
         refuse_reserved_field_name(&cf.name)?;
     }
@@ -923,6 +924,19 @@ pub(crate) fn create_entry_with_attachments(
 
     let adding: Vec<&[u8]> = edits.put.iter().map(|a| a.bytes.as_slice()).collect();
     ensure_room_for(&tx, &adding, limit)?;
+
+    // Rehome a carried custom icon inside this transaction, so a create that
+    // fails below rolls the icon row back too rather than orphaning it in the
+    // content-addressed pool. Only when the caller both asks for a custom icon
+    // and supplies its bytes; a `Custom` icon with no bytes names one already
+    // in this vault's pool and is written as-is.
+    let icon_inserted = if let (IconRef::Custom(_), Some(png)) = (&fields.icon, custom_icon_png) {
+        let (uuid, inserted) = crate::meta::add_custom_icon_dedup(&tx, png)?;
+        fields.icon = IconRef::Custom(uuid);
+        inserted
+    } else {
+        false
+    };
 
     write_new_entry_fields(
         &tx,
@@ -958,7 +972,7 @@ pub(crate) fn create_entry_with_attachments(
     // before the commit, with the session key already held.
     let revision = read_entry_content(&tx, &entry_uuid_str, &session)?.revision(fingerprint_key);
     tx.commit()?;
-    Ok((new_uuid, revision))
+    Ok((new_uuid, revision, icon_inserted))
 }
 
 fn insert_tags(tx: &Transaction<'_>, entry_uuid: &str, tags: &[String]) -> Result<(), EngineError> {
@@ -4599,6 +4613,7 @@ mod tests {
                 &protector,
                 root,
                 new_fields("New"),
+                None,
                 edits,
                 1,
                 Uuid::new_v4(),
@@ -4742,6 +4757,7 @@ mod tests {
             &protector,
             root,
             new_fields("New"),
+            None,
             edits,
             1,
             Uuid::new_v4(),
@@ -4772,6 +4788,7 @@ mod tests {
             &protector,
             root,
             new_fields("New"),
+            None,
             AttachmentEdits {
                 put: Vec::new(),
                 remove: vec!["ghost".to_owned()],
@@ -4808,6 +4825,7 @@ mod tests {
             &protector,
             root,
             new_fields("New"),
+            None,
             AttachmentEdits {
                 put: vec![
                     crate::model::NewAttachment {
@@ -5103,10 +5121,9 @@ mod tests {
         let root = root_group(&conn);
         assert_eq!(count(&conn, "meta_custom_icon"), 0, "the pool starts empty");
         // A carrier with a custom icon and an attachment that overflows the
-        // vault. The icon is rehomed into the target's pool before the
-        // create-entry transaction, so the up-front room check must refuse the
-        // oversized attachment first — otherwise a refused import strands an
-        // orphan icon the entry never references.
+        // vault. The icon is rehomed inside the create-entry transaction, so a
+        // refused import — the in-transaction room check rejects the oversized
+        // attachment before the icon is written — strands no orphan icon.
         let mut entry = importable(vec![att("big", &[0_u8; 20])]);
         entry.icon = IconRef::Custom(Uuid::new_v4());
         entry.custom_icon_png = Some(b"icon-bytes".to_vec());
@@ -5125,6 +5142,85 @@ mod tests {
             count(&conn, "meta_custom_icon"),
             0,
             "a size-refused import writes no icon row"
+        );
+    }
+
+    #[test]
+    fn a_reserved_field_refused_import_leaves_no_custom_icon_row() {
+        // A carrier with a custom icon and a custom field that takes a standard
+        // field's name. The create is refused, and because the icon is now
+        // rehomed inside that same transaction it strands no orphan row in the
+        // pool — before the rehoming moved in-transaction the icon committed
+        // first and was left behind here.
+        let (mut conn, _) = bare_db_with_entry();
+        let root = root_group(&conn);
+        assert_eq!(count(&conn, "meta_custom_icon"), 0, "the pool starts empty");
+        let mut entry = importable(Vec::new());
+        entry.icon = IconRef::Custom(Uuid::new_v4());
+        entry.custom_icon_png = Some(b"icon-bytes".to_vec());
+        entry.custom_fields = vec![("Title".to_owned(), "x".to_owned())];
+        let res = crate::portable::import_entry(
+            &mut conn,
+            &[0; 32],
+            &FixedProtector([7; 32]),
+            root,
+            entry,
+            1,
+            Uuid::new_v4(),
+            limit_with_room(10_000),
+        );
+        assert!(
+            matches!(res, Err(EngineError::ReservedFieldName { .. })),
+            "{res:?}"
+        );
+        assert_eq!(
+            count(&conn, "meta_custom_icon"),
+            0,
+            "a refused import writes no icon row"
+        );
+    }
+
+    /// The rehomed custom icon rolls back with a create that fails AFTER the
+    /// in-transaction icon insert. The sibling "refused import" tests above
+    /// refuse before the icon is inserted (an oversized attachment, a reserved
+    /// field name), so they prove "no orphan"; this forces a failure INSIDE the
+    /// transaction and so proves the rollback.
+    ///
+    /// The lever is a duplicate entry UUID: `create_entry_with_attachments`
+    /// inserts the deduped custom icon first, then inserts the entry row, which
+    /// collides with the entry already in the vault and aborts — rolling the
+    /// whole transaction, icon row included, back.
+    #[test]
+    fn a_duplicate_uuid_create_rolls_the_rehomed_custom_icon_back() {
+        let (mut conn, existing) = bare_db_with_entry();
+        let root = root_group(&conn);
+        assert_eq!(count(&conn, "meta_custom_icon"), 0, "the pool starts empty");
+        let existing = Uuid::parse_str(&existing).expect("parse the existing entry's uuid");
+
+        // A carrier with a custom icon, imported under the UUID of the entry
+        // already in the vault. The icon is rehomed inside the create-entry
+        // transaction, then the entry-row insert collides on the primary key.
+        let mut entry = importable(Vec::new());
+        entry.icon = IconRef::Custom(Uuid::new_v4());
+        entry.custom_icon_png = Some(b"icon-bytes".to_vec());
+        let res = crate::portable::import_entry(
+            &mut conn,
+            &[0; 32],
+            &FixedProtector([7; 32]),
+            root,
+            entry,
+            1,
+            existing,
+            limit_with_room(10_000),
+        );
+        assert!(
+            matches!(res, Err(EngineError::Sqlite(_))),
+            "a duplicate-UUID create must fail on the entry insert: {res:?}",
+        );
+        assert_eq!(
+            count(&conn, "meta_custom_icon"),
+            0,
+            "the failed create rolled the rehomed icon row back",
         );
     }
 
@@ -5247,6 +5343,7 @@ mod tests {
             &protector,
             root,
             new_fields("New"),
+            None,
             AttachmentEdits {
                 put: vec![crate::model::NewAttachment {
                     name: "bad\u{1}.txt".to_owned(),

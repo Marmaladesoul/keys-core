@@ -263,39 +263,24 @@ pub(crate) fn import_entry(
     entry_uuid: Uuid,
     limit: usize,
 ) -> Result<(Uuid, bool), EngineError> {
-    // Size-check every attachment up front, before anything is written. The
-    // icon rehoming just below auto-commits on `conn`, and the authoritative
-    // room check inside create_entry_with_attachments runs only after it, so
-    // without this a VaultTooLarge refusal (the likeliest one) would leave an
-    // orphan custom-icon row. The in-transaction check stays the last word.
-    let adding: Vec<&[u8]> = portable
-        .attachments
-        .iter()
-        .map(|a| a.bytes.as_slice())
-        .collect();
-    mutations::ensure_room_for(conn, &adding, limit)?;
-    // Custom-icon rehoming runs *before* the create-entry transaction
-    // so the resulting UUID is available to thread through
-    // `NewEntryFields.icon`. `add_custom_icon_dedup` is single-statement
-    // and runs against `conn` directly (no caller transaction). A rarer
-    // post-icon refusal (missing group, reserved field name, wrap failure)
-    // can still leave an unreferenced icon row in the content-addressed pool,
-    // as it did before; a retry reuses it by hash rather than adding another.
-    let (icon, icon_inserted) = match (&portable.icon, &portable.custom_icon_png) {
-        (IconRef::Custom(_), Some(png_bytes)) => {
-            let (uuid, inserted) = crate::meta::add_custom_icon_dedup(conn, png_bytes)?;
-            (IconRef::Custom(uuid), inserted)
-        }
+    // Validate the icon carrier. The rehoming itself now runs *inside* the
+    // create-entry transaction below (create_entry_with_attachments dedups the
+    // bytes against the target's pool and threads the new UUID through), so any
+    // create failure — a size refusal, a missing group, a reserved field name —
+    // rolls the icon row back with everything else rather than orphaning it in
+    // the content-addressed pool.
+    match (&portable.icon, &portable.custom_icon_png) {
+        (IconRef::Custom(_), Some(_)) | (IconRef::Builtin(_), _) => {}
         (IconRef::Custom(_), None) => {
-            // Carrier promised a custom icon but didn't supply the
-            // bytes. Refuse rather than silently downgrading to a
-            // built-in — that would corrupt the user's intent.
+            // Carrier promised a custom icon but didn't supply the bytes.
+            // Refuse rather than silently downgrading to a built-in — that
+            // would corrupt the user's intent.
             return Err(EngineError::NotFound {
                 entity: "custom_icon",
             });
         }
-        (IconRef::Builtin(idx), _) => (IconRef::Builtin(*idx), false),
-    };
+    }
+    let custom_icon_png = portable.custom_icon_png;
 
     // Translate the carrier's protected + non-protected fields into
     // the `NewEntryFields.custom_fields` shape `create_entry` expects.
@@ -322,7 +307,7 @@ pub(crate) fn import_entry(
         url: portable.url,
         notes: portable.notes,
         password: portable.password,
-        icon,
+        icon: portable.icon,
         custom_fields,
         tags: portable.tags,
     };
@@ -347,12 +332,13 @@ pub(crate) fn import_entry(
             .collect(),
         remove: Vec::new(),
     };
-    let (new_uuid, _revision) = mutations::create_entry_with_attachments(
+    let (new_uuid, _revision, icon_inserted) = mutations::create_entry_with_attachments(
         conn,
         fingerprint_key,
         protector,
         target_group_uuid,
         fields,
+        custom_icon_png.as_deref(),
         edits,
         now,
         entry_uuid,

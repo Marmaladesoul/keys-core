@@ -109,12 +109,13 @@ impl Engine {
     ) -> Result<CreatedEntry, EngineError> {
         let now = self.now_ms();
         let new_uuid = self.next_uuid();
-        let (uuid, revision) = mutations::create_entry_with_attachments(
+        let (uuid, revision, _) = mutations::create_entry_with_attachments(
             &mut self.conn,
             &self.fingerprint_key,
             &*self.field_protector,
             group_uuid,
             fields,
+            None,
             attachments,
             now,
             new_uuid,
@@ -195,8 +196,8 @@ impl Engine {
     /// - [`EngineError::NotFound`] (`entity = "custom_icon"`) if the
     ///   carrier promised a custom icon but didn't supply its bytes.
     /// - [`EngineError::ReservedFieldName`] if a carried field key is one
-    ///   the model reserves; the move is refused before any entry data is
-    ///   written.
+    ///   the model reserves; the move is refused before anything is written
+    ///   (the custom icon is rehomed inside the create transaction).
     /// - [`EngineError::ConflictingAttachmentEdit`] if the carrier names
     ///   the same attachment twice.
     /// - [`EngineError::VaultTooLarge`] if its attachments don't fit;
