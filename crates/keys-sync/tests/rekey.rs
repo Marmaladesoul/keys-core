@@ -2163,8 +2163,9 @@ async fn takes_up_from(
     old_doc: DocId,
     held: [u8; 32],
 ) -> (DocId, [u8; 32]) {
+    // It can have said so since an earlier move, before the account was read.
     until("moved on", || {
-        peer.status(v).publish == PublishStatus::MovedOn
+        peer.status(v).publish == PublishStatus::MovedOn && indexed(peer, fv).is_some()
     })
     .await;
     assert!(
