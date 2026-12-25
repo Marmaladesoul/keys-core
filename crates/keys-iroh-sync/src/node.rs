@@ -1349,6 +1349,16 @@ impl IrohNode {
         Ok(Some(bytes.to_vec()))
     }
 
+    /// Whether this node's store holds any of content `hash`, whole or in
+    /// part. Asks no peer.
+    pub(crate) async fn landed_any_blob(&self, hash: iroh_blobs::Hash) -> Result<bool> {
+        use iroh_blobs::api::blobs::BlobStatus;
+
+        let status = self.blobs_store.status(hash).await;
+        let status = status.context("blob status").map_err(SyncError::from)?;
+        Ok(!matches!(status, BlobStatus::NotFound))
+    }
+
     /// The fetch behind [`Self::fetch_blob_with_deadline`] and
     /// [`Self::fetch_checked_blob`]; `reach` says which entries may name the
     /// hash for a request to go to the doc's peers, and what caps it.
@@ -4507,6 +4517,56 @@ mod tests {
                     None => panic!("no round with the reader succeeded after its resume"),
                 }
             }
+        };
+        tokio::time::timeout(Duration::from_secs(90), body)
+            .await
+            .expect("test finished in time");
+        writer.shutdown().await.expect("shutdown");
+        reader.shutdown().await.expect("shutdown");
+    }
+
+    /// Content fetched from a peer for a doc joined with nothing downloaded
+    /// by default leaves the store at the next sweep once that doc is
+    /// dropped: what a reader fetched for a document it no longer holds
+    /// doesn't stay on its disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn content_fetched_from_a_peer_is_swept_once_its_doc_is_dropped() {
+        const PAYLOAD: &[u8] = b"a friend's record";
+        let (writer, _wb, _wd) = bind_test_node().await;
+        let reader_blobs = tempfile::tempdir().expect("blob tempdir");
+        let reader_docs = tempfile::tempdir().expect("doc tempdir");
+        let reader = bind_node_in(
+            &reader_blobs,
+            &reader_docs,
+            Identity::generate(),
+            TEST_GC_INTERVAL,
+        )
+        .await;
+        let body = async {
+            let doc_id = share_one_entry(
+                &writer,
+                &reader,
+                b"record",
+                PAYLOAD,
+                true,
+                DownloadPolicy::NothingExcept {
+                    key_prefixes: Vec::new(),
+                },
+            )
+            .await;
+            let hash = iroh_blobs::Hash::new(PAYLOAD).to_string();
+            let fetched = reader
+                .fetch_checked_blob(doc_id.clone(), hash.clone(), PAYLOAD.len() as u64)
+                .await
+                .expect("fetch");
+            assert_eq!(fetched, PAYLOAD);
+            assert!(holds_content(&reader, &hash).await, "the fetch landed");
+
+            reader.drop_doc(doc_id).await.expect("drop");
+            assert!(
+                swept(&reader, &hash).await,
+                "content fetched for a dropped doc is swept"
+            );
         };
         tokio::time::timeout(Duration::from_secs(90), body)
             .await
