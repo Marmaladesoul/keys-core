@@ -1163,12 +1163,22 @@ pub(crate) fn adopt_peer_kdf(
     // The write has landed (at the new KDF cost), so a failure here — settling
     // the file, or recording the sync head below — is a written-not-recorded,
     // not a "nothing written": the file at `vault_path` holds this save's
-    // bytes under the adopted settings, and opens next time under them. A
-    // KDF-cost change sets no merged-file mark, so this engine refuses the next
-    // DIRECT save with `VaultFileChanged`; the heal is the merge path (which
-    // re-derives and honours KDF approval), not a plain re-save. Surface it
-    // typed so the caller keeps the adopted file rather than treating the
-    // adoption as failed.
+    // bytes under the adopted settings, and opens next time under them.
+    //
+    // By the time this settle runs, `save_adopting_kdf` above has returned Ok,
+    // so `record_after_write` inside it has ALREADY recorded the mirror↔file
+    // correspondence: this engine's recorded signature IS the file just
+    // written, and `ensure_absorbed` passes — NOT `VaultFileChanged`. But the
+    // adopted KDF cost was not settled, so the recorded cost stays the old one
+    // while the file on disk carries the new one. The next DIRECT save would
+    // open at the recorded (old) cost with no approval and be refused
+    // `KdfApprovalRequired`, and a reconcile finds the signature unchanged and
+    // returns `UpToDate` — neither heals it. The heal is RE-ADOPTION: a failed
+    // settle leaves the sync head unrecorded (below), so the peer copy is
+    // asked about again, and the template gate (`check_vault_header`, with the
+    // approved cost) accepts a file already at that cost. Surface it typed so
+    // the caller keeps the adopted file rather than treating the adoption as
+    // failed.
     engine
         .settle_new_file(&written, template.outer_header(), seq_at_start)
         .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;

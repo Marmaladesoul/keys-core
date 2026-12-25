@@ -402,21 +402,32 @@ pub enum EngineError {
     /// and keeping the old factors is refused at every later save and can
     /// lock the vault out.
     ///
-    /// Recovery: a later ordinary save on this engine records it (its
-    /// merged-file mark lets that one write through), or a reconcile on a
-    /// fresh engine absorbs the file. Two cases need the reconcile rather
-    /// than a plain re-save, because no merged-file mark was set — a save
-    /// that changed the vault's KDF settings (adopting a peer's KDF), and a
-    /// failure in the early recording steps — and this engine then refuses
-    /// the next direct save with [`Self::VaultFileChanged`].
+    /// Recovery depends on WHERE the recording failed, but in every case the
+    /// file already holds this save:
+    ///
+    /// - The recording INSIDE the save (the correspondence itself): the
+    ///   correspondence was not committed, so the mirror still owes the file.
+    ///   A plain re-key or save heals it (the merged-file mark lets that one
+    ///   write through); a save that changed the vault's KDF settings
+    ///   (adopting a peer's KDF) set no mark, so this engine refuses the next
+    ///   direct save with [`Self::VaultFileChanged`] and the heal is a
+    ///   reconcile on a fresh engine.
+    /// - A settle step AFTER the correspondence was recorded (a new file's
+    ///   registration, the KDF-adoption finish): the correspondence IS
+    ///   committed, so this engine's recorded signature already is the file —
+    ///   there is no [`Self::VaultFileChanged`]. For a new file the next
+    ///   ordinary save records the rest. For a KDF adoption the recorded cost
+    ///   is left stale, so the next direct save is refused
+    ///   [`Self::KdfApprovalRequired`] and a reconcile returns unchanged;
+    ///   the heal is the account re-adopting the peer copy.
+    ///
+    /// Either way, don't treat the save as failed and don't ask again at
+    /// once: the file carries this save's bytes.
     ///
     /// Surfaced by the direct verbs — `save_to_kdbx`, `rekey_to_kdbx`,
     /// `save_to_new_kdbx`, `sync_with_disk`'s write-back, and a peer-KDF
-    /// adoption — when the recording inside the save itself fails. A later
-    /// settle step some of them run after the save (a new file's
-    /// registration, the KDF-adoption finish) is outside this outcome, so a
-    /// failure there still reports [`Self::Internal`]. The owed-save path
-    /// reports the same outcome as [`crate::SaveOwedError::WrittenNotRecorded`].
+    /// adoption. The owed-save path reports the same outcome as
+    /// [`crate::SaveOwedError::WrittenNotRecorded`].
     ///
     /// Last in the enum so no earlier variant's wire index moves.
     #[error("the vault file was written, but recording the save did not complete")]
