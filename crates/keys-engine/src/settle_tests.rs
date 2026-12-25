@@ -1287,12 +1287,17 @@ fn a_written_not_recorded_adoption_settle_tail_heals_by_re_adoption() {
         matches!(err, crate::EngineError::SaveWrittenNotRecorded(_)),
         "an adoption settle-tail failure must be typed written-not-recorded, got {err:?}",
     );
-    // The correspondence was recorded before the settle faulted, so the file is
-    // recorded — not `Changed`. (Contrast the earlier-failure test above.)
-    assert_ne!(
-        f.engine.file_standing(&f.kdbx_path).expect("file standing"),
-        crate::FileStanding::Changed,
-        "a settle-tail failure leaves the file recorded, so it is not Changed",
+    // The correspondence was recorded before the settle faulted, so the file
+    // reads Absorbed — not `Changed`. (Contrast the earlier-failure test
+    // above, which reads Changed.) It is the Absorbed standing, not just
+    // "anything but Changed", that routes the next direct save to the
+    // no-approval path and so to KdfApprovalRequired.
+    assert!(
+        matches!(
+            f.engine.file_standing(&f.kdbx_path).expect("file standing"),
+            crate::FileStanding::Absorbed { .. },
+        ),
+        "a settle-tail failure leaves the file recorded (Absorbed), not Changed",
     );
     // The adopted cost was not settled: the mirror still records the old cost,
     // which is why a plain direct save would hit `KdfApprovalRequired`.

@@ -362,8 +362,11 @@ pub(crate) fn save_new(
     // makes the file recognisable, and the signature survives a restart). A
     // new vault file keeps its KDF cost, so `ensure_absorbed` passes and the
     // next ordinary save on this engine recognises the file by that signature
-    // and records the rest — it is not refused forever. Surface it typed so
-    // the caller keeps the new file rather than treating the save as failed.
+    // and records what settling would have — it is not refused forever. (An
+    // ordinary save doesn't refresh the outer-header facts, so a cipher
+    // display could read stale until a reconcile; the data is intact.)
+    // Surface it typed so the caller keeps the new file rather than treating
+    // the save as failed.
     engine
         .settle_new_file(&written, envelope.outer_header(), seq_at_start)
         .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;
