@@ -136,7 +136,9 @@ pub use sync_friends::{
     SyncFriendshipRefused, SyncTended, read_friendship_welcome,
 };
 pub use sync_index::{SyncIndexOutcome, SyncIndexRefused, SyncIndexedVault, SyncTakenPart};
-pub use sync_rekey::{SyncRekeyRefused, SyncRekeyVaultRefused};
+pub use sync_rekey::{
+    SyncOfferedMove, SyncRekeyOffer, SyncRekeyRefused, SyncRekeyVaultRefused, SyncRekeyVouch,
+};
 pub use sync_service::{
     SyncActivity, SyncActivityKind, SyncDirs, SyncFileProblem, SyncIdKind, SyncIdentityError,
     SyncIdentityStore, SyncIngestOutcome, SyncMergeFailure, SyncMergeStatus, SyncNodePhase,

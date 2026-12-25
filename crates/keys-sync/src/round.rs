@@ -55,6 +55,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use keys_account::fleet::EpochBinding;
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_BYTES, VAULT_HEAD_KEY};
 use keys_account::{
     AccountIdentity, HeadIgnored, HeadRefused, MAX_OTHER_ACCOUNTS, Roster, VaultHead, VaultReaders,
@@ -62,6 +63,7 @@ use keys_account::{
 };
 use keys_pairing::DeviceSyncKeys;
 use keys_pairing::hybrid::{KeyId, KeyRole};
+use keys_pairing::vault_seal::KEYFILE_COMMITMENT_BYTES;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -523,6 +525,9 @@ pub(crate) struct RoundInput<T: Transport> {
     pub(crate) standing: bool,
     /// What the account's latest fleet read says of publishing to `doc`.
     pub(crate) index: IndexSays,
+    /// The epoch that read indexes a vault at on `doc`, unless `index` stops
+    /// it being published to.
+    pub(crate) epoch: Option<CommittedEpoch>,
     pub(crate) memo: RoundMemo,
     /// A merge changed the vault and the engine hasn't saved since.
     pub(crate) hold_publish: bool,
@@ -541,6 +546,38 @@ pub(crate) struct RoundInput<T: Transport> {
     pub(crate) merging: Box<dyn Fn() + Send + Sync>,
     /// What the user decided about pending KDF changes, carried out first.
     pub(crate) decisions: Vec<KdfDecision>,
+}
+
+/// A vault's epoch in the account's index, with the account's commitment to
+/// its keyfile's key.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommittedEpoch {
+    pub(crate) binding: EpochBinding,
+    pub(crate) commitment: [u8; KEYFILE_COMMITMENT_BYTES],
+}
+
+/// Whether a round's merges count now: always, but for a vault awaiting a
+/// copy ([`Proof::AwaitingCopy`]). A merge ends that wait, so none runs
+/// unless the account indexes the vault on this document at an epoch that
+/// commits to the keyfile the vault has. The commitment is bound to the
+/// document and the epoch, so it can't be made without the keyfile, though
+/// one made before can be shown again.
+async fn merges_count<T: Transport>(input: &RoundInput<T>) -> bool {
+    if input.record.proof != Proof::AwaitingCopy {
+        return true;
+    }
+    let Some(epoch) = input.epoch else {
+        return false;
+    };
+    let keys = KeyfileKeys {
+        keys: Arc::clone(&input.host.keys),
+        gate: input.gate.clone(),
+        timeout: input.tunables.foreign_call_timeout,
+    };
+    matches!(
+        keys.of(&input.vault).await,
+        Ok(Some(key)) if epoch.binding.commits_to(&key, &epoch.commitment)
+    )
 }
 
 /// A line of activity a round asks the actor to emit.
@@ -841,8 +878,10 @@ pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
     // A round that fails part-way keeps what the last one found due, not
     // the part of it this one reached.
     let due_before = std::mem::take(&mut report.memo.due);
+    // With no engine nothing merges: copies are only found, for a first one.
+    let reads = input.engine.is_none() || merges_count(&input).await;
     let read_on = match &input.readers {
-        Some(readers) => {
+        Some(readers) if reads => {
             let from = Reading {
                 readers,
                 roster: readers.own(),
@@ -852,7 +891,7 @@ pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
         }
         // Without the account's roster no author is anyone's, so nothing is
         // fetched.
-        None => ReadOn::No,
+        Some(_) | None => ReadOn::No,
     };
     if report.failed.is_none() {
         publish(&input, &entries, own_author, &peer_copies, &mut report).await;
@@ -1050,7 +1089,11 @@ async fn decide<T: Transport>(
             report.answers.push(DecisionAnswer::Decline(reply, Ok(())));
         }
         KdfVerdict::Adopt { save, reply } => {
-            let answer = adopt(input, &pending, save, report).await;
+            let answer = if merges_count(input).await {
+                adopt(input, &pending, save, report).await
+            } else {
+                Err(VerbError::MovedOn)
+            };
             report.answers.push(DecisionAnswer::Adopt(reply, answer));
         }
     }
@@ -1523,6 +1566,9 @@ async fn merge<T: Transport>(
         .or(input.record.vouched.map(|v| v.hash));
     (input.merging)();
     let engine = Arc::clone(engine);
+    // What ends the wait has to open under the keyfile the vault has now. A
+    // copy merged under the one before shows nothing of who made this one.
+    let must_open = input.record.proof == Proof::AwaitingCopy;
     let merged_path = path.clone();
     let late = LateMerge::default();
     let finished = Arc::clone(&late);
@@ -1533,7 +1579,7 @@ async fn merge<T: Transport>(
             Trait::Engine,
             t.ingest_timeout,
             move || {
-                let outcome = engine.ingest_peer(device, &merged_path, &key);
+                let outcome = engine.ingest_peer(device, &merged_path, &key, must_open);
                 drop(key);
                 *finished.lock().unwrap_or_else(PoisonError::into_inner) = Some(matches!(
                     outcome,

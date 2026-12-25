@@ -35,6 +35,7 @@ compile_error!("keys-account's `adversarial` feature is for test drivers' debug 
 
 pub mod add_device;
 pub mod backup;
+mod device_code;
 pub mod enrolment;
 pub mod fleet;
 pub mod friendship;
@@ -49,6 +50,7 @@ pub mod vault_readers;
 mod test_support;
 
 pub use add_device::{AddDeviceError, NewDevice, PairingBundle, ThisDevice};
+pub use device_code::DeviceCode;
 pub use enrolment::{DeviceEnrolment, EnrolmentError, EnrolmentRequest};
 pub use recovery_code::{
     RecoveryCodeError, check_recovery_code, parse_recovery_code, recovery_code,

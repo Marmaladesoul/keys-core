@@ -882,17 +882,20 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
 ///
 /// The bytes last merged from `owner` are answered [`ParkConflictsResult::NoChange`]
 /// before any gate or derivation ([`PeerHead`]): this mirror already holds
-/// everything they carry.
+/// everything they carry. With `must_open` they are merged as any others
+/// are, for a caller the answer also has to show that the copy opens under
+/// `composite_key`.
 pub(crate) fn ingest_peer_from_kdbx(
     engine: &mut Engine,
     kdbx_path: &Path,
     composite_key: &CompositeKey,
     owner: &str,
+    must_open: bool,
 ) -> Result<PeerCopyIngest, EngineError> {
     let owner = PeerOwner::new(owner)?;
     let bytes = std::fs::read(kdbx_path)?;
     let head = PeerHead::of(owner, &bytes);
-    if head.already_applied(engine)? {
+    if !must_open && head.already_applied(engine)? {
         return Ok(PeerCopyIngest {
             result: ParkConflictsResult::NoChange,
             settled: true,

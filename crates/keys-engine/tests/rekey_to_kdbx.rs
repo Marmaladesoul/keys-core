@@ -19,7 +19,7 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{NewEntry, NewGroup};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, Engine, KeyProvider, KeyProviderError};
+use keys_engine::{DbKey, Engine, KeyProvider, KeyProviderError, ParkConflictsResult};
 use secrecy::SecretString;
 
 #[derive(Debug)]
@@ -223,4 +223,39 @@ fn rekey_does_not_lose_data_on_io_failure() {
     assert_eq!(original, after, "original file untouched on failure");
     let _still_old = try_open(&kdbx_path, OLD_PW)
         .expect("original still opens under the OLD key after a failed rekey");
+}
+
+/// The copy last merged from a peer is known on sight, whatever key the
+/// vault has since been changed to; asked to open it, the engine refuses it
+/// under a key it doesn't open with.
+#[test]
+fn a_known_peer_copy_must_still_open_when_asked_to() {
+    const PEER: &str = "peer-device";
+    let (dir, kdbx_path, _entry) = seed_vault();
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    let copy = dir.path().join("peer.kdbx");
+    std::fs::copy(&kdbx_path, &copy).expect("the peer's copy");
+    let old_key = CompositeKey::from_password(OLD_PW);
+    let new_key = CompositeKey::from_password(NEW_PW);
+    let merged = engine
+        .ingest_peer_from_kdbx(&copy, &old_key, PEER)
+        .expect("merged");
+    assert!(merged.settled);
+    let opened = engine
+        .open_and_ingest_peer_from_kdbx(&copy, &old_key, PEER)
+        .expect("it opens under the key it was made with");
+    assert!(opened.settled);
+    assert!(matches!(opened.result, ParkConflictsResult::NoChange));
+
+    let mut kdbx = try_open(&kdbx_path, OLD_PW).expect("open");
+    engine
+        .rekey_to_kdbx(&kdbx_path, &mut kdbx, &new_key, None)
+        .expect("rekey");
+    let known = engine
+        .ingest_peer_from_kdbx(&copy, &new_key, PEER)
+        .expect("known on sight");
+    assert!(known.settled);
+    engine
+        .open_and_ingest_peer_from_kdbx(&copy, &new_key, PEER)
+        .expect_err("it doesn't open under the new key");
 }

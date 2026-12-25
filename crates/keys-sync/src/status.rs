@@ -101,8 +101,9 @@ pub enum PublishStatus {
     /// this vault. A document the account's index signs for the vault the
     /// list names may be published to without one (standing).
     AwaitingFirstMerge,
-    /// The document was joined to take up a switch-on (or a re-key moved
-    /// such a vault on before any copy merged), and nothing is published to
+    /// The document was joined to take up a switch-on, or a re-key on the
+    /// user's word ([`crate::MoveWord::User`]) (or a re-key moved such a
+    /// vault on before any copy merged), and nothing is published to
     /// it until a copy from another device has merged, standing or not:
     /// the account's index names it on the word of whoever signs as the
     /// account, so only a merge shows it holds the vault this device's copy

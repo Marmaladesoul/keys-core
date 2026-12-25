@@ -1888,6 +1888,18 @@ enum Command {
         /// keyfile and before it joined the new document: end the run there.
         #[arg(long, conflicts_with = "unrecorded")]
         unjoined: bool,
+        /// Take up a re-key the account can't prove to this device, as a
+        /// client does once the user vouches for the device `<device dir>`,
+        /// which gave this one the new keyfile: for the move as the run that
+        /// was refused it was offered it.
+        #[arg(long, requires = "vouch_code")]
+        vouch_for: Option<PathBuf>,
+        /// With `--vouch-for`: the code the user read off that device.
+        #[arg(long, requires = "vouch_for")]
+        vouch_code: Option<String>,
+        /// Print this device's own code, as its sync screen shows it.
+        #[arg(long)]
+        device_code: bool,
         /// With `--remove-device`: write off the vault the account indexes,
         /// by its id kept here.
         #[arg(long, requires = "remove_device", conflicts_with = "rekey")]
@@ -2323,6 +2335,9 @@ async fn main() -> Result<()> {
             rekey_vault,
             leave_out,
             unjoined,
+            vouch_for,
+            vouch_code,
+            device_code,
             write_off,
             write_off_vault,
             lost_or_stolen,
@@ -2401,6 +2416,8 @@ async fn main() -> Result<()> {
                 }),
                 rekey_vault: rekey_vault.then_some(sync_succession::RekeyVaultArgs { leave_out }),
                 unjoined,
+                vouch: vouch_for.zip(vouch_code),
+                show_device_code: device_code,
                 never_fetch_from,
                 previous_doc_window: serve_window_secs.map(std::time::Duration::from_secs),
                 forget_account,

@@ -12,8 +12,8 @@ use std::sync::Arc;
 use keys_account::Roster;
 use keys_account::fleet::{FleetRecord, HeadHash, PersonId, SwitchIntent, SwitchIntentRefused};
 use keys_account::friendship::FriendshipPlace;
-use keys_pairing::AccountKeys;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::{AccountKeys, DeviceVaultKey};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
@@ -29,7 +29,7 @@ use crate::friends::{FriendshipRefused, PersonEnded, Tended};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
-use crate::rekey::{RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault};
+use crate::rekey::{RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault};
 use crate::round::AdoptionSave;
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{Asked, FleetMove, LostOrStolen, RemoveDevice, RemoveDeviceError};
@@ -953,6 +953,28 @@ impl<B: TransportBinder> SyncService<B> {
         .await
     }
 
+    /// What the user can vouch for of `vault`'s move
+    /// ([`crate::rekey`]), from the latest complete read, once
+    /// [`Self::rekeyed_keyfile`] is refused [`RekeyRefused::MoveUnproven`].
+    ///
+    /// # Errors
+    /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`];
+    /// [`RekeyRefused::NotSealedHere`] if no other current device sealed it
+    /// to this one: there is nobody to vouch for, so don't ask), else as for
+    /// [`Self::rekeyed_keyfile`].
+    pub async fn rekey_offer(
+        &self,
+        vault: VaultId,
+        vault_key: Arc<DeviceVaultKey>,
+    ) -> Result<RekeyOffer, VerbError> {
+        self.ask(|reply| Input::RekeyOffer {
+            vault,
+            vault_key,
+            reply,
+        })
+        .await
+    }
+
     /// The key of the new keyfile a re-key of `request.vault` sealed to
     /// this device ([`crate::rekey`]), from the latest complete read. The
     /// key is itself a keyfile the vault opens with: change this device's
@@ -962,7 +984,9 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`],
-    /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`]),
+    /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`]; on
+    /// the user's word, [`RekeyRefused::OfferChanged`] and
+    /// [`RekeyRefused::CodeDiffers`]),
     /// [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`] (also if this device isn't a current
@@ -1202,6 +1226,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// # Errors
     /// [`VerbError::NoDoc`] unless the client's list syncs `vault` on `doc`
     /// and the core holds it there (not while it is being removed);
+    /// [`VerbError::MovedOn`] and [`VerbError::FleetUnread`] while the vault
+    /// waits for a copy and the account has moved it off `doc`, or can't yet
+    /// say it hasn't: the wait may be for the next document;
     /// [`VerbError::StateUnwritable`] if the proof couldn't be written to
     /// the state file; [`VerbError::NodeUnavailable`] until the state file
     /// has been read (at start-up, or while it can't be).

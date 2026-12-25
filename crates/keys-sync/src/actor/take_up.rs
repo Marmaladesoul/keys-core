@@ -8,7 +8,9 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::{FleetRead, FleetVault, KeyfileKeyRefused, OpenedSecrets};
+use keys_account::fleet::{
+    DeviceId as FleetDeviceId, FleetRead, FleetVault, KeyfileKeyRefused, OpenedSecrets,
+};
 use keys_pairing::DeviceVaultKey;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 
@@ -17,8 +19,9 @@ use super::switch::take_up_refused;
 use super::{Actor, Input, JoinedFor, Reply, Request};
 use crate::ids::{DocId, VaultId};
 use crate::index::KeyfileKey;
-use crate::rekey::{RekeyRefused, RekeyedVault};
+use crate::rekey::{MoveWord, OfferedMove, RekeyOffer, RekeyRefused, RekeyedVault};
 use crate::service::VerbError;
+use crate::state_file::Proof;
 use crate::succession::RemovalSet;
 use crate::switch::{SwitchedOnVault, TakeUpRefused};
 use crate::transport::{Transport, TransportBinder};
@@ -26,8 +29,9 @@ use crate::transport::{Transport, TransportBinder};
 /// What this device takes up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TakeUp {
-    /// A re-key of a vault it syncs: the account moved it to a new document.
-    Rekey,
+    /// A re-key of a vault it syncs: the account moved it to a new document,
+    /// on this word.
+    Rekey(MoveWord),
     /// A vault switched on for it.
     SwitchOn,
 }
@@ -37,7 +41,7 @@ impl TakeUp {
     /// didn't open.
     fn refused(self) -> fn(KeyfileKeyRefused) -> VerbError {
         match self {
-            Self::Rekey => rekey_refused,
+            Self::Rekey(_) => rekey_refused,
             Self::SwitchOn => take_up_refused,
         }
     }
@@ -46,7 +50,7 @@ impl TakeUp {
     /// document.
     fn not_sealed(self) -> VerbError {
         match self {
-            Self::Rekey => RekeyRefused::NotSealedHere.into(),
+            Self::Rekey(_) => RekeyRefused::NotSealedHere.into(),
             Self::SwitchOn => TakeUpRefused::NotSealedHere.into(),
         }
     }
@@ -54,7 +58,7 @@ impl TakeUp {
     /// The key provider doesn't give the sealed keyfile's key yet.
     fn keyfile_not_taken(self) -> VerbError {
         match self {
-            Self::Rekey => RekeyRefused::KeyfileNotRekeyed.into(),
+            Self::Rekey(_) => RekeyRefused::KeyfileNotRekeyed.into(),
             Self::SwitchOn => TakeUpRefused::KeyfileNotTaken.into(),
         }
     }
@@ -62,8 +66,8 @@ impl TakeUp {
     /// What the joined document's record starts as.
     fn joined_for(self) -> JoinedFor {
         match self {
-            Self::Rekey => JoinedFor::Sync,
-            Self::SwitchOn => JoinedFor::SwitchOn,
+            Self::Rekey(MoveWord::Proof) => JoinedFor::Sync,
+            Self::Rekey(MoveWord::User(_)) | Self::SwitchOn => JoinedFor::Unshown,
         }
     }
 }
@@ -79,7 +83,7 @@ pub(crate) struct TakeUpRequest {
 impl From<RekeyedVault> for TakeUpRequest {
     fn from(request: RekeyedVault) -> Self {
         Self {
-            take_up: TakeUp::Rekey,
+            take_up: TakeUp::Rekey(request.word),
             vault: request.vault,
             vault_key: request.vault_key,
         }
@@ -102,9 +106,10 @@ impl<B: TransportBinder> Actor<B> {
     /// [`crate::SyncService::switched_on_keyfile`]. For a re-key, first the
     /// key provider's key for the vault: the old epoch's, which the move
     /// must be proven under before the client changes its copy to the new
-    /// key, or the new epoch's, where the client changed it already.
+    /// key, or the new epoch's, where the client changed it already. One
+    /// taken on the user's word has no proof to check.
     pub(super) fn sealed_keyfile(&mut self, request: TakeUpRequest, reply: Reply<KeyfileKey>) {
-        if request.take_up == TakeUp::SwitchOn {
+        if request.take_up != TakeUp::Rekey(MoveWord::Proof) {
             return self.open_sealed_keyfile(&request, None, reply);
         }
         if let Err(e) = self.node_ready() {
@@ -152,7 +157,43 @@ impl<B: TransportBinder> Actor<B> {
                     .secrets_to_take_up(&read, request, held_key.map(|key| &**key))?
                     .keyfile_key)
             });
-        let _ = reply.send(opened);
+        match opened {
+            Ok(key) if matches!(request.take_up, TakeUp::Rekey(MoveWord::User(_))) => {
+                self.hand_over_vouched(&request.vault, key, reply);
+            }
+            opened => {
+                let _ = reply.send(opened);
+            }
+        }
+    }
+
+    /// Gives `reply` the key of a re-key of `vault` the user vouched for,
+    /// once it is on disk that the vault waits for a peer's copy wherever it
+    /// goes next. With the key the client changes its copy, and then nothing
+    /// tells the move from one that was proven, so a take-up cut short and
+    /// begun again without the user's word must find the wait already there.
+    fn hand_over_vouched(&mut self, vault: &VaultId, key: KeyfileKey, reply: Reply<KeyfileKey>) {
+        let Some(record) = self.record_mut(vault) else {
+            let _ = reply.send(Err(VerbError::TooManyVaults));
+            return;
+        };
+        let left = record.doc;
+        if record.proof != Proof::AwaitingCopy {
+            record.proof = Proof::AwaitingCopy;
+            self.state_changed();
+        }
+        // Nor may a copy from the document it leaves end that wait.
+        let slot = self.slot(vault);
+        slot.handed_over_on = left;
+        let durable = self.made_durable();
+        tokio::spawn(async move {
+            let answer = if durable.await {
+                Ok(key)
+            } else {
+                Err(VerbError::StateUnwritable)
+            };
+            let _ = reply.send(answer);
+        });
     }
 
     /// Takes up what `request` asks; see [`crate::SyncService::take_up_rekey`]
@@ -240,10 +281,55 @@ impl<B: TransportBinder> Actor<B> {
         held_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
     ) -> Result<OpenedSecrets, VerbError> {
         let vault = match request.take_up {
-            TakeUp::Rekey => self.rekey_in(read, &request.vault, held_key)?,
+            TakeUp::Rekey(word) => self.rekey_in(read, &request.vault, word, held_key)?,
             TakeUp::SwitchOn => self.switched_on_in(read, &request.vault)?,
         };
-        self.sealed_secrets(read, vault, &request.vault_key, request.take_up.refused())
+        if let TakeUp::Rekey(MoveWord::User(vouch)) = request.take_up {
+            // What that device sealed, and no other's; nor this one's own,
+            // which is never offered.
+            let (_, me) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+            return self
+                .secrets_by_sealer(read, vault, &request.vault_key, |mut opened| {
+                    Iterator::find(&mut opened, |(sealer, _)| {
+                        *sealer == vouch.device && *sealer != me.device_id()
+                    })
+                })?
+                .map(|(_, opened)| opened)
+                .ok_or(RekeyRefused::OfferChanged.into());
+        }
+        self.secrets_by_sealer(read, vault, &request.vault_key, |opened| opened.next())?
+            .map(|(_, opened)| opened)
+            .ok_or_else(|| request.take_up.refused()(KeyfileKeyRefused::NothingOpens))
+    }
+
+    /// What the user can be asked to vouch for; see
+    /// [`crate::SyncService::rekey_offer`].
+    pub(super) fn rekey_offer(
+        &mut self,
+        vault: &VaultId,
+        vault_key: &DeviceVaultKey,
+    ) -> Result<RekeyOffer, VerbError> {
+        self.node_ready()?;
+        let read = self.read_to_take_up()?;
+        let doc = self.synced_doc(vault).ok_or(RekeyRefused::NotMovedOn)?;
+        let moved = self
+            .indexed_elsewhere(&read, vault, doc)
+            .ok_or(RekeyRefused::NotMovedOn)?;
+        let (_, me) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        // This device's own code is on the screen that asks for it.
+        let from: Vec<_> = self.secrets_by_sealer(&read, moved, vault_key, |opened| {
+            opened
+                .map(|(sealer, _)| sealer)
+                .filter(|sealer| *sealer != me.device_id())
+                .collect()
+        })?;
+        if from.is_empty() {
+            return Err(RekeyRefused::NotSealedHere.into());
+        }
+        Ok(RekeyOffer {
+            moved: OfferedMove::of(moved),
+            from,
+        })
     }
 
     /// [`VerbError::NodeUnavailable`] while the node isn't running: the
@@ -264,22 +350,21 @@ impl<B: TransportBinder> Actor<B> {
         self.read_to_move_from(RemovalSet::Nobody)
     }
 
-    /// The ticket of the epoch's document and the keyfile's key sealed to
-    /// this device (vault key `vault_key`) for `vault` at its current epoch
-    /// in `read`; `refused` says why not, for the verb asking.
-    fn sealed_secrets(
+    /// What `pick` takes of the secrets sealed to this device (vault key
+    /// `vault_key`) for `vault` at its current epoch in `read`: the epoch's
+    /// ticket and the keyfile's key, by the device that sealed them.
+    fn secrets_by_sealer<T>(
         &self,
         read: &FleetRead,
         vault: &FleetVault,
         vault_key: &DeviceVaultKey,
-        refused: fn(KeyfileKeyRefused) -> VerbError,
-    ) -> Result<OpenedSecrets, VerbError> {
+        pick: impl FnOnce(&mut dyn Iterator<Item = (FleetDeviceId, OpenedSecrets)>) -> T,
+    ) -> Result<T, VerbError> {
         let (transport, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
         self.enrolment_in(read).ok_or(VerbError::NotEnrolled)?;
-        vault
-            .open_secrets(&read.view.devices, &device, vault_key, |ticket| {
-                transport.write_ticket_document(ticket).map(|doc| doc.0)
-            })
-            .map_err(refused)
+        let mut opened = vault.opened_by_sealer(&read.view.devices, &device, vault_key, |ticket| {
+            transport.write_ticket_document(ticket).map(|doc| doc.0)
+        });
+        Ok(pick(&mut opened))
     }
 }

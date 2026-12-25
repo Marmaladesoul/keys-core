@@ -257,8 +257,9 @@ pub enum SyncPublishStatus {
     Owed,
     WaitingForUnlock,
     AwaitingFirstMerge,
-    /// Joined to take up a switch-on: nothing is published until a copy
-    /// from another device merges, standing or not. Don't offer
+    /// Joined to take up a switch-on, or a re-key on the user's word
+    /// ([`SyncService::take_up_vouched_rekey`]): nothing is published until
+    /// a copy from another device merges, standing or not. Don't offer
     /// `establish` here as for `AwaitingFirstMerge`: nothing has shown the
     /// document holds this vault.
     AwaitingSwitchOnCopy,
@@ -948,7 +949,9 @@ impl SyncService {
     ///
     /// # Errors
     /// [`SyncVerbError::NoDoc`] unless the vault syncs on that document
-    /// (and isn't being removed), or another [`SyncVerbError`].
+    /// (and isn't being removed); [`SyncVerbError::MovedOn`] or
+    /// [`SyncVerbError::FleetUnread`] while the vault waits for a copy and
+    /// the account has moved it, or can't yet say it hasn't; or another [`SyncVerbError`].
     pub async fn establish(&self, vault_id: String, doc_id: Vec<u8>) -> Result<(), SyncVerbError> {
         Ok(self
             .inner

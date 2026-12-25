@@ -342,7 +342,7 @@ impl FleetVault {
         my_key: &DeviceVaultKey,
     ) -> Vec<LeftDocument> {
         let binding = self.binding();
-        self.sealed_for(devices, me)
+        self.sealed_for(devices, *me)
             .filter_map(|(sealer, secrets)| secrets.open_move_keys(me, my_key, sealer, &binding))
             .find(|keys| {
                 keys.len() == self.moved_from.len()
@@ -464,7 +464,7 @@ impl FleetVault {
         write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
     ) -> Option<Zeroizing<Vec<u8>>> {
         let binding = self.binding();
-        self.sealed_for(devices, &me.device_id())
+        self.sealed_for(devices, me.device_id())
             .filter_map(|(sealer, secrets)| secrets.open_ticket(me, sealer, &binding))
             .find(|ticket| write_document(ticket) == Some(self.doc_id))
     }
@@ -488,7 +488,7 @@ impl FleetVault {
         my_key: &DeviceVaultKey,
     ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, KeyfileKeyRefused> {
         let binding = self.binding();
-        self.sealed_for(devices, me)
+        self.sealed_for(devices, *me)
             .find_map(|(sealer, secrets)| {
                 secrets.open_keyfile_key(me, my_key, sealer, &binding, &self.keyfile_commitment)
             })
@@ -513,10 +513,25 @@ impl FleetVault {
         my_key: &DeviceVaultKey,
         write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
     ) -> Result<OpenedSecrets, KeyfileKeyRefused> {
+        self.opened_by_sealer(devices, me, my_key, write_document)
+            .next()
+            .map(|(_, opened)| opened)
+            .ok_or(KeyfileKeyRefused::NothingOpens)
+    }
+
+    /// Each current device whose record for this device opens as
+    /// [`Self::open_secrets`] says, with what it opens to.
+    pub fn opened_by_sealer<'a>(
+        &'a self,
+        devices: &'a [FleetDevice],
+        me: &'a DeviceSyncKeys,
+        my_key: &'a DeviceVaultKey,
+        write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]> + 'a,
+    ) -> impl Iterator<Item = (DeviceId, OpenedSecrets)> + 'a {
         let binding = self.binding();
         let me_id = me.device_id();
-        self.sealed_for(devices, &me_id)
-            .find_map(|(sealer, secrets)| {
+        self.sealed_for(devices, me_id)
+            .filter_map(move |(sealer, secrets)| {
                 let ticket = secrets
                     .open_ticket(me, sealer, &binding)
                     .filter(|ticket| write_document(ticket) == Some(self.doc_id))?;
@@ -527,23 +542,23 @@ impl FleetVault {
                     &binding,
                     &self.keyfile_commitment,
                 )?;
-                Some(OpenedSecrets {
+                let opened = OpenedSecrets {
                     ticket,
                     keyfile_key,
-                })
+                };
+                Some((*sealer, opened))
             })
-            .ok_or(KeyfileKeyRefused::NothingOpens)
     }
 
     /// Each current sealer and its record for `member`.
     fn sealed_for<'a>(
         &'a self,
         devices: &'a [FleetDevice],
-        member: &DeviceId,
+        member: DeviceId,
     ) -> impl Iterator<Item = (&'a DeviceId, &'a VaultSecrets)> {
         self.members
             .iter()
-            .filter(move |m| m.device_id == *member)
+            .filter(move |m| m.device_id == member)
             .flat_map(|m| m.sealed.iter())
             .filter_map(|(sealer, secrets)| {
                 devices

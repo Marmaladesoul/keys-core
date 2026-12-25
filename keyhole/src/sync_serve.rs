@@ -54,7 +54,14 @@
 //! device takes that up as any member does; with the vault locked it doesn't
 //! yet, as a client killed right after the re-key. `--unjoined` acts as a
 //! client killed after a re-key changed its copy to the new keyfile and
-//! before it joined the new document: the run ends there.
+//! before it joined the new document: the run ends there. A re-key the core
+//! refuses for want of a proof is offered (`rekey_offer`: `serve: re-key
+//! offered epoch=<n> by=<device id>…`), and what was offered is kept, as a
+//! client keeps it while its question is up; it is offered afresh after each
+//! new read of the account, which may hold a later move. A later run with `--vouch-for
+//! <device dir> --vouch-code <code>` takes that offer up on the user's word
+//! (`vouched_rekey_keyfile`, `take_up_vouched_rekey`). `--device-code`
+//! prints the run's own code, which is what the user types.
 //! `--switch-off <device dir>` writes a switch intent to the fleet document
 //! saying that device should no longer sync the vault, once this one has
 //! taken its part; each run prints the vault's intents as they change
@@ -135,9 +142,10 @@ use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetLastCopy, FleetMemberState, FleetRecordInput,
     PairingAccountKeys, SyncActivity, SyncCopiesSkipped, SyncDirs, SyncFirstCopyRefused,
     SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus, SyncNodeStatus,
-    SyncPhase, SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError,
-    SyncVaultFileSnapshot, SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys,
-    SyncVaultWanted, SyncVerbError, VaultSyncStatus, copy_head, open_device_enrolment,
+    SyncOfferedMove, SyncPhase, SyncPublishStatus, SyncRekeyRefused, SyncRekeyVouch, SyncService,
+    SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
+    SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
+    VaultSyncStatus, copy_head, open_device_enrolment,
 };
 
 use crate::Session;
@@ -162,6 +170,9 @@ const TEMP_DIR: &str = "sync-temp";
 const SAVE_TEMP_DIR: &str = "save-temp";
 /// The vault's document id, as the client's registry keeps it.
 const DOC_FILE: &str = "sync.doc";
+/// The move last offered to the user: its epoch, document and keyfile
+/// commitment, a line each.
+const OFFER_FILE: &str = "sync.offer";
 /// The id keyhole gives the one vault a device syncs.
 const VAULT_ID: &str = "keyhole-vault";
 /// The vault's id in the account's index, as the client's registry keeps
@@ -271,6 +282,11 @@ pub struct Serve {
     /// End the run once a re-key changed the vault to the new keyfile,
     /// before joining the new document.
     pub unjoined: bool,
+    /// Take up a re-key whose move isn't proven to this device on the user's
+    /// word, for this device, with the code typed.
+    pub vouch: Option<(PathBuf, String)>,
+    /// Print this device's own code.
+    pub show_device_code: bool,
     /// Devices whose content the node never fetches.
     pub never_fetch_from: Vec<PathBuf>,
     /// How long a move taken up serves the fleet document it left, in
@@ -352,6 +368,11 @@ pub async fn run(serve: Serve) -> Result<()> {
         service.shutdown().await;
         println!("serve: stopped");
         return result;
+    }
+
+    if serve.show_device_code {
+        let keys = DeviceSyncKeys::from_stored(read(device, DEVICE_SYNC_FILE)?)?;
+        println!("serve: device code {}", keys.device_code());
     }
 
     let doc_file = device.join(DOC_FILE);
@@ -569,7 +590,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut last_held = None;
     let mut released = false;
     let mut took_part = false;
-    let mut rekey_settled = false;
+    let mut rekeying = Rekeying::default();
     let mut switching = Switching::default();
     let mut awaited_keys = None;
     let mut first_copy = FirstCopy::default();
@@ -617,22 +638,13 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
         // index the vault at an epoch it can take up.
         if sync_succession::take_up_move(service, &serve.device, &mut awaited_keys).await? {
             took_part = false;
-            rekey_settled = false;
+            rekeying = Rekeying::default();
         }
         reported.print_changes(serve, service)?;
-        // The account moved the vault: take up the re-key, as a client does.
-        let moved_on = matches!(
-            service.status(VAULT_ID.to_owned())?.publish,
-            SyncPublishStatus::MovedOn
-        );
-        if !moved_on {
-            rekey_settled = false;
-        } else if session.is_some() && !rekey_settled {
-            match take_up_rekey(serve, service, keys, &mut session).await? {
-                RekeyStep::CutShort => break,
-                step => rekey_settled = step == RekeyStep::Settled,
-            }
-            took_part = false;
+        match rekeying.step(serve, service, keys, &mut session).await? {
+            Some(RekeyStep::CutShort) => break,
+            Some(RekeyStep::Settled | RekeyStep::AskAgain) => took_part = false,
+            Some(RekeyStep::Offered) | None => {}
         }
         if session.is_some()
             && !took_part
@@ -1149,6 +1161,52 @@ async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
     }
 }
 
+/// What a run has done about the re-key its vault was moved by.
+#[derive(Default, PartialEq, Eq)]
+enum Rekeying {
+    /// Nothing yet, or the core asks to be asked again.
+    #[default]
+    Due,
+    /// Nothing more to do until the account moves the vault again.
+    Settled,
+    /// Offered to the user, and when the account had last been read in full
+    /// by then. An offer stands for that read only: a later one may hold a
+    /// later move, so the user is asked afresh.
+    Offered { read_at: Option<u64> },
+}
+
+impl Rekeying {
+    /// Takes the re-key up once the account moved the vault, as a client
+    /// does. `None` with nothing to do.
+    async fn step(
+        &mut self,
+        serve: &Serve,
+        service: &SyncService,
+        keys: &Keys,
+        session: &mut Option<Session>,
+    ) -> Result<Option<RekeyStep>> {
+        let moved_on = matches!(
+            service.status(VAULT_ID.to_owned())?.publish,
+            SyncPublishStatus::MovedOn
+        );
+        if !moved_on {
+            *self = Self::default();
+            return Ok(None);
+        }
+        let read_at = service.account_status().last_read_ms;
+        if session.is_none() || *self == Self::Settled || *self == (Self::Offered { read_at }) {
+            return Ok(None);
+        }
+        let step = take_up_rekey(serve, service, keys, session).await?;
+        *self = match step {
+            RekeyStep::Settled | RekeyStep::CutShort => Self::Settled,
+            RekeyStep::AskAgain => Self::Due,
+            RekeyStep::Offered => Self::Offered { read_at },
+        };
+        Ok(Some(step))
+    }
+}
+
 /// Where taking up a re-key left the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RekeyStep {
@@ -1157,6 +1215,9 @@ enum RekeyStep {
     Settled,
     /// The core asks to be asked again.
     AskAgain,
+    /// Refused for want of a proof, and offered to the user: asked again
+    /// once the account is read again.
+    Offered,
     /// Left part-way, as `--unrecorded` (taken up, its document kept
     /// nowhere) or `--unjoined` asks: the run ends.
     CutShort,
@@ -1184,6 +1245,47 @@ fn moved_vault(device: &Path, acts: bool) -> Result<Option<Vec<u8>>> {
         .map(Some)
 }
 
+/// Offers the user the re-key that isn't proven to `device`, and keeps which
+/// move it was.
+async fn offer_rekey(
+    device: &Path,
+    service: &SyncService,
+    my_key: Arc<DeviceVaultKey>,
+) -> Result<()> {
+    match service.rekey_offer(VAULT_ID.to_owned(), my_key).await {
+        Ok(offer) => {
+            let moved = &offer.moved;
+            let kept = format!(
+                "{}\n{}\n{}\n",
+                moved.epoch,
+                hex(&moved.doc_id),
+                hex(&moved.keyfile_commitment)
+            );
+            write_whole(&device.join(OFFER_FILE), kept.as_bytes())?;
+            let by: Vec<String> = offer.device_ids.iter().map(|id| hex(id)).collect();
+            println!(
+                "serve: re-key offered epoch={} by={}",
+                moved.epoch,
+                by.join(",")
+            );
+        }
+        Err(error) => println!("serve: no re-key to offer ({error:?})"),
+    }
+    Ok(())
+}
+
+/// The move `device` last offered the user.
+fn kept_offer(device: &Path) -> Result<SyncOfferedMove> {
+    let kept = fs::read_to_string(device.join(OFFER_FILE)).context("no re-key was offered")?;
+    let mut lines = kept.lines();
+    let mut line = || lines.next().context("the kept offer is cut short");
+    Ok(SyncOfferedMove {
+        epoch: line()?.parse()?,
+        doc_id: unhex(line()?)?,
+        keyfile_commitment: unhex(line()?)?,
+    })
+}
+
 /// Takes up a re-key of the vault, as a client does once its status says
 /// the account moved it: opens the new keyfile sealed to this device,
 /// changes the vault to it (the engine detached first, so nothing is saved
@@ -1197,17 +1299,43 @@ async fn take_up_rekey(
     session: &mut Option<Session>,
 ) -> Result<RekeyStep> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
-    let keyfile = match service
+    let mut vouch = None;
+    let mut offered = false;
+    let mut opened = service
         .rekeyed_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key))
-        .await
+        .await;
+    if let Err(SyncVerbError::RekeyRefused {
+        reason: SyncRekeyRefused::MoveUnproven,
+    }) = opened
     {
+        if let Some((device, code)) = &serve.vouch {
+            println!("serve: vouching for a re-key that isn't proven here");
+            let given = SyncRekeyVouch {
+                moved: kept_offer(&serve.device)?,
+                device_id: device_id_at(device)?,
+                code: code.clone(),
+            };
+            vouch = Some(given.clone());
+            opened = service
+                .vouched_rekey_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key), given)
+                .await;
+        } else {
+            offer_rekey(&serve.device, service, Arc::clone(&my_key)).await?;
+            offered = true;
+        }
+    }
+    let keyfile = match opened {
         Ok(keyfile) => keyfile,
         Err(SyncVerbError::FleetUnread | SyncVerbError::MoveInFlight) => {
             return Ok(RekeyStep::AskAgain);
         }
         Err(error) => {
             println!("serve: re-key refused ({error:?})");
-            return Ok(RekeyStep::Settled);
+            return Ok(if offered {
+                RekeyStep::Offered
+            } else {
+                RekeyStep::Settled
+            });
         }
     };
     // Nothing more goes to the document the account moved the vault off, a
@@ -1228,7 +1356,15 @@ async fn take_up_rekey(
         println!("serve: re-key not joined");
         return Ok(RekeyStep::CutShort);
     }
-    match service.take_up_rekey(VAULT_ID.to_owned(), my_key).await {
+    let taken_up = match vouch {
+        Some(vouch) => {
+            service
+                .take_up_vouched_rekey(VAULT_ID.to_owned(), my_key, vouch)
+                .await
+        }
+        None => service.take_up_rekey(VAULT_ID.to_owned(), my_key).await,
+    };
+    match taken_up {
         Ok(_) if serve.recording == Recording::Lose => {
             println!("serve: doc not recorded");
             Ok(RekeyStep::CutShort)

@@ -194,6 +194,7 @@ impl VaultEngine for SyncVaultEngine {
         owner: DeviceId,
         copy: &Path,
         key: &VaultKey,
+        must_open: bool,
     ) -> Result<Ingested, IngestError> {
         let composite = crate::keyfile::composite_for_engine(&key.password, key.keyfile.as_ref())
             .map_err(|_| IngestError::Failed(failure::KEY_UNUSABLE))?;
@@ -201,7 +202,11 @@ impl VaultEngine for SyncVaultEngine {
         let merged = self
             .engine
             .with_engine_mut(|e| {
-                let merged = e.ingest_peer_from_kdbx(copy, &composite, &owner);
+                let merged = if must_open {
+                    e.open_and_ingest_peer_from_kdbx(copy, &composite, &owner)
+                } else {
+                    e.ingest_peer_from_kdbx(copy, &composite, &owner)
+                };
                 // Before anything else can change the mirror or save it.
                 Ok((merged, e.persistence_state()?, e.file_is_short()))
             })
@@ -472,12 +477,16 @@ mod tests {
         let last_heard = || *heard.lock().expect("lock").last().expect("a report");
         let adapter = attach();
 
-        let merged = adapter.ingest_peer(peer_id, &copy, &key).expect("merge");
+        let merged = adapter
+            .ingest_peer(peer_id, &copy, &key, false)
+            .expect("merge");
         assert_eq!(merged.outcome, IngestOutcome::Merged);
         save_owed();
         let point = merged.owed.expect("unsaved");
         assert!(matches!(last_heard(), keys_sync::MirrorHeld::UpTo(at) if at >= point));
-        let again = adapter.ingest_peer(peer_id, &copy, &key).expect("again");
+        let again = adapter
+            .ingest_peer(peer_id, &copy, &key, false)
+            .expect("again");
         assert_eq!(again.owed, None, "the file holds it");
 
         std::fs::write(&vault, &theirs).expect("their file lands");
@@ -494,14 +503,18 @@ mod tests {
         let adapter = attach();
         assert_eq!(last_heard(), keys_sync::MirrorHeld::Short, "attached since");
 
-        let again = adapter.ingest_peer(peer_id, &copy, &key).expect("again");
+        let again = adapter
+            .ingest_peer(peer_id, &copy, &key, false)
+            .expect("again");
         assert_eq!(again.outcome, IngestOutcome::NoChange);
         let point = again.owed.expect("the file may lack it");
         runtime
             .block_on(engine.save_to_kdbx(path.clone(), PASSWORD.to_owned(), None))
             .expect("save over it");
         assert!(matches!(last_heard(), keys_sync::MirrorHeld::UpTo(at) if at >= point));
-        let again = adapter.ingest_peer(peer_id, &copy, &key).expect("again");
+        let again = adapter
+            .ingest_peer(peer_id, &copy, &key, false)
+            .expect("again");
         assert_eq!(again.owed, None, "the file holds it again");
     }
 

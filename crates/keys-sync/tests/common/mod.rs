@@ -1406,6 +1406,9 @@ pub struct FakeEngine {
     files: Arc<FakeFiles>,
     tap: Mutex<Option<PersistenceTap>>,
     script: Mutex<Option<Script>>,
+    /// Copies its mirror remembers merging, under the keyfile the vault had
+    /// before: known on sight, but they don't open now.
+    pub under_old_keyfile: Mutex<Vec<Vec<u8>>>,
     /// Every copy it has vouched for, so a peer offering one back is behind.
     vouched: Mutex<BTreeSet<ContentHash>>,
     /// The changes made to its mirror, and how many of them its file holds.
@@ -1439,6 +1442,7 @@ impl FakeEngine {
             files: Arc::clone(files),
             tap: Mutex::new(None),
             script: Mutex::new(None),
+            under_old_keyfile: Mutex::default(),
             vouched: Mutex::default(),
             changes: AtomicI64::new(0),
             saved: AtomicI64::new(0),
@@ -1565,6 +1569,7 @@ impl VaultEngine for FakeEngine {
         owner: DeviceId,
         copy: &Path,
         _key: &VaultKey,
+        must_open: bool,
     ) -> Result<Ingested, IngestError> {
         let bytes =
             std::fs::read(copy).map_err(|_| IngestError::Failed(keys_sync::FailureCode(1)))?;
@@ -1574,7 +1579,12 @@ impl VaultEngine for FakeEngine {
         if self.closed.load(Ordering::SeqCst) {
             return Err(IngestError::Closed);
         }
-        let outcome = if let Some(script) = lock(&self.script).as_ref() {
+        let remembered = lock(&self.under_old_keyfile).contains(&bytes);
+        let outcome = if remembered && must_open {
+            Err(IngestError::VaultKeyRefused)
+        } else if remembered {
+            Ok(IngestOutcome::NoChange)
+        } else if let Some(script) = lock(&self.script).as_ref() {
             let outcome = script(&bytes);
             if matches!(
                 outcome,

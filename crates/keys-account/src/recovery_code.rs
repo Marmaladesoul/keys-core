@@ -40,7 +40,7 @@ pub const CHARACTERS: usize = GROUPS * GROUP_LENGTH;
 const CHECK_CHARACTERS: usize = 2;
 /// Characters that carry the secret.
 const DATA_CHARACTERS: usize = CHARACTERS - CHECK_CHARACTERS;
-const BITS_PER_CHARACTER: usize = 5;
+pub(crate) const BITS_PER_CHARACTER: usize = 5;
 const SECRET_BITS: usize = RECOVERY_SECRET_BYTES * 8;
 /// Zero bits after the secret, filling out the last data character.
 const PAD_BITS: usize = DATA_CHARACTERS * BITS_PER_CHARACTER - SECRET_BITS;
@@ -110,14 +110,22 @@ pub fn recovery_code(secret: &RecoverySecret) -> Zeroizing<String> {
         } else {
             *value << (end - SECRET_BITS)
         };
-        #[allow(clippy::cast_possible_truncation)] // masked to five bits
-        {
-            *symbol = (bits & SYMBOL_MASK) as u8;
-        }
+        *symbol = self::symbol(bits);
     }
     add_checks(&mut symbols);
+    Zeroizing::new(write_groups(&*symbols))
+}
 
-    let mut code = Zeroizing::new(String::with_capacity(CHARACTERS + GROUPS - 1));
+/// The character value in the lowest bits of `bits`.
+#[allow(clippy::cast_possible_truncation)] // masked to five bits
+pub(crate) fn symbol(bits: u128) -> u8 {
+    (bits & SYMBOL_MASK) as u8
+}
+
+/// The characters of `symbols`, in groups. Made at its full size, so what it
+/// writes is in one place in memory only.
+pub(crate) fn write_groups(symbols: &[u8]) -> String {
+    let mut code = String::with_capacity(symbols.len() + symbols.len() / GROUP_LENGTH);
     for (index, &symbol) in symbols.iter().enumerate() {
         if index > 0 && index % GROUP_LENGTH == 0 {
             code.push(GROUP_SEPARATOR);
@@ -203,7 +211,7 @@ pub fn check_recovery_code(
 }
 
 /// The value of a typed character, read as Crockford's base32 reads it.
-fn symbol_value(character: char) -> Option<u8> {
+pub(crate) fn symbol_value(character: char) -> Option<u8> {
     let folded = match character.to_ascii_uppercase() {
         'O' => '0',
         'I' | 'L' => '1',
