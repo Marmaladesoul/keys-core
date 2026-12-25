@@ -230,7 +230,7 @@ pub enum SyncRemovalRefused {
     /// reader takes from one device, less what it needs free after. What it
     /// carries grows with the account's vaults (released or not), its
     /// devices past and present, its People and its settings. Nothing was
-    /// written. What makes it fit: writing off vaults no remaining device
+    /// written. What can make it fit, depending on which of those it is: writing off vaults no remaining device
     /// holds (released on every remaining device first), or Lost or Stolen
     /// keeping fewer devices, which then pair again.
     TooLarge,
