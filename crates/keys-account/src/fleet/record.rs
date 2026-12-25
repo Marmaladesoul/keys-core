@@ -795,8 +795,10 @@ impl FleetRecord {
         }))
     }
 
-    /// What the record is about: its kind's wire byte and its subject.
-    pub(crate) fn slot(&self) -> Vec<u8> {
+    /// What the record is about: its kind's wire byte and its subject. A
+    /// writer's records in one slot share one entry, the newest standing.
+    #[must_use]
+    pub fn slot(&self) -> Vec<u8> {
         let mut slot = vec![StatementKind::Fleet(self.kind()).wire()];
         match self {
             Self::Enrolment(enrolment) => slot.extend_from_slice(enrolment.device_id().as_bytes()),

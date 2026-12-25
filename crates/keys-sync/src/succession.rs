@@ -776,6 +776,7 @@ async fn plan<T: Transport>(
         };
         let write_document = |ticket: &[u8]| ctx.write_document(ticket);
         let plan = plan_asked(removing, &new_fleet, &rekeyed, write_document)?;
+        within_one_writer(&plan.new_doc)?;
         Ok::<_, RemoveDeviceError>((plan, new_key))
     }
     .await;
@@ -792,6 +793,20 @@ async fn plan<T: Transport>(
             Err(error)
         }
     }
+}
+
+/// Refuses what this device would write to a move's new document if it
+/// takes more entries than a reader takes from one writer
+/// ([`fleet::MAX_ENTRIES_PER_KNOWN_WRITER`]): no device would read the
+/// account in full again, and no later move could run.
+fn within_one_writer<'r>(
+    records: impl IntoIterator<Item = &'r AccountRecord>,
+) -> Result<(), RemovalRefused> {
+    let entries: BTreeSet<Vec<u8>> = records.into_iter().map(AccountRecord::slot).collect();
+    if entries.len() > fleet::MAX_ENTRIES_PER_KNOWN_WRITER {
+        return Err(RemovalRefused::TooLarge);
+    }
+    Ok(())
 }
 
 /// Plans the move `removing` asks for into the new fleet document
@@ -926,6 +941,9 @@ async fn fill_new_doc<T: Transport>(
         ctx.write_document(ticket)
     })
     .map_err(RemovalRefused::Seal)?;
+    // The new document is named nowhere yet, so refused here it is dropped
+    // unread.
+    within_one_writer(plan.new_doc.iter().chain(&carried.records))?;
     let last = ctx.write(&config, &carried.records, last).await?;
     Ok(NewDocWritten {
         asked: request.key(),

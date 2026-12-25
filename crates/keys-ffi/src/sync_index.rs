@@ -94,6 +94,10 @@ pub enum SyncIndexRefused {
     /// changed without a re-key, this device hasn't taken up the keyfile a
     /// re-key sealed it, or a seal is wrong.
     KeyfileDiffers,
+    /// The account indexes the most vaults it may (50), and this one isn't
+    /// indexed: nothing was written. The vault goes on as it is here,
+    /// unsynced; stop syncing it (`remove`) so its new document goes.
+    AccountFull,
     /// The list names the vault by an id the account doesn't index, and
     /// this device didn't hand it out for the vault on its document
     /// ([`SyncIndexOutcome::ToName`]): the vault left the account (a move
@@ -123,6 +127,7 @@ impl From<IndexRefused> for SyncVerbError {
                 fleet_vault_id: id.to_vec(),
             },
             IndexRefused::KeyfileDiffers => R::KeyfileDiffers,
+            IndexRefused::Full(_) => R::AccountFull,
             // Sealing failed: no record was made.
             IndexRefused::Seal(_) => return Self::Unsealable,
         };

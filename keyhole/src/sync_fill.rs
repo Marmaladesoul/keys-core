@@ -1,0 +1,121 @@
+//! Growing an account by fiat, for the size limits' scenarios.
+//!
+//! `--fill-devices <n>` and `--fill-vaults <n>` write records the account's
+//! keys sign until the read shows that many current devices and indexed
+//! vaults: an enrolment for a made-up device (fresh keys; for its endpoint
+//! and author ids, points no node uses: spare keys' Ed25519 halves),
+//! and an epoch for a made-up vault on a document nobody syncs. They are
+//! written as any record is, straight to the fleet document, so they pass
+//! the account's limits, which only the verbs that add a device or a vault
+//! check: that is how a scenario stands up an account already past them.
+//! Each made-up device's id is kept in `fake-devices/<n>.id` in the device
+//! directory, for `--remove-device` to name.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use keys_ffi::{FleetRecordInput, PairingAccountKeys, PairingDeviceKeys, SyncService};
+use keys_pairing::keys::{SIGNING_PUBLIC_KEY_BYTES, ed25519_half};
+
+use crate::account::{ACCOUNT_FILE, make_secret_dir, read, write_secret};
+use crate::account_net::{SYNC_POLL, SYNC_WAIT};
+use crate::account_pair::enrolment_record;
+use crate::pairing::hex;
+use crate::sync_account::read_in_full;
+
+/// Where the made-up devices' ids are kept, in the device directory.
+pub const FAKE_DEVICES_DIR: &str = "fake-devices";
+
+/// An Ed25519 public key no node holds the secret of: a spare device
+/// signing key's Ed25519 half.
+fn spare_point() -> Result<Vec<u8>> {
+    let signing: [u8; SIGNING_PUBLIC_KEY_BYTES] = PairingDeviceKeys::generate()?
+        .public_keys()
+        .signing
+        .try_into()
+        .ok()
+        .context("a signing key's length")?;
+    Ok(ed25519_half(&signing).to_vec())
+}
+
+/// What a made-up vault's ids start with, so none is a real one's.
+const FAKE_ID_MARK: u8 = 0xfa;
+
+/// The read's count of current devices and indexed vaults, once it is in
+/// full.
+fn counts(service: &SyncService) -> Option<(usize, usize)> {
+    read_in_full(service)
+        .then(|| service.account_status().read)
+        .flatten()
+        .map(|read| (read.devices.len(), read.vaults.len()))
+}
+
+/// Waits until the read, in full, says `done`.
+async fn read_until(service: &SyncService, done: impl Fn(usize, usize) -> bool) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    loop {
+        if let Some((devices, vaults)) = counts(service)
+            && done(devices, vaults)
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the fleet never showed {:?}", counts(service));
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
+}
+
+/// An id of `N` bytes for the `n`th made-up thing of a `kind`.
+fn fake_id<const N: usize>(kind: u8, n: usize) -> [u8; N] {
+    let mut id = [FAKE_ID_MARK; N];
+    id[1] = kind;
+    id[N - 8..].copy_from_slice(&(n as u64).to_be_bytes());
+    id
+}
+
+/// Fills the account the run's device is in, by fiat, to `devices` current
+/// devices and `vaults` indexed vaults (each `None`: as it is).
+pub async fn fill(
+    service: &SyncService,
+    dir: &Path,
+    devices: Option<usize>,
+    vaults: Option<usize>,
+) -> Result<()> {
+    read_until(service, |_, _| true).await?;
+    let (have_devices, have_vaults) = counts(service).unwrap_or_default();
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let fakes = dir.join(FAKE_DEVICES_DIR);
+    if !fakes.exists() {
+        make_secret_dir(&fakes)?;
+    }
+    let want_devices = devices.unwrap_or(have_devices);
+    for n in have_devices..want_devices {
+        let device = PairingDeviceKeys::generate()?;
+        let enrolment =
+            account.enrol_device(Arc::clone(&device), spare_point()?, spare_point()?)?;
+        service.write_fleet(enrolment_record(enrolment)).await?;
+        write_secret(
+            &fakes,
+            &format!("{n}.id"),
+            hex(&device.device_id()).as_bytes(),
+        )?;
+    }
+    let want_vaults = vaults.unwrap_or(have_vaults);
+    for n in have_vaults..want_vaults {
+        let vault_epoch = account.sign_vault_epoch(
+            fake_id::<16>(b'v', n).to_vec(),
+            fake_id::<32>(b'd', n).to_vec(),
+            1,
+            keys_ffi::generate_keyfile()?,
+        )?;
+        service
+            .write_fleet(FleetRecordInput::VaultEpoch { vault_epoch })
+            .await?;
+    }
+    read_until(service, |d, v| d >= want_devices && v >= want_vaults).await?;
+    let (devices, vaults) = counts(service).unwrap_or_default();
+    println!("serve: filled devices={devices} vaults={vaults}");
+    Ok(())
+}

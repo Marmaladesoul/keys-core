@@ -33,6 +33,7 @@ pub mod friendship_link;
 pub mod index;
 pub mod intent;
 pub mod last_copy;
+pub mod limits;
 pub mod lost_or_stolen;
 pub mod people;
 pub mod read;
@@ -58,6 +59,7 @@ pub use index::{
 };
 pub use intent::{DeviceSwitch, SwitchIntent};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
+pub use limits::{AccountFull, MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS};
 pub use lost_or_stolen::{LostOrStolenPlan, NewAccount, plan_lost_or_stolen};
 pub use people::{
     InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRemoved,
