@@ -816,7 +816,12 @@ fn docs_since(net: &FakeNet, made: u64) -> Vec<DocId> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_overtaken_while_it_runs_doesnt_finish() {
     let net = FakeNet::default();
-    let p = pair(&net, tunables()).await;
+    // Held for as long as another device's whole re-key takes.
+    let tuned = Tunables {
+        transport_call_timeout: WAIT_LIMIT,
+        ..tunables()
+    };
+    let p = pair(&net, tuned).await;
     let v = vault("v");
     let (_, fleet_vault) = indexed_on_both(&p, &v).await;
     let (dc, _c) = third_device(&net, &p).await;
