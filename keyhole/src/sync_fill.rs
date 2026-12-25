@@ -70,7 +70,6 @@ async fn read_until(service: &SyncService, done: impl Fn(usize, usize) -> bool) 
     }
 }
 
-/// An id of `N` bytes for the `n`th made-up thing of a `kind`.
 /// The ids of the made-up vaults [`fill`] numbers 0 to `count - 1`: the
 /// first `count` it made in an account that indexed no vault before its
 /// fills (each fill numbers on from the vaults the account indexes).
@@ -78,6 +77,7 @@ pub fn filled_vaults(count: usize) -> impl Iterator<Item = Vec<u8>> {
     (0..count).map(|n| fake_id::<16>(FAKE_VAULT_KIND, n).to_vec())
 }
 
+/// An id of `N` bytes for the `n`th made-up thing of a `kind`.
 fn fake_id<const N: usize>(kind: u8, n: usize) -> [u8; N] {
     let mut id = [FAKE_ID_MARK; N];
     id[1] = kind;

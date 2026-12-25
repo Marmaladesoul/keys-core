@@ -88,6 +88,8 @@ serve a "$A" "$VA" --index-vault
 await a "^serve: indexing refused \(IndexRefused \{ reason: AccountFull \}\)$"
 stop a
 never a "^serve: vault indexed$"
+# Refused before an id was handed out: A names the vault by none.
+[ ! -e "$A/sync.fleet-vault" ] || { echo "FAIL: A was handed an id for a vault it can't index"; exit 1; }
 serve a "$A" "$VA" --add-device "$ROOM_D"
 await a "^serve: add device refused \(AccountFull \{ full: Devices \}\)$"
 open_with a 16
@@ -151,4 +153,8 @@ echo "ok: a removal too large to carry over is refused, and nothing moves"
 serve a "$A" "$VA" --remove-device "$A/fake-devices/6.id" --write-off-filled 500
 await a "^serve: removed device epoch=2$"
 stop a
-echo "ok: writing off vaults nobody holds lets the removal run"
+serve a "$A" "$VA"
+await a "^serve: account vaults 1650$"
+await a "^account: open devices=15 roster=15 "
+stop a
+echo "ok: writing off vaults nobody holds lets the removal run, and it reads in full"

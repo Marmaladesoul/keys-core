@@ -303,7 +303,7 @@ pub enum RemovalRefused {
     /// (each one's epoch, look, members and switch intents, released or
     /// not), its devices past and present (each removed device's enrolment
     /// and tombstone), its People and its settings. Nothing is written.
-    /// What makes it fit: writing off vaults no remaining device holds
+    /// What can make it fit, depending on which of those it is: writing off vaults no remaining device holds
     /// (released on every remaining device first), or Lost or Stolen
     /// keeping fewer devices, which then pair again.
     #[error("the account holds too much for a removal to carry over")]

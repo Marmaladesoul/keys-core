@@ -800,6 +800,9 @@ async fn plan<T: Transport>(
 /// it holds, sealing it to itself again: an entry for each, up to as many
 /// vaults as an account supports. A move that filled the cap exactly would
 /// overflow it then, and no device would read the account in full again.
+/// It covers that taking part only: an account within its limits leaves
+/// far more free (about 260 entries at 16 devices and 50 vaults), and one
+/// held past them may need more.
 const MOVE_HEADROOM_ENTRIES: usize = keys_account::fleet::MAX_ACCOUNT_VAULTS;
 
 /// Refuses what this device would write to a move's new document if it
@@ -1068,4 +1071,38 @@ async fn within<R>(
         .await
         .unwrap_or(Err(TransportError::Failed))
         .map_err(VerbError::Transport)
+}
+
+#[cfg(test)]
+mod headroom_tests {
+    use keys_account::fleet::Setting;
+
+    use super::*;
+
+    /// `count` records, each in a slot of its own.
+    fn records(count: usize) -> Vec<AccountRecord> {
+        (0..count)
+            .map(|n| {
+                AccountRecord::Setting(Setting {
+                    name: format!("s{n}"),
+                    value: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
+    /// A move may fill one writer's cap only up to the room it keeps for
+    /// taking part after; records sharing a slot count once.
+    #[test]
+    fn a_move_keeps_its_headroom_under_one_writer_s_cap() {
+        let most = fleet::MAX_ENTRIES_PER_KNOWN_WRITER - MOVE_HEADROOM_ENTRIES;
+        assert_eq!(within_one_writer(&records(most)), Ok(()));
+        assert_eq!(
+            within_one_writer(&records(most + 1)),
+            Err(RemovalRefused::TooLarge)
+        );
+        let mut twice = records(most);
+        twice.extend(records(most));
+        assert_eq!(within_one_writer(&twice), Ok(()));
+    }
 }
