@@ -1159,10 +1159,23 @@ pub(crate) fn adopt_peer_kdf(
     // writer moved the mirror while the save ran, in which case the file lacks
     // that change and the mirror is left owing a write. The save already
     // reported the file.
-    engine.settle_new_file(&written, template.outer_header(), seq_at_start)?;
+    //
+    // The write has landed (at the new KDF cost), so a failure here — settling
+    // the file, or recording the sync head below — is a written-not-recorded,
+    // not a "nothing written": the file at `vault_path` holds this save's
+    // bytes under the adopted settings, and opens next time under them. A
+    // KDF-cost change sets no merged-file mark, so this engine refuses the next
+    // DIRECT save with `VaultFileChanged`; the heal is the merge path (which
+    // re-derives and honours KDF approval), not a plain re-save. Surface it
+    // typed so the caller keeps the adopted file rather than treating the
+    // adoption as failed.
+    engine
+        .settle_new_file(&written, template.outer_header(), seq_at_start)
+        .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;
     // Only now, so a failed save leaves this copy to be asked about again.
     if ingested.settled {
-        head.record(engine)?;
+        head.record(engine)
+            .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;
     }
     engine.emit(ChangeEvent::SaveCompleted);
     Ok(ingested.into())
