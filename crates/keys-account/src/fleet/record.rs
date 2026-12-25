@@ -8,8 +8,8 @@
 //! The rest are a device's word and
 //! count only from a current device under its own author ([`super::read`]).
 //! The People index's records are in [`super::people`], a vault's secrets
-//! for a member in [`super::secrets`], the fleet document's successor and
-//! its secrets in [`super::successor`].
+//! for a member in [`super::secrets`], its password in [`super::password`],
+//! the fleet document's successor and its secrets in [`super::successor`].
 //!
 //! Every record has a **slot**, what it is about: its kind and its subject
 //! (a device id, a vault id, a setting's name, or nothing for what a device
@@ -29,23 +29,25 @@ use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
 use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId};
 use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::vault_seal::{
-    EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MOVE_PROOF_BYTES, MoveKey, VaultMove,
-    keyfile_commitment, keyfile_commitment_matches,
+    HOLDER_PROOF_BYTES, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MOVE_PROOF_BYTES, MoveKey,
+    VaultFactors, VaultMove,
 };
 use keys_pairing::{AccountKeys, SignedStatement, sanitize_display_name};
 
 use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError};
 use crate::statement::{DOC_ID_BYTES, FleetKind, StatementKind};
+use crate::ticket::WriteAccess;
 use crate::vault_head::CONTENT_HASH_BYTES;
 
 use super::carried::{self, CarriedMembers};
 use super::friendship_link::{self, FriendshipLink};
 use super::intent::{self, SwitchIntent};
+use super::password::{self, VaultPassword};
 use super::people::{
     self, IssuedInvite, PersonName, PersonPin, PersonRemoved, PersonRetired, ReceivedInvite,
 };
 use super::replacement::{self, AccountReplacement, SealedAccountKeys};
-use super::secrets::{self, VaultSecrets};
+use super::secrets::{self, EpochBinding, EpochChecks, VaultSecrets};
 use super::successor::{self, FleetSuccessor, SuccessorSecrets};
 
 /// A device's id in the account: its signing key's [`KeyId`]. Any 32 bytes
@@ -99,6 +101,7 @@ pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
                 + DOC_ID_BYTES
                 + EPOCH_BYTES
                 + KEYFILE_COMMITMENT_BYTES
+                + HOLDER_PROOF_BYTES
                 + 1
                 + MAX_MOVE_PROOFS * (DOC_ID_BYTES + MOVE_PROOF_BYTES)
                 + SIGNATURE_BYTES
@@ -137,6 +140,7 @@ pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
         FleetKind::SwitchIntent => intent::SWITCH_INTENT_BYTES,
         FleetKind::PersonRemoved => people::REMOVED_BYTES,
         FleetKind::FriendshipLink => friendship_link::MAX_LINK_BYTES,
+        FleetKind::VaultPassword => password::PASSWORD_RECORD_BYTES,
     }
 }
 
@@ -219,102 +223,89 @@ fn tombstone_fields(device_id: &DeviceId) -> [&[u8]; 2] {
 }
 
 /// A vault's epoch: which document it syncs through from that epoch on,
-/// and the account's commitment to the epoch's keyfile key. Made by the
-/// account identity key, so only a re-key (a user-present act) moves a
-/// vault to a new document, and only forward.
+/// and what the epoch's keyfile key and password key must match
+/// ([`EpochChecks`]). Made by the account identity key, so only a re-key (a
+/// user-present act) moves a vault to a new document, and only forward.
 ///
-/// **The commitment** ([`keys_pairing::vault_seal::keyfile_commitment`])
-/// is what makes a keyfile key the account's: a sealed envelope names no
-/// sender (HPKE base mode), so a device takes, and seals, only a keyfile
-/// key the epoch commits to. A thief holding a device's sync keys can
-/// write a record sealing a key of its own, but can't sign an epoch that
-/// commits to it.
+/// **The checks** are what make the keys the account's, and the vault's. A
+/// sealed envelope names no sender (HPKE base mode), so a device takes, and
+/// seals, only keys the epoch's checks match. A thief holding a device's
+/// sync keys can write a record sealing keys of its own, but can't sign an
+/// epoch that commits to them. And whoever holds the account identity key
+/// but never had the vault can sign an epoch, but can't make its holder
+/// proof ([`keys_pairing::vault_seal::holder_proof`]), even with a keyfile
+/// the vault shares with something else.
 ///
-/// **The proofs** ([`RekeyProof`]) are of the vault's move to this epoch
-/// from each of the last documents it synced through
+/// **The move proofs** ([`RekeyProof`]) are of the vault's move to this
+/// epoch from each of the last documents it synced through
 /// ([`MAX_MOVE_PROOFS`]), the latest first, so a device that missed a
 /// re-key or a few finds the one from the document it is still on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultEpoch {
-    vault_id: VaultId,
-    doc_id: [u8; DOC_ID_BYTES],
-    epoch: u64,
-    keyfile_commitment: [u8; KEYFILE_COMMITMENT_BYTES],
+    binding: EpochBinding,
+    checks: EpochChecks,
     moved_from: Vec<RekeyProof>,
     signature: Signature,
 }
 
 impl VaultEpoch {
     /// The account's statement that `vault_id`'s epoch `epoch` syncs through
-    /// document `doc_id` under the keyfile key `keyfile_key`, moved there
-    /// from the documents `moved_from` names, the latest first, with a proof
-    /// made under each one's move key (none for a vault's first epoch; the
-    /// first [`MAX_MOVE_PROOFS`] of more).
-    /// A proof vouches for this epoch's commitment as well as its
-    /// document, so it is made here, beside the commitment it covers.
+    /// the document `access` writes to, under `factors`, moved there from the
+    /// documents `moved_from` names, the latest first, with a proof made
+    /// under each one's move key (none for a vault's first epoch; the first
+    /// [`MAX_MOVE_PROOFS`] of more).
+    /// A proof vouches for this epoch's checks as well as its document, so
+    /// it is made here, beside the checks it covers.
     #[must_use]
     pub fn sign(
         account: &AccountKeys,
         vault_id: &VaultId,
-        doc_id: &[u8; DOC_ID_BYTES],
+        access: &WriteAccess,
         epoch: u64,
-        keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+        factors: &VaultFactors,
         moved_from: &[LeftDocument],
     ) -> Self {
-        let commitment = keyfile_commitment(
-            keyfile_key,
-            &EpochPlace {
-                vault_id,
-                epoch,
-                doc_id,
-            },
-        );
+        let binding = EpochBinding {
+            vault_id: *vault_id,
+            doc_id: access.doc_id,
+            epoch,
+        };
+        let checks = binding.checks(factors, &access.secret);
         let proofs = moved_from
             .iter()
             .take(MAX_MOVE_PROOFS)
-            .map(|from| RekeyProof::make(from, vault_id, doc_id, epoch, &commitment))
+            .map(|from| RekeyProof::make(from, &binding, &checks))
             .collect();
-        Self::sign_committed(account, vault_id, doc_id, epoch, &commitment, proofs)
+        Self::sign_checked(account, &binding, &checks, proofs)
     }
 
-    /// This epoch as `account` signs it: the same document, number,
-    /// commitment and proofs, copied verbatim. For carrying an epoch the
-    /// signer doesn't hold into another document.
+    /// This epoch as `account` signs it: the same document, number, checks
+    /// and proofs, copied verbatim. For carrying an epoch the signer doesn't
+    /// hold into another document.
     #[must_use]
     pub fn signed_again(&self, account: &AccountKeys) -> Self {
-        Self::sign_committed(
+        Self::sign_checked(
             account,
-            &self.vault_id,
-            &self.doc_id,
-            self.epoch,
-            &self.keyfile_commitment,
+            &self.binding,
+            &self.checks,
             self.moved_from.clone(),
         )
     }
 
     /// The epoch with these fields as `account` signs them, verbatim: what
     /// [`Self::sign`] and [`Self::signed_again`] share.
-    pub(super) fn sign_committed(
+    pub(super) fn sign_checked(
         account: &AccountKeys,
-        vault_id: &VaultId,
-        doc_id: &[u8; DOC_ID_BYTES],
-        epoch: u64,
-        keyfile_commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
+        binding: &EpochBinding,
+        checks: &EpochChecks,
         moved_from: Vec<RekeyProof>,
     ) -> Self {
-        let signature = epoch_fields(
-            vault_id,
-            doc_id,
-            epoch,
-            keyfile_commitment,
-            &moved_from,
-            |fields| account.sign_statement(SignedStatement::VaultEpoch, fields),
-        );
+        let signature = epoch_fields(binding, checks, &moved_from, |fields| {
+            account.sign_statement(SignedStatement::VaultEpoch, fields)
+        });
         Self {
-            vault_id: *vault_id,
-            doc_id: *doc_id,
-            epoch,
-            keyfile_commitment: *keyfile_commitment,
+            binding: *binding,
+            checks: *checks,
             moved_from,
             signature: signature.into(),
         }
@@ -327,39 +318,37 @@ impl VaultEpoch {
         &self.moved_from
     }
 
+    /// The vault, the document and the epoch's number.
+    #[must_use]
+    pub fn binding(&self) -> EpochBinding {
+        self.binding
+    }
+
     #[must_use]
     pub fn vault_id(&self) -> VaultId {
-        self.vault_id
+        self.binding.vault_id
     }
 
     #[must_use]
     pub fn doc_id(&self) -> [u8; DOC_ID_BYTES] {
-        self.doc_id
+        self.binding.doc_id
     }
 
     #[must_use]
     pub fn epoch(&self) -> u64 {
-        self.epoch
+        self.binding.epoch
     }
 
-    /// The account's commitment to the epoch's keyfile key.
+    /// What the epoch's keys must match.
     #[must_use]
-    pub fn keyfile_commitment(&self) -> [u8; KEYFILE_COMMITMENT_BYTES] {
-        self.keyfile_commitment
+    pub fn checks(&self) -> EpochChecks {
+        self.checks
     }
 
     /// Whether `keyfile_key` is the one this epoch commits to.
     #[must_use]
     pub fn commits_to(&self, keyfile_key: &[u8; KEYFILE_KEY_BYTES]) -> bool {
-        keyfile_commitment_matches(
-            keyfile_key,
-            &EpochPlace {
-                vault_id: &self.vault_id,
-                epoch: self.epoch,
-                doc_id: &self.doc_id,
-            },
-            &self.keyfile_commitment,
-        )
+        self.binding.commits_to(keyfile_key, &self.checks)
     }
 
     /// Reads an epoch's byte form, as [`FleetRecord::encode`] writes it, and
@@ -380,10 +369,11 @@ impl VaultEpoch {
         identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let epoch = Self {
-            vault_id: reader.array()?,
-            doc_id: reader.array()?,
-            epoch: reader.u64()?,
-            keyfile_commitment: reader.array()?,
+            binding: EpochBinding::decode(reader)?,
+            checks: EpochChecks {
+                keyfile_commitment: reader.array()?,
+                holder_proof: reader.array()?,
+            },
             moved_from: {
                 let [count] = reader.array()?;
                 if usize::from(count) > MAX_MOVE_PROOFS {
@@ -408,32 +398,24 @@ impl VaultEpoch {
     }
 
     fn verify(&self, identity: &[u8; SIGNING_PUBLIC_KEY_BYTES]) -> bool {
-        self.with_fields(|fields| {
+        epoch_fields(&self.binding, &self.checks, &self.moved_from, |fields| {
             SignedStatement::VaultEpoch.verify(identity, fields, &self.signature)
         })
     }
 
-    /// Its byte form's fields after the epoch number: the commitment, then
-    /// how many documents it proves its move from, and the proofs.
-    fn encode_rest(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.keyfile_commitment);
+    /// Its byte form: the vault, the document and the number, the checks,
+    /// then how many documents it proves its move from, the proofs and the
+    /// signature.
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.binding.encode(out);
+        out.extend_from_slice(&self.checks.keyfile_commitment);
+        out.extend_from_slice(&self.checks.holder_proof);
         out.push(proof_count(&self.moved_from));
         for proof in &self.moved_from {
             out.extend_from_slice(&proof.from_doc);
             out.extend_from_slice(&proof.mac);
         }
-    }
-
-    /// The fields the account signs.
-    fn with_fields<R>(&self, f: impl FnOnce(&[&[u8]]) -> R) -> R {
-        epoch_fields(
-            &self.vault_id,
-            &self.doc_id,
-            self.epoch,
-            &self.keyfile_commitment,
-            &self.moved_from,
-            f,
-        )
+        out.extend_from_slice(self.signature.as_slice());
     }
 }
 
@@ -445,21 +427,20 @@ fn proof_count(moved_from: &[RekeyProof]) -> u8 {
 
 /// The fields the account signs in a vault epoch.
 fn epoch_fields<R>(
-    vault_id: &VaultId,
-    doc_id: &[u8; DOC_ID_BYTES],
-    epoch: u64,
-    keyfile_commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
+    binding: &EpochBinding,
+    checks: &EpochChecks,
     moved_from: &[RekeyProof],
     f: impl FnOnce(&[&[u8]]) -> R,
 ) -> R {
-    let epoch = epoch.to_be_bytes();
+    let epoch = binding.epoch.to_be_bytes();
     let count = [proof_count(moved_from)];
     let mut fields: Vec<&[u8]> = vec![
         &[EPOCH_FIELDS_VERSION],
-        vault_id,
-        doc_id,
+        &binding.vault_id,
+        &binding.doc_id,
         &epoch,
-        keyfile_commitment,
+        &checks.keyfile_commitment,
+        &checks.holder_proof,
         &count,
     ];
     for proof in moved_from {
@@ -492,24 +473,25 @@ pub(super) fn move_keys(left: &[LeftDocument]) -> Vec<MoveKey> {
 impl From<&MovedFrom<'_>> for LeftDocument {
     fn from(from: &MovedFrom<'_>) -> Self {
         Self {
-            doc_id: from.doc_id,
-            move_key: MoveKey::of(from.keyfile_key),
+            doc_id: from.access.doc_id,
+            move_key: MoveKey::of(from.keyfile_key, &from.access.secret),
         }
     }
 }
 
 /// Where a vault moved to a new epoch from: the document a holder held it
-/// at, and that epoch's keyfile key, which proves the move to whoever else
-/// holds the vault there.
+/// at, with its secret, and that epoch's keyfile key, which together prove
+/// the move to whoever else holds the vault there.
 pub struct MovedFrom<'a> {
-    pub doc_id: [u8; DOC_ID_BYTES],
+    pub access: &'a WriteAccess,
     pub keyfile_key: &'a [u8; KEYFILE_KEY_BYTES],
 }
 
 /// The version of the fields the account identity key signs in a vault
 /// epoch. Version 1 carried no keyfile commitment and a proof signed by the
-/// old document's write secret, and isn't read.
-const EPOCH_FIELDS_VERSION: u8 = 2;
+/// old document's write secret, and version 2 no holder proof; neither is
+/// read.
+const EPOCH_FIELDS_VERSION: u8 = 3;
 
 /// A holder's word that a vault moved on: the document it moved from, and a
 /// MAC over the move under that document's move key
@@ -523,8 +505,8 @@ const EPOCH_FIELDS_VERSION: u8 = 2;
 /// ([`Self::claims_from`]) needs no key, and is enough to stop publishing
 /// or sharing the old document: it fails safe. **Proving** it
 /// ([`Self::proves`]) needs the old document's move key, which the old
-/// keyfile key gives, and is what a device
-/// must see before it acts on a move.
+/// keyfile key and the old document's secret give together, and is what a
+/// device must see before it acts on a move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RekeyProof {
     pub from_doc: [u8; DOC_ID_BYTES],
@@ -532,26 +514,12 @@ pub struct RekeyProof {
 }
 
 impl RekeyProof {
-    /// The proof, by a holder of the vault `from` names, that `vault_id`
-    /// moved to `new_doc` at `new_epoch` under the keyfile `new_commitment`
-    /// commits to.
-    fn make(
-        from: &LeftDocument,
-        vault_id: &VaultId,
-        new_doc: &[u8; DOC_ID_BYTES],
-        new_epoch: u64,
-        new_commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
-    ) -> Self {
-        let mac = from.move_key.proof(&VaultMove {
-            vault_id,
-            from_doc: &from.doc_id,
-            new_doc,
-            new_epoch,
-            new_commitment,
-        });
+    /// The proof, by a holder of the vault at the document `from` names, that
+    /// the vault moved to `to` under the keys `checks` match.
+    fn make(from: &LeftDocument, to: &EpochBinding, checks: &EpochChecks) -> Self {
         Self {
             from_doc: from.doc_id,
-            mac,
+            mac: from.move_key.proof(&vault_move(&from.doc_id, to, checks)),
         }
     }
 
@@ -561,28 +529,28 @@ impl RekeyProof {
         self.from_doc == *doc
     }
 
-    /// Whether this proves `vault_id`'s move to `new_doc` at `new_epoch`
-    /// under the keyfile `new_commitment` commits to, made under `from_key`,
-    /// the move key of the document it moved from.
+    /// Whether this proves the vault's move to `to` under the keys `checks`
+    /// match, made under `from_key`, the move key of the document it moved
+    /// from.
     #[must_use]
-    pub fn proves(
-        &self,
-        from_key: &MoveKey,
-        vault_id: &VaultId,
-        new_doc: &[u8; DOC_ID_BYTES],
-        new_epoch: u64,
-        new_commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
-    ) -> bool {
-        from_key.proves(
-            &VaultMove {
-                vault_id,
-                from_doc: &self.from_doc,
-                new_doc,
-                new_epoch,
-                new_commitment,
-            },
-            &self.mac,
-        )
+    pub fn proves(&self, from_key: &MoveKey, to: &EpochBinding, checks: &EpochChecks) -> bool {
+        from_key.proves(&vault_move(&self.from_doc, to, checks), &self.mac)
+    }
+}
+
+/// A vault's move from `from_doc` to `to`, as its proof covers it.
+fn vault_move<'a>(
+    from_doc: &'a [u8; DOC_ID_BYTES],
+    to: &'a EpochBinding,
+    checks: &'a EpochChecks,
+) -> VaultMove<'a> {
+    VaultMove {
+        vault_id: &to.vault_id,
+        from_doc,
+        new_doc: &to.doc_id,
+        new_epoch: to.epoch,
+        new_commitment: &checks.keyfile_commitment,
+        new_holder_proof: &checks.holder_proof,
     }
 }
 
@@ -683,6 +651,7 @@ pub enum FleetRecord {
     SwitchIntent(SwitchIntent),
     PersonRemoved(PersonRemoved),
     FriendshipLink(FriendshipLink),
+    VaultPassword(Box<VaultPassword>),
 }
 
 impl FleetRecord {
@@ -711,6 +680,7 @@ impl FleetRecord {
             Self::SwitchIntent(_) => FleetKind::SwitchIntent,
             Self::PersonRemoved(_) => FleetKind::PersonRemoved,
             Self::FriendshipLink(_) => FleetKind::FriendshipLink,
+            Self::VaultPassword(_) => FleetKind::VaultPassword,
         }
     }
 
@@ -791,7 +761,8 @@ impl FleetRecord {
             | Self::VaultSecrets(_)
             | Self::SuccessorSecrets(_)
             | Self::SealedAccountKeys(_)
-            | Self::SwitchIntent(_) => return Ok(None),
+            | Self::SwitchIntent(_)
+            | Self::VaultPassword(_) => return Ok(None),
         }))
     }
 
@@ -801,7 +772,7 @@ impl FleetRecord {
         match self {
             Self::Enrolment(enrolment) => slot.extend_from_slice(enrolment.device_id().as_bytes()),
             Self::Tombstone(tombstone) => slot.extend_from_slice(tombstone.device_id.as_bytes()),
-            Self::VaultEpoch(epoch) => slot.extend_from_slice(&epoch.vault_id),
+            Self::VaultEpoch(epoch) => slot.extend_from_slice(&epoch.vault_id()),
             Self::DeviceInfo(_) => {}
             Self::DeviceName(name) => slot.extend_from_slice(name.device_id.as_bytes()),
             Self::VaultLook(look) => slot.extend_from_slice(&look.vault_id),
@@ -857,6 +828,8 @@ impl FleetRecord {
             }
             Self::PersonRemoved(removed) => slot.extend_from_slice(&removed.person_id()),
             Self::FriendshipLink(link) => slot.extend_from_slice(&link.person_id()),
+            // Two slots per vault for each writer.
+            Self::VaultPassword(password) => slot.extend_from_slice(&password.subject()),
         }
         slot
     }
@@ -875,13 +848,7 @@ impl FleetRecord {
                 out.extend_from_slice(tombstone.device_id.as_bytes());
                 out.extend_from_slice(tombstone.signature.as_slice());
             }
-            Self::VaultEpoch(epoch) => {
-                out.extend_from_slice(&epoch.vault_id);
-                out.extend_from_slice(&epoch.doc_id);
-                out.extend_from_slice(&epoch.epoch.to_be_bytes());
-                epoch.encode_rest(&mut out);
-                out.extend_from_slice(epoch.signature.as_slice());
-            }
+            Self::VaultEpoch(epoch) => epoch.encode(&mut out),
             Self::DeviceInfo(info) => {
                 out.extend_from_slice(&info.paired_at.to_be_bytes());
                 out.extend_from_slice(&info.last_seen.to_be_bytes());
@@ -919,6 +886,7 @@ impl FleetRecord {
             Self::SwitchIntent(intent) => intent.encode(&mut out),
             Self::PersonRemoved(removed) => removed.encode(&mut out),
             Self::FriendshipLink(link) => link.encode(&mut out)?,
+            Self::VaultPassword(password) => password.encode(&mut out),
         }
         debug_assert!(out.len() <= max_record_bytes(self.kind()));
         Ok(out)
@@ -988,16 +956,9 @@ impl FleetRecord {
                 Self::Holding(holding)
             }
             FleetKind::Setting => {
-                let name = reader.identifier(MAX_SETTING_NAME_BYTES)?;
-                let value = reader.field()?;
-                if value.len() > MAX_SETTING_VALUE_BYTES {
-                    return Err(RecordError::Malformed);
-                }
+                let setting = decode_setting(&mut reader)?;
                 reader.finish()?;
-                Self::Setting(Setting {
-                    name,
-                    value: value.to_vec(),
-                })
+                Self::Setting(setting)
             }
             FleetKind::PersonPin => Self::PersonPin(PersonPin::decode(&mut reader, identity)?),
             FleetKind::PersonRetired => {
@@ -1033,6 +994,9 @@ impl FleetRecord {
             FleetKind::FriendshipLink => {
                 Self::FriendshipLink(FriendshipLink::decode(&mut reader, identity)?)
             }
+            FleetKind::VaultPassword => {
+                Self::VaultPassword(Box::new(VaultPassword::decode(&mut reader)?))
+            }
         };
         Ok(record)
     }
@@ -1065,6 +1029,18 @@ fn encode_holding(out: &mut Vec<u8>, holding: &Holding) -> Result<(), RecordErro
         out.extend_from_slice(head);
     }
     Ok(())
+}
+
+fn decode_setting(reader: &mut Reader<'_>) -> Result<Setting, RecordError> {
+    let name = reader.identifier(MAX_SETTING_NAME_BYTES)?;
+    let value = reader.field()?;
+    if value.len() > MAX_SETTING_VALUE_BYTES {
+        return Err(RecordError::Malformed);
+    }
+    Ok(Setting {
+        name,
+        value: value.to_vec(),
+    })
 }
 
 fn decode_holding(reader: &mut Reader<'_>) -> Result<Holding, RecordError> {

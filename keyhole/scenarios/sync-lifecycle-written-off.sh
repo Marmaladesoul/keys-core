@@ -64,7 +64,7 @@ stop a
 echo "ok: three devices in the account, all syncing the vault"
 
 # ── A indexes the vault; B and C take their part ────────────────────────────
-serve a "$A" "$VA" --index-vault
+serve a "$A" "$VA" --index-vault --switch-on "$B" --switch-on "$C"
 await a "^serve: vault indexed$"
 await b "^serve: took part$"
 await c "^serve: took part$"

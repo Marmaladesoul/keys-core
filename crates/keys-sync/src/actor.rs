@@ -30,7 +30,7 @@ use keys_account::fleet::{
     VaultId as FleetVaultId, moved_off,
 };
 use keys_account::friendship::FriendshipPlace;
-use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders};
+use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders, WriteAccess};
 use keys_pairing::hybrid::KeyId;
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
@@ -55,8 +55,8 @@ use crate::foreign::{Called, Gate, Trait};
 use crate::friends::{FriendReadOutcome, FriendshipRefused, PersonEnded, Tended};
 use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
-use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
-use crate::keyfile::KeyfileKeys;
+use crate::index::{IndexVault, TakePart, TakenPart};
+use crate::keyfile::{HeldFactors, KeyfileKeys, SealedFactors};
 use crate::redact;
 use crate::rekey::{RekeyOffer, RekeyVault};
 use crate::round::{
@@ -91,7 +91,7 @@ use indexing::{HeldToTake, IndexReply};
 use moving::{LetGo, Moving, RemovalReply};
 use rekey::{RekeyDoc, RekeyReply};
 use switch::SwitchReply;
-pub(crate) use take_up::TakeUpRequest;
+pub(crate) use take_up::{HeldHere, TakeUpRequest};
 
 /// How often a peer's last-seen time is written to the state file, at most.
 const LAST_SEEN_RESOLUTION_MS: u64 = 60_000;
@@ -225,7 +225,7 @@ pub(crate) enum Input<T> {
         doc: DocId,
         fleet_vault: FleetVaultId,
         ticket: Zeroizing<String>,
-        keyfile_key: KeyfileKey,
+        factors: Box<HeldFactors>,
         reply: IndexReply,
     },
     /// This device takes its part in the indexed vaults it holds.
@@ -233,7 +233,7 @@ pub(crate) enum Input<T> {
         request: Box<TakePart>,
         reply: Reply<TakenPart>,
     },
-    /// The tickets and keyfile keys for the held vaults, and the vaults
+    /// The tickets and key factors for the held vaults, and the vaults
     /// left out for want of them.
     TakePartTickets {
         request: Box<TakePart>,
@@ -250,30 +250,28 @@ pub(crate) enum Input<T> {
         vault_key: Arc<DeviceVaultKey>,
         reply: Reply<RekeyOffer>,
     },
-    /// The keyfile's key sealed to this device for a re-key or a vault
-    /// switched on for it.
-    SealedKeyfile {
+    /// The factors sealed to this device for a re-key or a vault switched on
+    /// for it.
+    SealedFactors {
         request: Box<TakeUpRequest>,
-        reply: Reply<KeyfileKey>,
+        reply: Reply<SealedFactors>,
     },
-    /// The key provider's keyfile key for a vault a re-key moved: the old
-    /// epoch's, which proves the move before the sealed key is given, or the
-    /// new epoch's, where the client has taken it up already.
-    SealedKeyfileFrom {
+    /// What this device holds the vault with, to be given a re-key's factors
+    /// from.
+    SealedFactorsFrom {
         request: Box<TakeUpRequest>,
-        held_key: KeyfileKey,
-        reply: Reply<KeyfileKey>,
+        held: Box<HeldHere>,
+        reply: Reply<SealedFactors>,
     },
     /// This device takes up a re-key, or a vault switched on for it.
     TakeUp {
         request: Box<TakeUpRequest>,
         reply: Reply<DocId>,
     },
-    /// The key provider's keyfile key for a vault being taken up (`None`:
-    /// it opens without one).
-    TakeUpKeyfile {
+    /// What this device holds the vault being taken up with.
+    TakeUpFrom {
         request: Box<TakeUpRequest>,
-        keyfile_key: Option<KeyfileKey>,
+        held: Box<HeldHere>,
         reply: Reply<DocId>,
     },
     /// Re-keys one vault on its own.
@@ -292,13 +290,13 @@ pub(crate) enum Input<T> {
         request: Box<SwitchOn>,
         reply: SwitchReply,
     },
-    /// A switch-on's ticket for the vault's document, and the vault's
-    /// keyfile key.
+    /// A switch-on's ticket for the vault's document, and what the vault
+    /// opens with.
     SwitchOnTicket {
         request: Box<SwitchOn>,
         doc: DocId,
         ticket: Zeroizing<String>,
-        keyfile_key: KeyfileKey,
+        factors: Box<HeldFactors>,
         reply: SwitchReply,
     },
     /// The vaults switched on for this device that the list doesn't name.
@@ -1518,7 +1516,7 @@ impl<B: TransportBinder> Actor<B> {
             Input::TakePart { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
-            Input::SealedKeyfile { reply, .. } | Input::SealedKeyfileFrom { reply, .. } => {
+            Input::SealedFactors { reply, .. } | Input::SealedFactorsFrom { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
             Input::RekeyOffer { reply, .. } => {
@@ -1768,9 +1766,9 @@ impl<B: TransportBinder> Actor<B> {
                 doc,
                 fleet_vault,
                 ticket,
-                keyfile_key,
+                factors,
                 reply,
-            } => self.index_ticket(&request, doc, fleet_vault, &ticket, &keyfile_key, reply),
+            } => self.index_ticket(&request, doc, fleet_vault, &ticket, &factors, reply),
             Input::TakePart { request, reply } => self.take_part(*request, reply),
             Input::TakePartTickets {
                 request,
@@ -1786,18 +1784,18 @@ impl<B: TransportBinder> Actor<B> {
             } => {
                 let _ = reply.send(self.rekey_offer(&vault, &vault_key));
             }
-            Input::SealedKeyfile { request, reply } => self.sealed_keyfile(*request, reply),
-            Input::SealedKeyfileFrom {
+            Input::SealedFactors { request, reply } => self.sealed_factors(*request, reply),
+            Input::SealedFactorsFrom {
                 request,
-                held_key,
+                held,
                 reply,
-            } => self.open_sealed_keyfile(&request, Some(&held_key), reply),
+            } => self.sealed_factors_from(&request, &held, reply),
             Input::TakeUp { request, reply } => self.take_up(*request, reply),
-            Input::TakeUpKeyfile {
+            Input::TakeUpFrom {
                 request,
-                keyfile_key,
+                held,
                 reply,
-            } => self.take_up_keyfile(&request, keyfile_key.as_ref(), reply),
+            } => self.take_up_from(&request, &held, reply),
             Input::RekeyVault { request, reply } => self.rekey_vault(*request, reply),
             Input::RekeyVaultDoc {
                 request,
@@ -1809,9 +1807,9 @@ impl<B: TransportBinder> Actor<B> {
                 request,
                 doc,
                 ticket,
-                keyfile_key,
+                factors,
                 reply,
-            } => self.switch_on_ticket(&request, doc, &ticket, &keyfile_key, reply),
+            } => self.switch_on_ticket(&request, doc, &ticket, &factors, reply),
             Input::SwitchedOn { reply } => self.switched_on(reply),
             Input::SwitchedOff { reply } => self.switched_off(reply),
             Input::WriteSwitch { switch, reply } => {
@@ -3571,7 +3569,7 @@ impl<B: TransportBinder> Actor<B> {
             .find(|v| v.doc_id == doc.0 && named.is_none_or(|named| v.vault_id == named))?;
         Some(CommittedEpoch {
             binding: vault.binding(),
-            commitment: vault.keyfile_commitment,
+            checks: vault.checks,
         })
     }
 
@@ -5481,6 +5479,19 @@ async fn ask_holders<T: Transport>(
             held(peer);
         }
     }
+}
+
+/// The write ticket of the open document `doc`, and what it gives.
+async fn doc_ticket<T: Transport>(
+    timeout: std::time::Duration,
+    transport: &T,
+    doc: DocId,
+) -> Result<(Zeroizing<String>, WriteAccess), VerbError> {
+    let ticket = Zeroizing::new(answer(timeout, transport.share_ticket(doc)).await?);
+    let access = transport
+        .write_access(ticket.as_bytes())
+        .ok_or(VerbError::Transport(TransportError::InvalidTicket))?;
+    Ok((ticket, access))
 }
 
 /// A transport call's answer for a verb: its own error, or a timeout as a

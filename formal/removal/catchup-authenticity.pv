@@ -6,15 +6,15 @@
       holder of the vault made, to that document and epoch and under the
       keyfile key that holder made for it, though the proof it checks was
       made by a device that never held the first document's keyfile key.
-   2. So does a member on the first document that had already changed its
-      copy to the second's keyfile key.
-   3. A member past both documents does too, even once every device left out
+      A member that had already changed its copy to the second's keyfile
+      key, but not joined its document, is the same member: it keeps the
+      first's keyfile key until it joins.
+   2. A member past both documents does too, even once every device left out
       before is the attacker's, with both documents' keyfile keys: a proof
       from a document it has left is nothing to it. *)
 
 query d: bitstring, e: bitstring, k: bitstring;
   event(CaughtUp(d, e, k)) ==> event(HolderMoved(d, e, k));
-  event(CaughtUpPartWay(d, e, k)) ==> event(HolderMoved(d, e, k));
   event(TookUpPast(d, e, k)) ==> event(HolderMoved(d, e, k)).
 
 process ClassicalIntact | CatchUpWorld | LeftOutCaptured

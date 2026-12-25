@@ -70,6 +70,31 @@ pub struct SyncVaultKeyFactors {
     pub keyfile: Option<Vec<u8>>,
 }
 
+/// What a vault opens with in the account, as sealed to this device: what a
+/// re-key ([`SyncService::rekeyed_factors`]) or a switch-on
+/// ([`SyncService::switched_on_factors`]) changes this device's copy to.
+/// Secrets: never log one (a binding may print a record whole).
+#[derive(uniffi::Record)]
+pub struct SyncSealedFactors {
+    /// The keyfile, as a `KeePass` `.keyx` file's contents: every member's
+    /// is the same.
+    pub keyfile: Vec<u8>,
+    /// The master password, as UTF-8 bytes, or `None` where no record of it
+    /// that opens has reached this device: the copy keeps the password it
+    /// has.
+    pub password: Option<Vec<u8>>,
+}
+
+impl From<ks::SealedFactors> for SyncSealedFactors {
+    fn from(sealed: ks::SealedFactors) -> Self {
+        let keyfile = Zeroizing::new(keepass_core::keyfile_to_keyx_v2(&sealed.keyfile_key));
+        Self {
+            keyfile: keyfile.as_bytes().to_vec(),
+            password: sealed.password.map(|password| password.to_vec()),
+        }
+    }
+}
+
 /// Why a vault's key factors couldn't be had.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum SyncVaultKeyError {
@@ -82,7 +107,8 @@ pub enum SyncVaultKeyError {
 }
 
 /// Where the core gets a vault's key factors, to merge a peer's copy into
-/// an unlocked vault and to tell whether the vault has a keyfile: only a
+/// an unlocked vault, to give the account's other devices its keyfile and
+/// password, and to tell whether the vault has a keyfile: only a
 /// vault with one is synced. Take a keyfile away only by answering without
 /// it from before the vault's file is saved without it.
 #[uniffi::export(with_foreign)]
@@ -581,7 +607,7 @@ pub enum SyncVerbError {
     #[error("the fleet document hasn't been read enough yet")]
     FleetUnread,
     /// The account has moved the vault to another document (a re-key):
-    /// take the re-key up (`rekeyed_keyfile`, then `take_up_rekey`) first. If
+    /// take the re-key up (`rekeyed_factors`, then `take_up_rekey`) first. If
     /// it can't be (this device was left out of it, or nobody syncs the new
     /// document), `remove` lets the vault go.
     #[error("the account has moved the vault to another document")]
@@ -1068,7 +1094,8 @@ impl SyncService {
     /// Ask at launch, before the first `set_desired`, for each vault the
     /// registry keeps: where the answer names a document other than the
     /// registry's (the app was killed before recording what such a verb
-    /// returned), record this one; `None` changes nothing. Send no list
+    /// returned), record this one, and let go of a keyfile and password kept
+    /// aside for a re-key onto it; `None` changes nothing. Send no list
     /// while one of those verbs is in flight, and name what it returned in
     /// the next. Ask too when a repeat is refused as already done
     /// (`NotMovedOn`, `AlreadySynced`). Where the state file couldn't be

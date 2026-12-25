@@ -8,10 +8,12 @@
 # and B joins it. A puts the vault into the index (--index-vault): the
 # account signs the document as the vault's first epoch, A seals itself the
 # vault's secrets (the key of the keyfile the vault opens with, from the
-# run's key factors, and the document's ticket) and says what it holds,
-# and keeps the vault's id in the account. B, unlocked, takes its part: it
-# seals itself the secrets in turn, says what it holds, and keeps the same
-# id. Each is then a member that can open the vault.
+# run's key factors, a fresh key its password is sealed under, and the
+# document's ticket), writes the password, says what it holds, and keeps
+# the vault's id in the account. A then switches the vault on for B, which
+# can't make itself a member with the keyfile alone. B, unlocked, takes its
+# part: it says what it holds, and keeps the same id. Each is then a member
+# that can open the vault.
 #
 # Across a close and reopen (fresh processes, mirrors gone): both still
 # read the vault indexed with two members ready, and indexing it again
@@ -40,7 +42,7 @@ await a "^activity: Published( |$)"
 await b "^activity: MergedNoChange( |$)"
 await a "^fleet: unindexed$"
 stop a
-serve a "$A" "$VA" --index-vault
+serve a "$A" "$VA" --index-vault --switch-on "$B"
 await a "^serve: vault indexed$"
 await b "^serve: took part$"
 await a "^fleet: indexed epoch=1 ready=2 released=0$"

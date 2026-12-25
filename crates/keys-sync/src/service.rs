@@ -12,10 +12,8 @@ use std::sync::Arc;
 use keys_account::Roster;
 use keys_account::fleet::{FleetRecord, HeadHash, PersonId, SwitchIntent, SwitchIntentRefused};
 use keys_account::friendship::FriendshipPlace;
-use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceVaultKey};
 use tokio::sync::{mpsc, oneshot};
-use zeroize::Zeroizing;
 
 use crate::actor::{self, Input, ReleaseAsked};
 use crate::board::Board;
@@ -29,6 +27,7 @@ use crate::friends::{FriendshipRefused, PersonEnded, Tended};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
+use crate::keyfile::SealedFactors;
 use crate::rekey::{RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault};
 use crate::round::AdoptionSave;
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
@@ -172,7 +171,7 @@ pub enum VerbError {
     FleetUnread,
     /// The account has moved the vault to another document (a re-key), so
     /// nothing more goes to the one it syncs on here: take the re-key up
-    /// ([`SyncService::rekeyed_keyfile`]) first. If it can't be (this device
+    /// ([`SyncService::rekeyed_factors`]) first. If it can't be (this device
     /// was left out of it, or nobody syncs the new document),
     /// [`SyncService::remove`] lets the vault go: no guard counts a holding
     /// of an earlier epoch.
@@ -785,8 +784,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// (another account was named meanwhile),
     /// [`VerbError::NodeUnavailable`], the key provider's
     /// [`VerbError::KeyUnavailable`] (ask again) or
-    /// [`VerbError::KeyFactorsUnusable`] for the keyfile key a re-keyed
-    /// vault's move is proven under, [`VerbError::KeyfileRequired`] if that
+    /// [`VerbError::KeyFactorsUnusable`] for what a re-keyed vault opens with
+    /// here (its keyfile proves the move, and its password goes with it, so
+    /// one the user has shut is opened first), [`VerbError::KeyfileRequired`] if that
     /// vault opens without one, or a write's.
     pub async fn remove_device(
         &self,
@@ -875,8 +875,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// the account signs its first epoch on the document the client's list
     /// syncs it on, and this device seals itself the vault's secrets (the
     /// document's write ticket, and the key of the keyfile the vault opens
-    /// with, from [`crate::VaultKeyProvider::keyfile_key`]) and writes its
-    /// holding, under the id in the account the list names the vault by
+    /// with, from the key provider), and writes the vault's password, sealed
+    /// for its members, and its holding, under the id in the account the list names the vault by
     /// ([`IndexOutcome::Indexed`]). Where the list names none, nothing is
     /// written: it returns the id to name ([`IndexOutcome::ToName`]), the
     /// index's for the vault's document if it has one, else one this device
@@ -894,7 +894,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// account: nothing written, and asking again is refused the same way);
     /// [`IndexVaultError::Verb`] with [`VerbError::KeyfileRequired`] for a
     /// vault that opens without a keyfile, [`VerbError::KeyUnavailable`] if
-    /// the key provider can't give its keyfile now (ask again),
+    /// the key provider can't give its keyfile or password now (ask again),
     /// [`VerbError::KeyFactorsUnusable`] if it has no key for the vault or
     /// can't read its keyfile, [`VerbError::NoDoc`] unless the list
     /// syncs the vault on a document the core holds it on,
@@ -931,7 +931,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// with the id the account indexes it by ([`TakenPart::to_name`]), to
     /// name in the list before calling this again. Returns each vault that
     /// took part with its id ([`TakenPart::indexed`]), and the rest by why
-    /// ([`TakenPart::later`]: ask again; [`TakenPart::unusable`] and
+    /// ([`TakenPart::later`]: ask again; [`TakenPart::not_switched_on`]: a
+    /// member's to switch on; [`TakenPart::unusable`] and
     /// [`TakenPart::keyfile_changed`]: the user's to see to). Left out of
     /// every list: a vault the account doesn't index there (or not by the
     /// id the list names), one this device is letting go, and one that
@@ -955,13 +956,13 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// What the user can vouch for of `vault`'s move
     /// ([`crate::rekey`]), from the latest complete read, once
-    /// [`Self::rekeyed_keyfile`] is refused [`RekeyRefused::MoveUnproven`].
+    /// [`Self::rekeyed_factors`] is refused [`RekeyRefused::MoveUnproven`].
     ///
     /// # Errors
     /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`];
     /// [`RekeyRefused::NotSealedHere`] if no other current device sealed it
     /// to this one: there is nobody to vouch for, so don't ask), else as for
-    /// [`Self::rekeyed_keyfile`].
+    /// [`Self::rekeyed_factors`].
     pub async fn rekey_offer(
         &self,
         vault: VaultId,
@@ -976,29 +977,30 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// The key of the new keyfile a re-key of `request.vault` sealed to
-    /// this device ([`crate::rekey`]), from the latest complete read. The
-    /// key is itself a keyfile the vault opens with: change this device's
-    /// copy of the vault to it, keeping the password, and give it to the
-    /// key provider, then [`Self::take_up_rekey`]. Ask once
-    /// [`crate::PublishStatus::MovedOn`] says the account moved the vault.
+    /// this device, and the vault's password there ([`crate::rekey`]), from
+    /// the latest complete read. The key is itself a keyfile the vault opens
+    /// with: keep aside what this device's copy opens with, change the copy to
+    /// the new factors (keeping its password where none is given) and give
+    /// them to the key provider, then [`Self::take_up_rekey`]. Ask once
+    /// [`crate::PublishStatus::MovedOn`] says the account moved the vault,
+    /// giving the keyfile kept aside from then on
+    /// ([`RekeyedVault::previous_keyfile`]).
     ///
     /// # Errors
     /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`],
     /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`]; on
-    /// the user's word, [`RekeyRefused::OfferChanged`] and
-    /// [`RekeyRefused::CodeDiffers`]),
+    /// the user's word, [`RekeyRefused::OfferChanged`],
+    /// [`RekeyRefused::CodeDiffers`], [`RekeyRefused::PasswordNeeded`] and
+    /// [`RekeyRefused::PasswordWrong`]),
     /// [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`] (also if this device isn't a current
     /// device), [`VerbError::NodeUnavailable`], and the key provider's
     /// [`VerbError::KeyUnavailable`] (ask again) or
-    /// [`VerbError::KeyFactorsUnusable`] for the key the move is proven
-    /// under.
-    pub async fn rekeyed_keyfile(
-        &self,
-        request: RekeyedVault,
-    ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, VerbError> {
-        self.ask(|reply| Input::SealedKeyfile {
+    /// [`VerbError::KeyFactorsUnusable`] for what the vault opens with here:
+    /// one the user has shut must be opened first.
+    pub async fn rekeyed_factors(&self, request: RekeyedVault) -> Result<SealedFactors, VerbError> {
+        self.ask(|reply| Input::SealedFactors {
             request: Box::new(request.into()),
             reply,
         })
@@ -1006,25 +1008,28 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// Takes up a re-key of `request.vault` ([`crate::rekey`]): once the
-    /// key provider gives the key [`Self::rekeyed_keyfile`] gives, joins the
+    /// key provider gives the factors [`Self::rekeyed_factors`] gives, joins the
     /// vault's new document with the ticket sealed to this device there and
     /// switches the vault to it, letting go of the old one. The client
     /// records the document it returns, as for [`Self::join`], then calls
     /// [`Self::take_part`]. Asked again after the vault switched, it is
     /// refused [`RekeyRefused::NotMovedOn`]: there is nothing left to take
     /// up. As for [`Self::join`], a client that lost the document it
-    /// returns finds it with [`Self::doc_of`].
+    /// returns finds it with [`Self::doc_of`]. Until this returns, keep the
+    /// old keyfile and password aside: the move is proven from them again
+    /// here, and so is any later one.
     ///
     /// A join that fails leaves the vault where it was. Start again from
-    /// [`Self::rekeyed_keyfile`], not only when the vault's status changes:
+    /// [`Self::rekeyed_factors`], not only when the vault's status changes:
     /// the read may have shown an older re-key, whose document the other
     /// members have left, and a newer one is the same
     /// [`crate::PublishStatus::MovedOn`].
     ///
     /// # Errors
-    /// [`VerbError::Rekey`] (as for [`Self::rekeyed_keyfile`], and
+    /// [`VerbError::Rekey`] (as for [`Self::rekeyed_factors`], and
     /// [`RekeyRefused::KeyfileNotRekeyed`] while the key provider gives
-    /// another key or none), [`VerbError::KeyUnavailable`] (ask again),
+    /// another key or none, [`RekeyRefused::PasswordNotRekeyed`] while it
+    /// gives another password), [`VerbError::KeyUnavailable`] (ask again),
     /// [`VerbError::KeyFactorsUnusable`], [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`],
@@ -1042,7 +1047,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// for this to each of `request.members`, and moves the vault there. A device not among them keeps the copy it has
     /// and gets nothing newer; it stays in the account. Every member, this
     /// device included, then takes the re-key up once its status says
-    /// [`crate::PublishStatus::MovedOn`] ([`Self::rekeyed_keyfile`],
+    /// [`crate::PublishStatus::MovedOn`] ([`Self::rekeyed_factors`],
     /// [`Self::take_up_rekey`], [`Self::take_part`]).
     ///
     /// Name each member by its device id as the client knows it from outside
@@ -1095,7 +1100,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// `NotIndexedHere` also where the list doesn't name the vault by its id
     /// on the document the account indexes it on, `NotMemberHere` until this
     /// device takes its part, `KeyfileDiffers` also where the vault opens
-    /// without a keyfile here, `Seal`); else [`SwitchOnError::Verb`]:
+    /// without a keyfile here, `PasswordDiffers`, `Seal`); else [`SwitchOnError::Verb`]:
     /// [`VerbError::KeyUnavailable`] (ask again),
     /// [`VerbError::KeyFactorsUnusable`], [`VerbError::NoDoc`] unless the
     /// list syncs the vault on a document the core holds it on,
@@ -1133,23 +1138,26 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// The key of the keyfile sealed to this device for `request.vault`, a
     /// vault switched on for it that the list names by its id in the
-    /// account with no document yet ([`crate::switch`]), from the latest
-    /// complete read. The key is itself a keyfile the vault opens with:
-    /// change this device's copy of the vault to it, keeping the password,
-    /// and give it to the key provider, then [`Self::take_up_switch_on`].
+    /// account with no document yet, and the vault's password
+    /// ([`crate::switch`]), from the latest complete read. The key is itself a
+    /// keyfile the vault opens with: change this device's copy of the vault,
+    /// if it has one, to both (keeping its password where none is given), and
+    /// give them to the key provider, then [`Self::take_up_switch_on`].
     ///
     /// # Errors
     /// [`VerbError::TakeUp`] ([`TakeUpRefused::NotNamed`],
     /// [`TakeUpRefused::AlreadySynced`], [`TakeUpRefused::NotSwitchedOn`],
-    /// [`TakeUpRefused::NotSealedHere`]),
+    /// [`TakeUpRefused::NotSealedHere`], and [`TakeUpRefused::PasswordNeeded`]
+    /// or [`TakeUpRefused::PasswordWrong`] on a device that had the vault
+    /// before),
     /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
     /// device isn't a current device), [`VerbError::NodeUnavailable`].
-    pub async fn switched_on_keyfile(
+    pub async fn switched_on_factors(
         &self,
         request: SwitchedOnVault,
-    ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, VerbError> {
-        self.ask(|reply| Input::SealedKeyfile {
+    ) -> Result<SealedFactors, VerbError> {
+        self.ask(|reply| Input::SealedFactors {
             request: Box::new(request.into()),
             reply,
         })
@@ -1157,8 +1165,8 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// Takes up `request.vault`, switched on for this device
-    /// ([`crate::switch`]): once the key provider gives the key
-    /// [`Self::switched_on_keyfile`] gives, joins the vault's document with
+    /// ([`crate::switch`]): once the key provider gives the factors
+    /// [`Self::switched_on_factors`] gives, joins the vault's document with
     /// the ticket sealed to this device beside it. The client records the
     /// document it returns, as for [`Self::join`] (one it lost, it finds
     /// with [`Self::doc_of`]), then calls
@@ -1166,9 +1174,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`TakeUpRefused::AlreadySynced`]: there is nothing left to take up.
     ///
     /// # Errors
-    /// [`VerbError::TakeUp`] (as for [`Self::switched_on_keyfile`], and
+    /// [`VerbError::TakeUp`] (as for [`Self::switched_on_factors`], and
     /// [`TakeUpRefused::KeyfileNotTaken`] while the key provider gives
-    /// another key or none), [`VerbError::KeyUnavailable`] (ask again),
+    /// another key or none, [`TakeUpRefused::PasswordNotTaken`] while it gives
+    /// another password), [`VerbError::KeyUnavailable`] (ask again),
     /// [`VerbError::KeyFactorsUnusable`], [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`],

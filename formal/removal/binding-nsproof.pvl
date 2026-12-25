@@ -27,6 +27,6 @@ letfun moveProof(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: b
                  e: bitstring, c: bitstring) =
   nsSign(fromCap, moveFields(v, docOf(fromCap), newDoc, e, c)).
 
-letfun moveProven(fromKey: bitstring, fromDoc: bitstring, v: bitstring, newDoc: bitstring,
+letfun moveProven(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
                   e: bitstring, c: bitstring, tag: bitstring) =
-  nsVerify(fromDoc, moveFields(v, fromDoc, newDoc, e, c), tag).
+  nsVerify(docOf(fromCap), moveFields(v, docOf(fromCap), newDoc, e, c), tag).

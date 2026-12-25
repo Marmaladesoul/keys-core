@@ -4,7 +4,8 @@
 //! **Re-keying one vault** ([`SyncService::rekey_vault`]) moves it to a new
 //! document under a new keyfile for the devices the user chooses, with no
 //! device removed from the account: a device left out keeps the copy it has
-//! and gets nothing newer. The password stays as it is.
+//! and gets nothing newer. The password stays as it is, and goes to the
+//! members sealed under a key the re-key makes.
 //!
 //! **Taking a re-key up.** When the account moves a vault this device syncs
 //! to a new document under a new keyfile (this, or a removal that re-keys
@@ -15,20 +16,33 @@
 //! [`crate::SyncPublishStatus::AwaitingFleetRead`] and publishes nothing.)
 //! Each member, the device that re-keyed included, then takes it up:
 //!
-//! 1. [`SyncService::rekeyed_keyfile`] gives the new keyfile (a `KeePass`
-//!    `.keyx`), from its key sealed to this device. Store it beside the old
-//!    one first, then change this device's copy of the vault to it, keeping
-//!    the password, and only then make it the vault's keyfile, so
-//!    [`crate::SyncVaultKeys`] gives it, and let the old one go. A crash
-//!    part-way leaves a vault that opens with one of the two kept; if
-//!    neither opens it, ask [`SyncService::rekeyed_keyfile`] again while
-//!    the status still says moved on: it gives the same keyfile back.
+//! 1. [`SyncService::rekeyed_factors`] gives the new keyfile (a `KeePass`
+//!    `.keyx`) and the vault's password, as sealed to this device. Store
+//!    them beside the old ones first, then change this device's copy of the
+//!    vault to both (keeping its password where none is given), and only
+//!    then make them the vault's, so [`crate::SyncVaultKeys`] gives them.
+//!    Keep the old keyfile and password aside until step 2 returns. A crash
+//!    part-way leaves a vault that opens with one of the two pairs kept; if
+//!    neither opens it, ask [`SyncService::rekeyed_factors`] again while
+//!    the status still says moved on: it gives the same ones back.
 //! 2. [`SyncService::take_up_rekey`] joins the new document (the ticket
-//!    never leaves the core) once the key store gives that keyfile, and
+//!    never leaves the core) once the key store gives those, and
 //!    switches the vault to it. Record the document it returns in the list,
-//!    as for [`SyncService::join`].
+//!    as for [`SyncService::join`], then let the old keyfile and password go.
 //! 3. [`SyncService::take_part`] says this device holds the vault at the new
 //!    epoch.
+//!
+//! **The keyfile kept aside.** Both steps take `previous_keyfile`: the
+//! keyfile (its file contents) this device's copy opened with on the
+//! document it still syncs on. The move is proven from that one each time,
+//! so give it from the moment the key store gives the new one, and
+//! `None` until then. If another re-key overtakes this one part-way, the one
+//! to keep is still the one the document this device syncs on opened with,
+//! not the one the first re-key brought. Keep it with that document's id and
+//! give it only while the vault is still on that document: the app can be
+//! killed after the new document is recorded and before this is deleted, and
+//! given at the next re-key it would have an honest move refused
+//! ([`SyncRekeyRefused::MoveUnproven`]).
 //!
 //! A device nothing is sealed to at the new epoch is refused
 //! [`SyncRekeyRefused::NotSealedHere`], and its vault stays moved on,
@@ -56,14 +70,18 @@
 //!    [`crate::DeviceSyncKeys::device_code`] gives it. Make Cancel the
 //!    default. Say what to do if the device isn't to hand: give this one
 //!    the vault again from a device that is up to date.
-//! 3. [`SyncService::vouched_rekey_keyfile`] in place of step 1 above and
+//! 3. [`SyncService::vouched_rekey_factors`] in place of step 1 above and
 //!    [`SyncService::take_up_vouched_rekey`] in place of step 2, both with
-//!    the same [`SyncRekeyVouch`], the rest as above but for one thing:
-//!    keep the old keyfile until a copy from another device has merged, and
+//!    the same [`SyncRekeyVouch`], the rest as above but for two things.
+//!    A password other than the one the copy opens with here isn't taken on
+//!    that device's word: refused [`SyncRekeyRefused::PasswordNeeded`], ask
+//!    the user for "the password you chose on that device", never showing or
+//!    hinting at it, and ask again with it as `typed_password`.
+//!    And keep the old keyfile and password until a copy from another device has merged, and
 //!    if the user gives up before then, put it back. Put it back too if
 //!    the second is refused [`SyncRekeyRefused::NotMovedOn`] once the copy
 //!    has changed: the account has the vault on its old document again,
-//!    whose copies open with the old keyfile. The vault then publishes
+//!    whose copies open with the old ones. The vault then publishes
 //!    there again as before once the [`SyncService`] has been started again.
 //!    This device's copy, edits and all, is merged with the others'.
 //!    The keyfile to keep is the one the last merged copy opened with: asked
@@ -95,14 +113,14 @@
 use std::sync::Arc;
 
 use keys_account::DeviceCode;
-use keys_account::fleet::VaultRekeyRefused;
+use keys_account::fleet::{EpochChecks, SealSecretsError, VaultRekeyRefused};
 use keys_sync as ks;
 use zeroize::Zeroizing;
 
 use crate::account::DeviceVaultKey;
 use crate::pairing::PairingAccountKeys;
-use crate::sync_service::{SyncService, SyncVerbError, doc_id, vault_id};
-use crate::sync_succession::{device_ids, fleet_device_id};
+use crate::sync_service::{SyncSealedFactors, SyncService, SyncVerbError, doc_id, vault_id};
+use crate::sync_succession::{device_ids, fleet_device_id, synced_keyfile_key};
 
 /// Why a vault can't be re-keyed as asked ([`SyncService::rekey_vault`]);
 /// nothing was written.
@@ -120,6 +138,12 @@ pub enum SyncRekeyVaultRefused {
     /// The keyfile the vault opens with here isn't the one the account
     /// committed to for it, or it opens without one.
     KeyfileDiffers,
+    /// The password the vault opens with here isn't the account's current
+    /// one for it.
+    PasswordDiffers,
+    /// The vault's password is longer than the account can send its devices
+    /// ([`crate::max_vault_password_bytes`]).
+    PasswordTooLong,
     /// This device isn't among the members chosen.
     LeavesItselfOut,
     /// A member chosen (`device_id`) isn't a current device of the account.
@@ -143,6 +167,8 @@ impl From<ks::RekeyVaultError> for SyncVerbError {
             V::NotCurrent => R::NotCurrent,
             V::NotIndexedHere => R::NotIndexedHere,
             V::KeyfileDiffers => R::KeyfileDiffers,
+            V::PasswordDiffers => R::PasswordDiffers,
+            V::Seal(SealSecretsError::PasswordTooLong) => R::PasswordTooLong,
             V::LeavesItselfOut => R::LeavesItselfOut,
             V::MemberNotCurrent(device_id) => R::MemberNotCurrent {
                 device_id: device_id.as_bytes().to_vec(),
@@ -176,7 +202,7 @@ pub enum SyncRekeyRefused {
     /// account keeps proofs of, or one before a removal re-keyed the vault,
     /// or that took up the other of two re-keys made at once, is refused
     /// this way too. The user can vouch for the move
-    /// ([`SyncService::vouched_rekey_keyfile`]).
+    /// ([`SyncService::vouched_rekey_factors`]).
     MoveUnproven,
     /// The user vouched for another move than the account's latest, or for a
     /// device whose secrets for it no longer open here: ask again, from
@@ -185,10 +211,18 @@ pub enum SyncRekeyRefused {
     /// What the user typed isn't the code of the device they vouched for.
     /// Say so, and nothing about the code expected.
     CodeDiffers,
+    /// The move the user vouched for brings a password other than the one
+    /// this device's copy opens with: ask them for it, never showing or
+    /// hinting at it, and ask again with what they type.
+    PasswordNeeded,
+    /// What the user typed isn't the password the move brings.
+    PasswordWrong,
     /// The key store doesn't give the new keyfile for the vault yet: change
-    /// the vault to the keyfile [`SyncService::rekeyed_keyfile`] gives, and
-    /// store it, first.
+    /// the vault to the factors [`SyncService::rekeyed_factors`] gives, and
+    /// store them, first.
     KeyfileNotRekeyed,
+    /// As [`Self::KeyfileNotRekeyed`], of the vault's password.
+    PasswordNotRekeyed,
 }
 
 impl From<ks::RekeyRefused> for SyncVerbError {
@@ -200,7 +234,10 @@ impl From<ks::RekeyRefused> for SyncVerbError {
             ks::RekeyRefused::MoveUnproven => R::MoveUnproven,
             ks::RekeyRefused::OfferChanged => R::OfferChanged,
             ks::RekeyRefused::CodeDiffers => R::CodeDiffers,
+            ks::RekeyRefused::PasswordNeeded => R::PasswordNeeded,
+            ks::RekeyRefused::PasswordWrong => R::PasswordWrong,
             ks::RekeyRefused::KeyfileNotRekeyed => R::KeyfileNotRekeyed,
+            ks::RekeyRefused::PasswordNotRekeyed => R::PasswordNotRekeyed,
         };
         Self::RekeyRefused { reason }
     }
@@ -212,6 +249,40 @@ pub struct SyncOfferedMove {
     pub epoch: u64,
     pub doc_id: Vec<u8>,
     pub keyfile_commitment: Vec<u8>,
+    pub holder_proof: Vec<u8>,
+}
+
+impl From<ks::OfferedMove> for SyncOfferedMove {
+    fn from(moved: ks::OfferedMove) -> Self {
+        Self {
+            epoch: moved.epoch,
+            doc_id: moved.doc.0.to_vec(),
+            keyfile_commitment: moved.checks.keyfile_commitment.to_vec(),
+            holder_proof: moved.checks.holder_proof.to_vec(),
+        }
+    }
+}
+
+impl SyncOfferedMove {
+    /// The move as the core gave it. A check that isn't its length is no
+    /// move the core offered.
+    fn given(&self) -> Result<ks::OfferedMove, SyncVerbError> {
+        let changed = |_| SyncVerbError::RekeyRefused {
+            reason: SyncRekeyRefused::OfferChanged,
+        };
+        Ok(ks::OfferedMove {
+            epoch: self.epoch,
+            doc: doc_id(self.doc_id.clone())?,
+            checks: EpochChecks {
+                keyfile_commitment: self
+                    .keyfile_commitment
+                    .as_slice()
+                    .try_into()
+                    .map_err(changed)?,
+                holder_proof: self.holder_proof.as_slice().try_into().map_err(changed)?,
+            },
+        })
+    }
 }
 
 /// What the user can vouch for ([`SyncService::rekey_offer`]).
@@ -240,18 +311,7 @@ impl SyncRekeyVouch {
             reason: SyncRekeyRefused::CodeDiffers,
         })?;
         Ok(ks::MoveWord::User(ks::Vouch {
-            moved: ks::OfferedMove {
-                epoch: self.moved.epoch,
-                doc: doc_id(self.moved.doc_id.clone())?,
-                keyfile_commitment: self
-                    .moved
-                    .keyfile_commitment
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SyncVerbError::RekeyRefused {
-                        reason: SyncRekeyRefused::OfferChanged,
-                    })?,
-            },
+            moved: self.moved.given()?,
             device: fleet_device_id(&self.device_id)?,
             code,
         }))
@@ -261,14 +321,14 @@ impl SyncRekeyVouch {
 #[uniffi::export(async_runtime = "tokio")]
 impl SyncService {
     /// What the user can vouch for of the vault `vault_id`'s re-key, once
-    /// [`Self::rekeyed_keyfile`] is refused
+    /// [`Self::rekeyed_factors`] is refused
     /// [`SyncRekeyRefused::MoveUnproven`] (above). `my_key` is this device's
     /// vault key (the app is unlocked).
     ///
     /// # Errors
     /// [`SyncVerbError::RekeyRefused`] ([`SyncRekeyRefused::NotMovedOn`], or
     /// [`SyncRekeyRefused::NotSealedHere`] if no other current device gave
-    /// this one the new keyfile), else as for [`Self::rekeyed_keyfile`].
+    /// this one the new keyfile), else as for [`Self::rekeyed_factors`].
     pub async fn rekey_offer(
         &self,
         vault_id: String,
@@ -279,11 +339,7 @@ impl SyncService {
             .rekey_offer(self::vault_id(vault_id)?, my_key.shared())
             .await?;
         Ok(SyncRekeyOffer {
-            moved: SyncOfferedMove {
-                epoch: offer.moved.epoch,
-                doc_id: offer.moved.doc.0.to_vec(),
-                keyfile_commitment: offer.moved.keyfile_commitment.to_vec(),
-            },
+            moved: offer.moved.into(),
             device_ids: offer
                 .from
                 .iter()
@@ -308,6 +364,12 @@ impl SyncService {
     /// that hadn't taken the vault's last re-key up may be refused it
     /// ([`SyncRekeyRefused::NotSealedHere`]).
     ///
+    /// The vault's password goes with it, as this device has it. It is refused
+    /// where that isn't the account's current one, but a device no member has
+    /// switched the vault on for ([`crate::SyncTakenPart::not_switched_on`])
+    /// can't tell: every member's copy then takes this device's. So offer it
+    /// there only when no member is left to switch the vault on for it.
+    ///
     /// # Errors
     /// [`SyncVerbError::RekeyVaultRefused`] with the reason (nothing
     /// written); [`SyncVerbError::InvalidId`] for a member that isn't a device id;
@@ -329,66 +391,90 @@ impl SyncService {
     }
 
     /// The new keyfile a re-key of the vault `vault_id` sealed to this
-    /// device, as a `KeePass` `.keyx` file's contents (every member's is the
-    /// same). `my_key` is this device's vault key (the app is unlocked).
-    /// Change this device's copy of the vault to it, keeping the password,
-    /// and store it as the vault's keyfile, then
+    /// device, and the vault's password. `my_key` is this device's vault key
+    /// (the app is unlocked), and `previous_keyfile` the keyfile kept aside,
+    /// if one is yet (above).
+    /// Change this device's copy of the vault to both (keeping its password
+    /// where none is given), and store them as the vault's, then
     /// [`Self::take_up_rekey`]. Ask once the vault's status says
     /// [`crate::SyncPublishStatus::MovedOn`].
     ///
     /// # Errors
     /// [`SyncVerbError::RekeyRefused`] with the reason;
+    /// [`SyncVerbError::KeyfileUnreadable`] for a `previous_keyfile` that
+    /// can't be read as one;
     /// [`SyncVerbError::FleetUnread`] (ask again);
     /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`] (also if this device isn't a current
     /// device), [`SyncVerbError::NodeUnavailable`];
     /// [`SyncVerbError::KeyUnavailable`] (ask again) or
     /// [`SyncVerbError::KeyFactorsUnusable`] from [`crate::SyncVaultKeys`]
-    /// for the key the move is proven under.
-    pub async fn rekeyed_keyfile(
+    /// for what the vault opens with here: one the user has shut must be
+    /// opened first.
+    pub async fn rekeyed_factors(
         &self,
         vault_id: String,
         my_key: Arc<DeviceVaultKey>,
-    ) -> Result<Vec<u8>, SyncVerbError> {
-        self.sealed_keyfile(rekeyed(vault_id, &my_key, ks::MoveWord::Proof)?)
-            .await
+        previous_keyfile: Option<Vec<u8>>,
+    ) -> Result<SyncSealedFactors, SyncVerbError> {
+        let request = rekeyed(
+            vault_id,
+            &my_key,
+            ks::MoveWord::Proof,
+            previous_keyfile,
+            None,
+        )?;
+        Ok(self.inner.rekeyed_factors(request).await?.into())
     }
 
-    /// As [`Self::rekeyed_keyfile`], for a re-key refused
+    /// As [`Self::rekeyed_factors`], for a re-key refused
     /// [`SyncRekeyRefused::MoveUnproven`] that the user, asked just now,
     /// vouched for (above): the secrets are the ones that device sealed.
-    /// Only the proof is let off. A device the re-key left out is offered
+    /// Only the proof is let off. `typed_password` is what the user typed
+    /// once asked for the vault's password there. A device the re-key left out is offered
     /// nothing ([`Self::rekey_offer`]) and refused
     /// [`SyncRekeyRefused::OfferChanged`] here; one removed from the account
     /// is refused [`SyncVerbError::NotEnrolled`].
     ///
     /// # Errors
-    /// As for [`Self::rekeyed_keyfile`], but in place of
+    /// As for [`Self::rekeyed_factors`], but in place of
     /// [`SyncRekeyRefused::MoveUnproven`],
-    /// [`SyncRekeyRefused::OfferChanged`] and
-    /// [`SyncRekeyRefused::CodeDiffers`]; [`SyncVerbError::InvalidId`] for
+    /// [`SyncRekeyRefused::OfferChanged`],
+    /// [`SyncRekeyRefused::CodeDiffers`],
+    /// [`SyncRekeyRefused::PasswordNeeded`] and
+    /// [`SyncRekeyRefused::PasswordWrong`]; [`SyncVerbError::InvalidId`] for
     /// an id in `vouch` that isn't one; [`SyncVerbError::StateUnwritable`]
     /// if it couldn't be written down that the vault waits for a copy.
-    pub async fn vouched_rekey_keyfile(
+    pub async fn vouched_rekey_factors(
         &self,
         vault_id: String,
         my_key: Arc<DeviceVaultKey>,
         vouch: SyncRekeyVouch,
-    ) -> Result<Vec<u8>, SyncVerbError> {
-        self.sealed_keyfile(rekeyed(vault_id, &my_key, vouch.word()?)?)
-            .await
+        typed_password: Option<Vec<u8>>,
+    ) -> Result<SyncSealedFactors, SyncVerbError> {
+        let typed_password = typed_password.map(Zeroizing::new);
+        let request = rekeyed(vault_id, &my_key, vouch.word()?, None, typed_password)?;
+        Ok(self.inner.rekeyed_factors(request).await?.into())
     }
 
     /// Takes up a re-key of the vault `vault_id`: once the key store gives
-    /// the keyfile [`Self::rekeyed_keyfile`] gives, joins the vault's new
+    /// the factors [`Self::rekeyed_factors`] gives, joins the vault's new
     /// document with the ticket sealed to this device there and switches
-    /// the vault to it, letting go of the old one. Record the document it
+    /// the vault to it, letting go of the old one. `previous_keyfile` is the
+    /// keyfile kept aside, which the move is proven from again. Record the document it
     /// returns in the list, as for [`Self::join`], then
     /// [`Self::take_part`]. Asked again once the vault has switched, it is
     /// refused [`SyncRekeyRefused::NotMovedOn`].
     ///
+    /// It is refused that too where the account has the vault on its old
+    /// document again (a removal planned before the re-key can undo it).
+    /// [`Self::doc_of`] tells the two apart. Where it gives the old document
+    /// still, put the keyfile and password kept aside back, as the other
+    /// copies open with those; let go of them only where it gives the new
+    /// one.
+    ///
     /// A join that fails ([`SyncVerbError::Transport`]) leaves the vault
-    /// where it was. Start again from [`Self::rekeyed_keyfile`], not only
+    /// where it was. Start again from [`Self::rekeyed_factors`], not only
     /// when the vault's status changes: this device may have read of an
     /// older re-key, whose document the other members have left, and a newer
     /// one is the same [`crate::SyncPublishStatus::MovedOn`].
@@ -396,7 +482,10 @@ impl SyncService {
     /// # Errors
     /// [`SyncVerbError::RekeyRefused`] with the reason
     /// ([`SyncRekeyRefused::KeyfileNotRekeyed`] while the key store gives
-    /// another keyfile or none); [`SyncVerbError::KeyUnavailable`] (ask
+    /// another keyfile or none, [`SyncRekeyRefused::PasswordNotRekeyed`]
+    /// while it gives another password);
+    /// [`SyncVerbError::KeyfileUnreadable`] as for
+    /// [`Self::rekeyed_factors`]; [`SyncVerbError::KeyUnavailable`] (ask
     /// again); [`SyncVerbError::KeyFactorsUnusable`];
     /// [`SyncVerbError::FleetUnread`] (ask again);
     /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
@@ -406,59 +495,65 @@ impl SyncService {
         &self,
         vault_id: String,
         my_key: Arc<DeviceVaultKey>,
+        previous_keyfile: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, SyncVerbError> {
-        self.join_rekeyed(rekeyed(vault_id, &my_key, ks::MoveWord::Proof)?)
-            .await
+        let request = rekeyed(
+            vault_id,
+            &my_key,
+            ks::MoveWord::Proof,
+            previous_keyfile,
+            None,
+        )?;
+        self.join_rekeyed(request).await
     }
 
     /// As [`Self::take_up_rekey`], for a re-key the user vouched for, once
-    /// the key store gives the keyfile [`Self::vouched_rekey_keyfile`]
+    /// the key store gives the factors [`Self::vouched_rekey_factors`]
     /// gives, with the same `vouch`. Nothing is published to the new document until another
     /// device's copy from it has merged
     /// ([`crate::SyncPublishStatus::AwaitingSwitchOnCopy`]).
     ///
     /// # Errors
     /// As for [`Self::take_up_rekey`], with those of
-    /// [`Self::vouched_rekey_keyfile`].
+    /// [`Self::vouched_rekey_factors`].
     pub async fn take_up_vouched_rekey(
         &self,
         vault_id: String,
         my_key: Arc<DeviceVaultKey>,
         vouch: SyncRekeyVouch,
     ) -> Result<Vec<u8>, SyncVerbError> {
-        self.join_rekeyed(rekeyed(vault_id, &my_key, vouch.word()?)?)
-            .await
+        let request = rekeyed(vault_id, &my_key, vouch.word()?, None, None)?;
+        self.join_rekeyed(request).await
     }
 }
 
 impl SyncService {
-    async fn sealed_keyfile(&self, request: ks::RekeyedVault) -> Result<Vec<u8>, SyncVerbError> {
-        let key = self.inner.rekeyed_keyfile(request).await?;
-        let keyfile = Zeroizing::new(keepass_core::keyfile_to_keyx_v2(&key));
-        Ok(keyfile.as_bytes().to_vec())
-    }
-
     async fn join_rekeyed(&self, request: ks::RekeyedVault) -> Result<Vec<u8>, SyncVerbError> {
         Ok(self.inner.take_up_rekey(request).await?.0.to_vec())
     }
 }
 
-/// What taking up the vault's re-key on `word` asks of the service.
+/// What taking up the vault's re-key on `word` asks of the service, with the
+/// keyfile kept aside and what the user typed as its password.
 fn rekeyed(
     vault: String,
     my_key: &DeviceVaultKey,
     word: ks::MoveWord,
+    previous_keyfile: Option<Vec<u8>>,
+    typed_password: Option<Zeroizing<Vec<u8>>>,
 ) -> Result<ks::RekeyedVault, SyncVerbError> {
     Ok(ks::RekeyedVault {
         vault: vault_id(vault)?,
         vault_key: my_key.shared(),
         word,
+        previous_keyfile: previous_keyfile.map(synced_keyfile_key).transpose()?,
+        typed_password,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use keys_pairing::vault_seal::KEYFILE_COMMITMENT_BYTES;
+    use keys_pairing::vault_seal::{HOLDER_PROOF_BYTES, KEYFILE_COMMITMENT_BYTES};
 
     use super::*;
 
@@ -470,6 +565,7 @@ mod tests {
                 epoch: 2,
                 doc_id: vec![1; 32],
                 keyfile_commitment: vec![2; KEYFILE_COMMITMENT_BYTES],
+                holder_proof: vec![3; HOLDER_PROOF_BYTES],
             },
             device_id: vec![0; 32],
             code: code.to_owned(),

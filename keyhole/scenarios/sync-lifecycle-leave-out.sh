@@ -14,9 +14,9 @@
 # makes from then on reaches neither A nor B, which is still on the old
 # document. Restarted, C is still refused.
 #
-# A then switches the vault on for C, named by the id C prints. C, unlocked
-# once it has read that, changes its copy to the vault's keyfile, joins the
-# new document and takes its part. Across fresh processes with the mirrors
+# A then switches the vault on for C, named by the id C prints. C, once it
+# has read that, changes its copy to the vault's keyfile, joins the new
+# document and takes its part. Across fresh processes with the mirrors
 # gone, both files hold every edit, those C made alone included, and open
 # only with the new keyfile; edits then flow both ways. B, online
 # throughout, gets nothing written after its removal.
@@ -127,13 +127,10 @@ echo "ok: C keeps its copy and its edits, and neither gives nor gets anything"
 
 # ── A switches the vault on for C, by the id C shows ────────────────────────
 "$KEYHOLE" device-id "$C" >"$WORK/c.id"
-touch "$WORK/c.lock"
 as a; serve a "$A" "$VA" --switch-on "$WORK/c.id"
 as b; serve b "$B" "$VB"
-as c; serve c "$C" "$VC" --lock-file "$WORK/c.lock"
+as c; serve c "$C" "$VC"
 await a "^serve: switched on Sealed$"
-await c "^fleet: switches off=0 here=on$"
-mv "$WORK/c.lock" "$WORK/c.unlocked"
 await c "^serve: vault changed to the re-key's keyfile$"
 await c "^serve: took up re-key doc $(cat "$A/sync.doc")$"
 await c "^serve: took part$"
@@ -143,7 +140,6 @@ for who in a c; do
     await "$who" "$SETTLED"
 done
 stop_everyone
-never c "re-key refused"
 cmp -s "$WORK/a.keyfile" "$WORK/c.keyfile" \
     || { echo "FAIL: A and C keep different keyfiles"; exit 1; }
 cmp -s "$A/sync.doc" "$C/sync.doc" || { echo "FAIL: A and C are on different documents"; exit 1; }

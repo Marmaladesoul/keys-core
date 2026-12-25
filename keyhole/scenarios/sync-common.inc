@@ -65,9 +65,33 @@ serve() {
     echo $! >"$WORK/$name.pid"
 }
 
-# stop <name>: end the run and wait for it; it must exit cleanly.
+# How long `stop` waits for the runs still going to be quiet.
+QUIET_WAIT_SECS=20
+
+# all_quiet: wait until every run still going has all its read of the account
+# names, and nothing new has come for a while. A device's records arrive one
+# by one, so another may show it ready before the rest have, and once it has
+# stopped the other never gets them: its next run, with nobody to ask, reads
+# the account incomplete. Some never go quiet (a record's writer has gone for
+# good), so this only waits a while.
+all_quiet() {
+    local pid_file out waited=0
+    for pid_file in "$WORK"/*.pid; do
+        [ -e "$pid_file" ] || continue
+        out="${pid_file%.pid}.out"
+        while [ "$(grep "^serve: account quiet=" "$out" | tail -n 1)" = "serve: account quiet=false" ]; do
+            [ "$waited" -lt $((QUIET_WAIT_SECS * 10)) ] || return 0
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+    done
+}
+
+# stop <name>: end the run and wait for it, once the runs still going have
+# what they are fetching; it must exit cleanly.
 stop() {
     local name="$1" status=0
+    all_quiet
     one_sided_neighbour "$name"
     touch "$WORK/$name.stop"
     wait "$(cat "$WORK/$name.pid")" || status=$?
@@ -194,8 +218,8 @@ as() { KEYFILE="$WORK/$1.keyfile"; }
 
 # three_members: an account of three devices, A, B and C, each syncing its
 # own copy of one throwaway keyfile vault, with its own copy of the keyfile
-# as a client keeps it; A has indexed the vault and B and C have taken their
-# part, so each is a member. Every run is stopped. Sets $A, $B, $C to the
+# as a client keeps it; A has indexed the vault and switched it on for B and
+# C, and they have taken their part, so each is a member. Every run is stopped. Sets $A, $B, $C to the
 # device directories and $VA, $VB, $VC to their vaults; the keyfile the
 # vault began with stays at $WORK/old.keyfile.
 three_members() {
@@ -235,7 +259,7 @@ three_members() {
     stop a
     echo "ok: three devices in the account, all syncing the vault"
 
-    as a; serve a "$A" "$VA" --index-vault
+    as a; serve a "$A" "$VA" --index-vault --switch-on "$B" --switch-on "$C"
     await a "^serve: vault indexed$"
     await b "^serve: took part$"
     await c "^serve: took part$"

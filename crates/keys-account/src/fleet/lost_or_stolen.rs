@@ -66,6 +66,7 @@ use super::replacement::{
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::DeviceEnrolment;
 use crate::statement::DOC_ID_BYTES;
+use crate::ticket::WriteAccess;
 
 /// The account's new keys, and what authorises them.
 pub struct NewAccount<'a> {
@@ -113,13 +114,12 @@ pub struct LostOrStolenPlan {
 /// names the user must write off one by one. So a vault a survivor holds
 /// with nothing of its own or another survivor's to show for it (only
 /// carried members) can be written off, and is then not re-keyed.
-/// `write_document` reads a ticket: the document it gives write access to,
-/// if any.
+/// `write_access` reads a ticket: what it gives, if it is a write ticket.
 ///
 /// The plan is the same for the same inputs but for fresh envelopes, and
 /// the old document's records are in the order a partial write can be run
 /// again from. So a caller keeps the new account keys, the new fleet
-/// document's key and ticket, and each re-keyed vault's ticket and keyfile,
+/// document's key and ticket, and each re-keyed vault's ticket and factors,
 /// before writing anything; and if it stops before the last record is
 /// written, plans again with them and writes it all again.
 ///
@@ -148,7 +148,7 @@ pub fn plan_lost_or_stolen(
     rekeyed: &[RekeyedVault<'_>],
     written_off: &[VaultId],
     read: ReadCompleteness,
-    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<LostOrStolenPlan, RemovalRefused> {
     let old_identity = by.account.identity_public_key();
     if DeviceEnrolment::open(&by.enrolment.to_bytes(), &old_identity).is_err() {
@@ -161,7 +161,7 @@ pub fn plan_lost_or_stolen(
     // the old identity key can sign a successor naming this document at any
     // epoch (or, sharing an honest one's slot, a lower one), so a read's own
     // epoch is the thief's to choose.
-    check_new_document(old, new_fleet, &write_document)?;
+    check_new_document(old, new_fleet, &write_access)?;
 
     let remaining = remaining(old, by.enrolment, survivors)?;
     let survivor_ids: BTreeSet<DeviceId> = remaining.iter().map(|e| e.device_id()).collect();
@@ -245,7 +245,7 @@ pub fn plan_lost_or_stolen(
         rekeyed,
         &replaced,
         &written_off,
-        &write_document,
+        &write_access,
     )?;
     Ok(LostOrStolenPlan {
         epoch,
@@ -335,7 +335,7 @@ fn new_document(
     rekeyed: &[RekeyedVault<'_>],
     replaced: &impl Fn(&VaultId) -> bool,
     written_off: &BTreeSet<VaultId>,
-    write_document: &impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: &impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<Vec<FleetRecord>, RemovalRefused> {
     let by_id = by.enrolment.device_id();
     let survivor_ids: BTreeSet<DeviceId> = remaining.iter().map(|e| e.device_id()).collect();
@@ -387,7 +387,7 @@ fn new_document(
             remaining,
             vault,
             Counted::OnlyRemaining(&survivor_ids),
-            write_document,
+            write_access,
         )?);
     }
     for vault in old.vaults.iter().filter(|v| !replaced(&v.vault_id)) {

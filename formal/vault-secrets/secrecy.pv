@@ -5,13 +5,17 @@
    member of an epoch learns nothing from it, however much of the fleet
    document it reads and writes, including a member of an earlier epoch
    that a re-key left out. The commitment, which the fleet document shows
-   everyone, gives nothing of the keyfile key away. *)
+   everyone, gives nothing of the keyfile key away. And the password sealed
+   in the fleet document stays secret unless a holder sealed the epoch's
+   factors for a compromised device: not to a device whose sync keys alone
+   leaked. *)
 
-query v: bitstring, e: bitstring, cap: bitstring, t: bitstring, k: bitstring, s: spkey, m: spkey, h: spkey;
+query v: bitstring, e: bitstring, cap: bitstring, t: bitstring, k: bitstring, s: spkey, m: spkey, h: spkey, pk: bitstring, w: bitstring;
   attacker(cap) && event(EpochSecrets(v, e, cap, k)) ==>
     (event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m)))
     || (event(SealedTo(s, v, e, m, t, k)) && event(SyncLeaked(m)))
     || (event(SealedTo(s, v, e, m, t, k)) && event(Copier(m, h)) && event(SyncLeaked(h)));
-  attacker(k) && event(EpochSecrets(v, e, cap, k)) ==> event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m)).
+  attacker(k) && event(EpochSecrets(v, e, cap, k)) ==> event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m));
+  attacker(w) && event(EpochPassword(v, e, pk, w)) ==> event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m)).
 
 process ClassicalIntact | World

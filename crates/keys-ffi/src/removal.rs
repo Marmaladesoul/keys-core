@@ -23,14 +23,11 @@
 //! ([`FleetSuccession::follow`]) with the fleet epoch it last accepted:
 //! a successor at or below that epoch is refused, so an old document can't
 //! send the device back. It joins the new document with the ticket, reads
-//! it, carries its own word over ([`FleetSuccession::carry_over`]) and
+//! it, carries its own word over ([`FleetSuccession::carry_over`]: what it
+//! sealed itself and the others among it) and
 //! stores the new key, document and epoch in place of the old. A locked
-//! device follows too, with its relay key, and carries over without its
-//! vault key; once unlocked, it seals itself each vault it holds that it
-//! isn't yet a member of in the new document
-//! ([`crate::vault_secrets::FleetVaultSecrets::seal_for`], itself as both
-//! sealer and member) and opens the keyfile keys of the vaults re-keyed for
-//! it.
+//! device follows too, with its relay key; once unlocked, it opens the
+//! keyfile keys and passwords of the vaults re-keyed for it.
 //!
 //! **Lost or Stolen** is a removal that also replaces the account's
 //! identity and encryption keys, under the recovery code or, for a user
@@ -67,14 +64,14 @@
 use std::sync::Arc;
 
 use keys_account::fleet::{
-    self, CarriedOver, CodeAuthority, FleetRecord, FleetView, HeldVault, LostOrStolenPlan,
-    MAX_FLEET_TICKET_BYTES, MovedFrom, NewAccount, NewFleet, NotTheOldDocument, ReadCompleteness,
-    RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
+    self, CodeAuthority, FleetRecord, FleetView, LostOrStolenPlan, MAX_FLEET_TICKET_BYTES,
+    MovedFrom, NewAccount, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
+    RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
 };
 use keys_account::statement::DOC_ID_BYTES;
-use keys_account::{DeviceEnrolment, next_sequence};
+use keys_account::{DeviceEnrolment, WriteAccess, next_sequence};
 use keys_pairing as kp;
-use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, VaultFactors};
 use zeroize::Zeroizing;
 
 use keys_account::fleet::DeviceId;
@@ -85,6 +82,7 @@ use crate::backup::{BackupKey, code_link_generation};
 use crate::fleet::FleetReplacementAuthority;
 use crate::fleet::{FleetKey, SealedFleetEntry, vault_id};
 use crate::pairing::{PairingAccountKeys, kem_public_or};
+use crate::vault_secrets::new_factors;
 
 impl From<RemovalRefused> for AccountFfiError {
     fn from(refused: RemovalRefused) -> Self {
@@ -111,6 +109,7 @@ impl From<RemovalRefused> for AccountFfiError {
             RemovalRefused::SurvivorNotEnrolled(_) => Self::RemovalSurvivorNotEnrolled,
             RemovalRefused::SurvivorRemoved(_) => Self::RemovalSurvivorRemoved,
             RemovalRefused::VaultEpochExhausted(_) => Self::RemovalVaultEpochExhausted,
+            RemovalRefused::PasswordTooLong(_) => Self::VaultPasswordTooLong,
             RemovalRefused::Random => Self::Random,
             RemovalRefused::Seal(error) => error.into(),
             RemovalRefused::Record(error) => error.into(),
@@ -141,9 +140,14 @@ fn own_enrolment(
         .ok_or(AccountFfiError::DeviceUnknown)
 }
 
-/// The document a write ticket is for: a client's ticket parser.
+/// What a write ticket gives access to: a client's ticket parser.
+pub(crate) fn write_access(ticket: &[u8]) -> Option<WriteAccess> {
+    keys_iroh_sync::ticket_write_access(ticket)
+}
+
+/// The document a write ticket is for.
 pub(crate) fn write_document(ticket: &[u8]) -> Option<[u8; DOC_ID_BYTES]> {
-    keys_iroh_sync::write_ticket_document(ticket)
+    write_access(ticket).map(|access| access.doc_id)
 }
 
 /// The key of a keyfile, given as its file contents in any format a vault's
@@ -236,7 +240,7 @@ impl FleetSuccession {
 
     /// A removal's inputs checked and read: the new fleet document's ticket
     /// and id (a fresh key, not the one this read was made with), and each
-    /// re-keyed vault's ticket, document and keyfile key.
+    /// re-keyed vault's ticket, document and new factors.
     fn removal_inputs(
         &self,
         new_key: &FleetKey,
@@ -260,21 +264,21 @@ impl FleetSuccession {
         {
             return Err(AccountFfiError::RemovalSameFleetKey);
         }
-        let mut keyfile_keys = Vec::with_capacity(rekeyed.len());
+        let mut factors = Vec::with_capacity(rekeyed.len());
         let mut doc_ids = Vec::with_capacity(rekeyed.len());
         let mut from = Vec::with_capacity(rekeyed.len());
         for vault in &rekeyed {
-            keyfile_keys.push(keyfile_key(&vault.keyfile)?);
+            factors.push(new_factors(&vault.keyfile)?);
             doc_ids.push(write_document(&vault.ticket).ok_or(AccountFfiError::VaultTicketInvalid)?);
-            let current_doc =
-                write_document(&vault.current_ticket).ok_or(AccountFfiError::VaultTicketInvalid)?;
-            from.push((current_doc, keyfile_key(&vault.current_keyfile)?));
+            let current =
+                write_access(&vault.current_ticket).ok_or(AccountFfiError::VaultTicketInvalid)?;
+            from.push((current, keyfile_key(&vault.current_keyfile)?));
         }
         Ok(RemovalInputs {
             new_doc_id,
             new_ticket,
             rekeyed,
-            keyfile_keys,
+            factors,
             doc_ids,
             from,
             written_off,
@@ -303,11 +307,11 @@ struct RemovalInputs {
     new_doc_id: [u8; DOC_ID_BYTES],
     new_ticket: Zeroizing<Vec<u8>>,
     rekeyed: Vec<SecretRekeyedVault>,
-    keyfile_keys: Vec<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>,
+    factors: Vec<VaultFactors>,
     doc_ids: Vec<[u8; DOC_ID_BYTES]>,
-    /// Where this device holds each re-keyed vault: the document its
-    /// current ticket is for, and that epoch's keyfile key.
-    from: Vec<([u8; DOC_ID_BYTES], Zeroizing<[u8; KEYFILE_KEY_BYTES]>)>,
+    /// Where this device holds each re-keyed vault: what its current ticket
+    /// gives access to, and that epoch's keyfile key.
+    from: Vec<(WriteAccess, Zeroizing<[u8; KEYFILE_KEY_BYTES]>)>,
     written_off: Vec<VaultId>,
 }
 
@@ -323,18 +327,19 @@ impl RemovalInputs {
     fn rekeyed(&self) -> Result<Vec<RekeyedVault<'_>>, AccountFfiError> {
         self.rekeyed
             .iter()
-            .zip(&self.keyfile_keys)
+            .zip(&self.factors)
             .zip(&self.doc_ids)
             .zip(&self.from)
-            .map(|(((vault, keyfile_key), doc_id), (from_doc, from_key))| {
+            .map(|(((vault, factors), doc_id), (access, from_key))| {
                 Ok(RekeyedVault {
                     vault_id: vault_id(&vault.vault_id)?,
                     doc_id: *doc_id,
                     ticket: &vault.ticket,
-                    keyfile_key,
+                    factors,
+                    password: &vault.password,
                     members: ids(&vault.members)?,
                     from: MovedFrom {
-                        doc_id: *from_doc,
+                        access,
                         keyfile_key: from_key,
                     },
                 })
@@ -350,11 +355,12 @@ fn ids(devices: &[Vec<u8>]) -> Result<Vec<DeviceId>, AccountFfiError> {
 
 /// A vault re-keyed for a removal: its new document's write `ticket`, its
 /// new `keyfile` (the file contents, in any format a vault's keyfile may
-/// take; the KDBX is re-encrypted under it), the remaining devices the
+/// take; the KDBX is re-encrypted under it), its master `password` from here
+/// on (UTF-8 bytes; the one it has, or a new one), the remaining devices the
 /// user chose as its `members`, by device id, and where this device holds
 /// it now: the write ticket of that epoch's document (`current_ticket`) and
-/// its keyfile (`current_keyfile`, the file contents), whose key proves the
-/// move so members know a holder made it. That must be the
+/// its keyfile (`current_keyfile`, the file contents), which together prove
+/// the move so members know a holder made it. That must be the
 /// document this device syncs the vault on: a vault whose latest re-key it
 /// hasn't taken up yet is taken up first. Past an epoch no remaining device
 /// may hold (the account identity key alone can sign one, moving the vault
@@ -371,17 +377,19 @@ pub struct RekeyedVaultInput {
     pub vault_id: Vec<u8>,
     pub ticket: Vec<u8>,
     pub keyfile: Vec<u8>,
+    pub password: Vec<u8>,
     pub members: Vec<Vec<u8>>,
     pub current_ticket: Vec<u8>,
     pub current_keyfile: Vec<u8>,
 }
 
-/// A [`RekeyedVaultInput`] whose tickets and keyfiles are wiped when
-/// dropped.
+/// A [`RekeyedVaultInput`] whose tickets, keyfiles and password are wiped
+/// when dropped.
 struct SecretRekeyedVault {
     vault_id: Vec<u8>,
     ticket: Zeroizing<Vec<u8>>,
     keyfile: Zeroizing<Vec<u8>>,
+    password: Zeroizing<Vec<u8>>,
     members: Vec<Vec<u8>>,
     current_ticket: Zeroizing<Vec<u8>>,
     current_keyfile: Zeroizing<Vec<u8>>,
@@ -393,35 +401,10 @@ impl From<RekeyedVaultInput> for SecretRekeyedVault {
             vault_id: vault.vault_id,
             ticket: Zeroizing::new(vault.ticket),
             keyfile: Zeroizing::new(vault.keyfile),
+            password: Zeroizing::new(vault.password),
             members: vault.members,
             current_ticket: Zeroizing::new(vault.current_ticket),
             current_keyfile: Zeroizing::new(vault.current_keyfile),
-        }
-    }
-}
-
-/// A vault this device holds, as it keeps it: the write `ticket` of the
-/// vault's current document and its `keyfile` (the file contents).
-#[derive(uniffi::Record)]
-pub struct HeldVaultInput {
-    pub vault_id: Vec<u8>,
-    pub ticket: Vec<u8>,
-    pub keyfile: Vec<u8>,
-}
-
-/// A [`HeldVaultInput`] whose ticket and keyfile are wiped when dropped.
-struct SecretHeldVault {
-    vault_id: Vec<u8>,
-    ticket: Zeroizing<Vec<u8>>,
-    keyfile: Zeroizing<Vec<u8>>,
-}
-
-impl From<HeldVaultInput> for SecretHeldVault {
-    fn from(vault: HeldVaultInput) -> Self {
-        Self {
-            vault_id: vault.vault_id,
-            ticket: Zeroizing::new(vault.ticket),
-            keyfile: Zeroizing::new(vault.keyfile),
         }
     }
 }
@@ -446,17 +429,6 @@ pub struct FollowedFleet {
     /// `new_identity`: keep it until the new account keys are taken up,
     /// which must hold exactly it.
     pub new_encryption: Option<Vec<u8>>,
-}
-
-/// What a device says again in the account's new fleet document.
-#[derive(uniffi::Record)]
-pub struct FleetCarryOver {
-    pub sealed: SealedFleetBatch,
-    /// Vaults it holds whose secrets it couldn't seal to itself: the ticket
-    /// isn't for the vault's current document in the new one (a vault
-    /// re-keyed by the removal, whose new secrets it opens instead), or its
-    /// keyfile key isn't the one the account committed to there.
-    pub not_resealed: Vec<Vec<u8>>,
 }
 
 #[uniffi::export]
@@ -529,8 +501,7 @@ impl FleetSuccession {
     /// Tell the user, by name, that it leaves the account on every device
     /// and that the removed device keeps its copy and its ticket. Every
     /// remaining device then stops syncing that vault's old document once
-    /// it finds the vault gone from the new fleet document (it is among
-    /// [`FleetCarryOver::not_resealed`] at carry-over), and adding it again
+    /// it finds the vault gone from the new fleet document, and adding it again
     /// means a new vault: a new document and a new keyfile, never the old
     /// ones, which the removed device still holds.
     ///
@@ -596,7 +567,7 @@ impl FleetSuccession {
             &inputs.new_fleet(&new_key),
             &inputs.rekeyed()?,
             &inputs.written_off,
-            write_document,
+            write_access,
         )?;
         let writes = self.writes(me, new_key, inputs.new_doc_id);
         Ok(Arc::new(FleetRemovalPlan { plan, writes }))
@@ -769,7 +740,7 @@ impl FleetSuccession {
             &inputs.rekeyed()?,
             &inputs.written_off,
             read.into(),
-            write_document,
+            write_access,
         )?;
         let writes = self.writes(me, new_key, inputs.new_doc_id);
         Ok(Arc::new(FleetLostOrStolenPlan { plan, writes }))
@@ -864,7 +835,7 @@ impl FleetSuccession {
     ) -> Result<FollowedFleet, AccountFfiError> {
         let followed = self
             .view
-            .open_successor(accepted_epoch, &me.inner, write_document)?;
+            .open_successor(accepted_epoch, &me.inner, write_access)?;
         Ok(FollowedFleet {
             epoch: followed.epoch,
             doc_id: followed.doc_id.to_vec(),
@@ -886,30 +857,24 @@ impl FleetSuccession {
     /// (`new`, under the key it was read with) at its sequences there after
     /// `last_sequence` (`None` in a document it hasn't written to) as of
     /// `now_micros`: what it says about itself, what it holds, the invites it
-    /// issued or opened and the secrets of each vault it holds (`held`,
-    /// given once the app is unlocked) sealed to itself, so it stays a
-    /// member.
+    /// issued or opened, and what it sealed itself and others of each vault
+    /// still on the epoch it sealed it at, its password with it. It needs no
+    /// key of any vault, so a locked device carries as much.
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidVaultIdLength`];
     /// [`AccountFfiError::FleetNotTheSuccessor`] if `new` doesn't carry the
     /// account's successor from this document to it, under the key it was
     /// read with;
     /// [`AccountFfiError::DeviceUnknown`] if this device isn't current in
-    /// `new`; [`AccountFfiError::KeyfileEmpty`],
-    /// [`AccountFfiError::KeyfileUnreadable`];
-    /// [`AccountFfiError::VaultTicketInvalid`] for a ticket too long to
-    /// seal;
-    /// [`AccountFfiError::FleetSequencesUsedUp`]; [`AccountFfiError::Random`].
-    #[allow(clippy::too_many_arguments)]
+    /// `new`; [`AccountFfiError::FleetSequencesUsedUp`];
+    /// [`AccountFfiError::Random`].
     pub fn carry_over(
         &self,
         new: Arc<FleetSuccession>,
         me: Arc<DeviceSyncKeys>,
-        held: Vec<HeldVaultInput>,
         last_sequence: Option<u64>,
         now_micros: u64,
-    ) -> Result<FleetCarryOver, AccountFfiError> {
+    ) -> Result<SealedFleetBatch, AccountFfiError> {
         // The new document carries the account's successor that moved it
         // there from this one (the device running the removal carries over
         // before it writes that successor here).
@@ -922,37 +887,14 @@ impl FleetSuccession {
             return Err(AccountFfiError::FleetNotTheSuccessor);
         }
         let enrolment = new.enrolment_of(&me)?;
-        let held: Vec<SecretHeldVault> = held.into_iter().map(Into::into).collect();
-        let keyfile_keys = held
-            .iter()
-            .map(|vault| keyfile_key(&vault.keyfile))
-            .collect::<Result<Vec<_>, _>>()?;
-        let held = held
-            .iter()
-            .zip(&keyfile_keys)
-            .map(|(vault, keyfile_key)| {
-                Ok(HeldVault {
-                    vault_id: vault_id(&vault.vault_id)?,
-                    ticket: &vault.ticket,
-                    keyfile_key,
-                })
-            })
-            .collect::<Result<Vec<_>, AccountFfiError>>()?;
-        let CarriedOver {
-            records,
-            not_resealed,
-        } = fleet::carry_over(&self.view, &new.view, enrolment, &held, write_document)?;
-        Ok(FleetCarryOver {
-            sealed: seal_batch(
-                &me,
-                &new.key,
-                &new.view.doc_id,
-                &records,
-                last_sequence,
-                now_micros,
-            )?,
-            not_resealed: not_resealed.iter().map(|id| id.to_vec()).collect(),
-        })
+        seal_batch(
+            &me,
+            &new.key,
+            &new.view.doc_id,
+            &fleet::carry_over(&self.view, &new.view, enrolment),
+            last_sequence,
+            now_micros,
+        )
     }
 }
 

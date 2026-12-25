@@ -16,10 +16,12 @@
 use std::sync::OnceLock;
 
 use keys_account::fleet::secrets::layout;
-use keys_account::fleet::{EpochBinding, FleetRecord, VaultEpoch, VaultSecrets};
+use keys_account::fleet::{
+    EpochBinding, EpochChecks, FleetRecord, HeldSecrets, VaultEpoch, VaultSecrets,
+};
 use keys_account::statement::FleetKind;
-use keys_account::{DeviceEnrolment, EnrolmentRequest};
-use keys_pairing::vault_seal::{KEYFILE_COMMITMENT_BYTES, MoveKey};
+use keys_account::{DeviceEnrolment, EnrolmentRequest, WriteAccess};
+use keys_pairing::vault_seal::{MoveKey, PasswordKey, VaultFactors};
 use keys_pairing::{AccountKeys, DeviceKeys};
 use libfuzzer_sys::fuzz_target;
 
@@ -28,17 +30,22 @@ use libfuzzer_sys::fuzz_target;
 const SEED: &[u8] = b"keys-account fuzz: vault secrets";
 const VAULT: [u8; 16] = [0x7a; 16];
 const DOC: [u8; 32] = [0xd1; 32];
+/// The document's write secret, which the ticket would give.
+const DOC_SECRET: [u8; 32] = [0xd5; 32];
 const EPOCH: u64 = 3;
 const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
 const KEYFILE_KEY: [u8; 32] = [0x5a; 32];
 /// The key of the keyfile the vault left at its last re-key.
 const LEFT_KEYFILE_KEY: [u8; 32] = [0x5b; 32];
+/// And the write secret of the document it left.
+const LEFT_DOC_SECRET: [u8; 32] = [0xd6; 32];
 
 /// Where the record's parts sit: the binding it was sealed for (vault id,
-/// document, member, epoch), the keyfile-key envelope, then the ticket
-/// envelope as a length-prefixed field, and the move keys' as another.
-const BINDING_END: usize = layout::SEALED_KEYFILE_KEY_AT;
-const KEYFILE_KEY_END: usize = layout::SEALED_TICKET_LENGTH_AT;
+/// document, member, epoch), the envelope of its factors (the keyfile's key
+/// and the password's), then the ticket envelope as a length-prefixed
+/// field, and the move keys' as another.
+const BINDING_END: usize = layout::SEALED_FACTORS_AT;
+const FACTORS_END: usize = layout::SEALED_TICKET_LENGTH_AT;
 
 struct Fixture {
     identity: [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES],
@@ -46,7 +53,8 @@ struct Fixture {
     other: DeviceEnrolment,
     member: DeviceKeys,
     epoch: EpochBinding,
-    commitment: [u8; KEYFILE_COMMITMENT_BYTES],
+    checks: EpochChecks,
+    factors: VaultFactors,
     genuine: Vec<u8>,
 }
 
@@ -77,17 +85,28 @@ fn fixture() -> &'static Fixture {
         let alice = DeviceKeys::generate().expect("scripted random");
         let bob = DeviceKeys::generate().expect("scripted random");
         let carol = DeviceKeys::generate().expect("scripted random");
-        let signed = VaultEpoch::sign(&account, &VAULT, &DOC, EPOCH, &KEYFILE_KEY, &[]);
-        let (epoch, commitment) = (EpochBinding::from(&signed), signed.keyfile_commitment());
+        let access = WriteAccess {
+            doc_id: DOC,
+            secret: DOC_SECRET.into(),
+        };
+        let factors = VaultFactors {
+            keyfile_key: KEYFILE_KEY.into(),
+            password_key: PasswordKey::mint().expect("scripted random"),
+        };
+        let signed = VaultEpoch::sign(&account, &VAULT, &access, EPOCH, &factors, &[]);
+        let (epoch, checks) = (signed.binding(), signed.checks());
         let sealer = enrol(&alice);
         let secrets = VaultSecrets::seal(
             &sealer.device_id(),
             &epoch,
-            &commitment,
+            &checks,
             &enrol(&bob),
-            TICKET,
-            &KEYFILE_KEY,
-            &[MoveKey::of(&LEFT_KEYFILE_KEY)],
+            &HeldSecrets {
+                ticket: TICKET,
+                doc_secret: &DOC_SECRET,
+                factors: &factors,
+                move_keys: &[MoveKey::of(&LEFT_KEYFILE_KEY, &LEFT_DOC_SECRET)],
+            },
         )
         .expect("seals");
         let genuine = FleetRecord::VaultSecrets(secrets)
@@ -99,14 +118,15 @@ fn fixture() -> &'static Fixture {
             other: enrol(&carol),
             member: bob,
             epoch,
-            commitment,
+            checks,
+            factors,
             genuine,
         }
     })
 }
 
 /// Which of `secrets` open for the member as from `sealer`: the ticket,
-/// then the keyfile key.
+/// then the factors, whole and as the keyfile's key alone.
 fn opens(fixture: &Fixture, secrets: &VaultSecrets, sealer: &DeviceEnrolment) -> (bool, bool) {
     let me = fixture.member.public_keys().device_id();
     let sealer = sealer.device_id();
@@ -116,7 +136,20 @@ fn opens(fixture: &Fixture, secrets: &VaultSecrets, sealer: &DeviceEnrolment) ->
         fixture.member.vault_key(),
         &sealer,
         &fixture.epoch,
-        &fixture.commitment,
+        &fixture.checks,
+    );
+    let factors = secrets.open_factors(
+        &me,
+        fixture.member.vault_key(),
+        &sealer,
+        &fixture.epoch,
+        &fixture.checks,
+        &DOC_SECRET,
+    );
+    assert_eq!(
+        key.is_some(),
+        factors.is_some(),
+        "the keyfile key and the factors open apart"
     );
     if let Some(ticket) = &ticket {
         assert_eq!(ticket.as_slice(), TICKET, "a ticket opened as another");
@@ -124,12 +157,19 @@ fn opens(fixture: &Fixture, secrets: &VaultSecrets, sealer: &DeviceEnrolment) ->
     if let Some(key) = &key {
         assert_eq!(**key, KEYFILE_KEY, "a keyfile key opened as another");
     }
+    if let Some(factors) = &factors {
+        assert_eq!(
+            fixture.epoch.checks(factors, &DOC_SECRET),
+            fixture.epoch.checks(&fixture.factors, &DOC_SECRET),
+            "factors opened as others"
+        );
+    }
     (ticket.is_some(), key.is_some())
 }
 
 /// Where the genuine `record`'s ticket envelope ends.
 fn ticket_end(record: &[u8]) -> usize {
-    let length = &record[KEYFILE_KEY_END..layout::SEALED_TICKET_AT];
+    let length = &record[FACTORS_END..layout::SEALED_TICKET_AT];
     let length = u16::from_be_bytes(length.try_into().expect("two bytes"));
     layout::SEALED_TICKET_AT + usize::from(length)
 }
@@ -173,7 +213,7 @@ fuzz_target!(|data: &[u8]| {
             genuine[..BINDING_END],
             "a ticket opened rebound"
         );
-        let ticket = KEYFILE_KEY_END..ticket_end(genuine);
+        let ticket = FACTORS_END..ticket_end(genuine);
         assert_eq!(
             candidate.get(ticket.clone()),
             genuine.get(ticket),
@@ -182,9 +222,9 @@ fuzz_target!(|data: &[u8]| {
     }
     if key {
         assert_eq!(
-            candidate[..KEYFILE_KEY_END],
-            genuine[..KEYFILE_KEY_END],
-            "an altered or rebound keyfile key opened"
+            candidate[..FACTORS_END],
+            genuine[..FACTORS_END],
+            "altered or rebound factors opened"
         );
     }
 });

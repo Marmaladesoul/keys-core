@@ -1,8 +1,12 @@
 (* As built: the vault, document, epoch, sealer and member as associated
-   data, and a keyfile key taken only if the account's epoch commits to
-   it. *)
+   data, a keyfile key taken only if the account's epoch commits to it, and
+   a password key only with the epoch's holder proof. *)
 
 letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, s: bitstring, m: bitstring) = boundTo(v, doc, e, s, m).
 
 letfun committed(k: bitstring, v: bitstring, e: bitstring, doc: bitstring, c: bitstring) =
   (c = commitment(k, v, e, doc)).
+
+(* The holder proof: under the keyfile key and the document's secret. *)
+letfun holderProof(k: bitstring, cap: bitstring, v: bitstring, e: bitstring, pk: bitstring) =
+  kfMac(both(k, cap), labelHolder, holderFields(v, e, docOf(cap), pk)).

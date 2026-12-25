@@ -18,11 +18,12 @@ letfun deviceSigned(device: spkey, cert: bitstring, deviceSig: bitstring) =
   verify(device, cert, deviceSig).
 
 (* The move proof: a MAC under the keyfile key of the epoch the vault
-   moved from, over the move and the new epoch's keyfile commitment. *)
+   moved from and that epoch's document secret, over the move and the new
+   epoch's commitment. *)
 letfun moveProof(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
                  e: bitstring, c: bitstring) =
-  kfMac(fromKey, labelMove, moveFields(v, docOf(fromCap), newDoc, e, c)).
+  kfTag(moveKey(fromKey, fromCap), moveFields(v, docOf(fromCap), newDoc, e, c)).
 
-letfun moveProven(fromKey: bitstring, fromDoc: bitstring, v: bitstring, newDoc: bitstring,
+letfun moveProven(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
                   e: bitstring, c: bitstring, tag: bitstring) =
-  (tag = kfMac(fromKey, labelMove, moveFields(v, fromDoc, newDoc, e, c))).
+  (tag = kfTag(moveKey(fromKey, fromCap), moveFields(v, docOf(fromCap), newDoc, e, c))).

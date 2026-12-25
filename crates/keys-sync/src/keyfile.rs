@@ -1,4 +1,5 @@
-//! Whether a vault opens with a keyfile, from the client's key provider.
+//! What a vault opens with, and whether that includes a keyfile, from the
+//! client's key provider.
 //!
 //! A synced copy is held by devices and relays that must not be able to
 //! guess it open, so only a vault with a keyfile syncs: one that opens
@@ -8,8 +9,11 @@
 //! giving it a document goes ahead, since nothing is published there until
 //! it can.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+
+use zeroize::Zeroizing;
 
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{KeyError, VaultKeyProvider};
@@ -17,7 +21,30 @@ use crate::ids::VaultId;
 use crate::index::KeyfileKey;
 use crate::service::VerbError;
 
-/// Asks the key provider for vaults' keyfile keys, through the gate that
+/// What a vault this device holds opens with, as the key provider gives it.
+/// No `Debug`: both are secret.
+pub(crate) struct HeldFactors {
+    pub(crate) keyfile_key: KeyfileKey,
+    pub(crate) password: Zeroizing<Vec<u8>>,
+}
+
+/// What a vault opens with at its epoch in the account, as sealed to this
+/// device: what the client changes its own copy to.
+pub struct SealedFactors {
+    /// The keyfile's key: itself a keyfile the vault opens with.
+    pub keyfile_key: KeyfileKey,
+    /// The master password, or `None` where no record of it that opens has
+    /// reached this device: the copy keeps the password it has.
+    pub password: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl fmt::Debug for SealedFactors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SealedFactors(…)")
+    }
+}
+
+/// Asks the key provider what vaults open with, through the gate that
 /// bounds every call out of the core.
 pub(crate) struct KeyfileKeys {
     pub(crate) keys: Arc<dyn VaultKeyProvider>,
@@ -28,16 +55,41 @@ pub(crate) struct KeyfileKeys {
 impl KeyfileKeys {
     /// `vault`'s keyfile key, or `None` if it opens without a keyfile.
     pub(crate) async fn of(&self, vault: &VaultId) -> Result<Option<KeyfileKey>, VerbError> {
+        self.ask(vault, |keys, vault| keys.keyfile_key(vault)).await
+    }
+
+    /// What `vault` opens with, or `None` if it opens without a keyfile.
+    /// [`VerbError::KeyUnavailable`] for a vault the user has shut: the key
+    /// provider has no password to give for it.
+    pub(crate) async fn factors(&self, vault: &VaultId) -> Result<Option<HeldFactors>, VerbError> {
+        self.ask(vault, |keys, vault| {
+            let Some(keyfile_key) = keys.keyfile_key(vault)? else {
+                return Ok(None);
+            };
+            let password = keys.vault_key(vault)?.password;
+            Ok(Some(HeldFactors {
+                keyfile_key,
+                password,
+            }))
+        })
+        .await
+    }
+
+    async fn ask<R: Send + 'static>(
+        &self,
+        vault: &VaultId,
+        call: impl FnOnce(&dyn VaultKeyProvider, &VaultId) -> Result<R, KeyError> + Send + 'static,
+    ) -> Result<R, VerbError> {
         let keys = Arc::clone(&self.keys);
         let asked = vault.clone();
         match self
             .gate
             .call_when_free(Some(vault), Trait::Keys, self.timeout, move || {
-                keys.keyfile_key(&asked)
+                call(&*keys, &asked)
             })
             .await
         {
-            Called::Done(Ok(key)) => Ok(key),
+            Called::Done(Ok(given)) => Ok(given),
             Called::Done(Err(KeyError::NotFound | KeyError::Failed(_))) => {
                 Err(VerbError::KeyFactorsUnusable)
             }

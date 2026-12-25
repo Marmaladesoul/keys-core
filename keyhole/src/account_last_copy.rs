@@ -32,11 +32,13 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use keys_ffi::keys_iroh_sync::DownloadPolicy;
 use keys_ffi::{
-    FleetCopyState, FleetKey, FleetLastCopy, FleetMemberState, FleetReadResult, FleetRecordInput,
-    PairingAccountKeys, PeerHead, generate_pairing_account,
+    DeviceVaultKey, FleetCopyState, FleetKey, FleetLastCopy, FleetMemberState, FleetReadResult,
+    FleetRecordInput, PairingAccountKeys, PeerHead, generate_pairing_account,
 };
 
-use crate::account_net::{Device, Fleet, FleetState, Names, Written, unhex, wait_for_all};
+use crate::account_net::{
+    Device, Fleet, FleetState, Names, Written, signed_epoch_records, unhex, wait_for_all,
+};
 use crate::pairing::kebab;
 
 /// The vault.
@@ -50,6 +52,8 @@ const BOB_SEEN: u64 = 1_764_000_000_000_000;
 const DAVE_SEEN: u64 = 1_764_100_000_000_000;
 /// The vault's keyfile: any bytes will do, since nothing here opens it.
 const KEYFILE: &[u8] = b"keyhole last-copy keyfile";
+/// Likewise its password.
+const PASSWORD: &[u8] = b"keyhole last-copy password";
 
 /// What changes.
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -199,25 +203,35 @@ impl World {
         let secrets = read.secrets.seal_for(
             VAULT_ID.to_vec(),
             member.id(),
-            self.alice.id(),
+            self.alice.device.sync_keys.clone(),
+            DeviceVaultKey::from_stored(self.alice.device.keys.vault_stored_form())?,
             ticket.as_bytes().to_vec(),
-            KEYFILE.to_vec(),
         )?;
         Ok(FleetRecordInput::VaultSecrets { secrets })
     }
 
     /// The vault's epoch `epoch` through document `doc`, signed by the
-    /// account and written by Alice.
-    async fn epoch(&self, doc: &str, epoch: u64) -> Result<Written> {
-        let vault_epoch = self.account.sign_vault_epoch(
+    /// account and written by Alice, with her own secrets there.
+    async fn epoch(&self, doc: &str, epoch: u64) -> Result<Vec<Written>> {
+        let ticket = self
+            .alice
+            .device
+            .node
+            .share_doc(doc.to_owned(), true)
+            .await?;
+        let signed = self.account.sign_vault_epoch(
             VAULT_ID.to_vec(),
-            unhex(doc)?,
+            ticket.into_bytes(),
             epoch,
             KEYFILE.to_vec(),
+            PASSWORD.to_vec(),
+            self.alice.device.enrol(&self.account)?,
         )?;
-        self.alice
-            .write(&self.fleet, FleetRecordInput::VaultEpoch { vault_epoch })
-            .await
+        let mut written = Vec::new();
+        for record in signed_epoch_records(signed) {
+            written.push(self.alice.write(&self.fleet, record).await?);
+        }
+        Ok(written)
     }
 
     /// Alice switches the vault onto each of `members` at the epoch she
@@ -268,8 +282,8 @@ async fn hold(world: &World, case: LastCopyCase) -> Result<()> {
     let epoch_1 = (1, world.vault_doc.as_str());
     let alice = world.alice.id();
     let members: Vec<&Member> = match case {
-        LastCopyCase::Waiting => vec![&world.alice, &world.bob],
-        _ => vec![&world.alice, &world.bob, &world.carol, &world.dave],
+        LastCopyCase::Waiting => vec![&world.bob],
+        _ => vec![&world.bob, &world.carol, &world.dave],
     };
     let mut written = world.switch_on(&world.vault_doc, &members).await?;
     written.push(
@@ -344,12 +358,8 @@ async fn change(world: &mut World, case: LastCopyCase) -> Result<()> {
         }
         LastCopyCase::Rekeyed => {
             let next_doc = world.alice.device.node.create_doc().await?;
-            written.push(world.epoch(&next_doc, 2).await?);
-            written.extend(
-                world
-                    .switch_on(&next_doc, &[&world.alice, &world.bob])
-                    .await?,
-            );
+            written.extend(world.epoch(&next_doc, 2).await?);
+            written.extend(world.switch_on(&next_doc, &[&world.bob]).await?);
             println!("alice: re-keyed the vault to epoch 2");
         }
         LastCopyCase::Released => {
@@ -492,7 +502,7 @@ async fn create() -> Result<World> {
                 .await?,
         );
     }
-    written.push(world.epoch(&world.vault_doc, 1).await?);
+    written.extend(world.epoch(&world.vault_doc, 1).await?);
     for member in std::iter::once(&world.alice).chain(world.others()) {
         wait_for_all(
             &member.device.node,

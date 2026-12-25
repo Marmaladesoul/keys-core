@@ -8,36 +8,30 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use common::index::{
-    KEYFILE_KEY, index_alone, index_named, indexed, naming, once_read, take_part_request, taken,
+    KEYFILE_KEY, factors, index_alone, index_named, indexed, indexed_on_both, naming, once_read,
+    take_part_request, taken,
 };
-use common::rekey::{MoveProof, NEW_EPOCH, NEW_KEYFILE_KEY, rekey_by, rekey_to, seal_too};
+use common::rekey::{
+    MoveProof, NEW_EPOCH, NEW_KEYFILE_KEY, offered, rekey_by, rekey_to, rekeyed, seal_too,
+    sealed_to, vouched, word_for,
+};
 use common::{
-    Device, FakeEngine, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol, lock,
-    made_doc, pair, syncing, tunables, until, vault, wanted,
+    Device, FakeEngine, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, access, config, devices_seen,
+    enrol, lock, made_doc, pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::DeviceCode;
 use keys_account::fleet::{
-    DeviceId as FleetDeviceId, EpochBinding, FleetRecord, IndexRefused, RemovalRefused,
-    SealSecretsError, Tombstone, VaultId as FleetVaultId, VaultMember, VaultRekeyRefused,
-    VaultSecrets,
+    DeviceId as FleetDeviceId, EpochBinding, FleetRecord, HeldSecrets, IndexRefused,
+    RemovalRefused, SealSecretsError, Tombstone, VaultId as FleetVaultId, VaultMember,
+    VaultRekeyRefused, VaultSecrets,
 };
 use keys_sync::{
     AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexOutcome, IndexVault,
-    IndexVaultError, IndexedVault, IngestOutcome, LostOrStolen, MoveWord, OfferedMove,
-    PublishStatus, RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault,
-    RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport, Tunables, VaultId,
-    VaultSyncWanted, VerbError, Vouch,
+    IndexVaultError, IndexedVault, IngestOutcome, LostOrStolen, OfferedMove, PublishStatus,
+    RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVaultInput, RemoveDevice, RemoveDeviceError,
+    TakePart, Transport, Tunables, VaultId, VaultSyncWanted, VerbError, Vouch,
 };
 use zeroize::Zeroizing;
-
-/// What taking up `v`'s re-key on `peer` takes.
-fn rekeyed(peer: &Peer, v: &VaultId) -> RekeyedVault {
-    RekeyedVault {
-        vault: v.clone(),
-        vault_key: peer.device.vault_key(),
-        word: MoveWord::Proof,
-    }
-}
 
 /// a removing b, re-keying `fleet_vault` for itself alone.
 fn removing_b(p: &Pair, fleet_vault: FleetVaultId) -> RemoveDevice {
@@ -60,29 +54,6 @@ fn refused_once_made(p: &Pair, fleet_vault: FleetVaultId) -> RemoveDevice {
     let mut removing = removing_b(p, fleet_vault);
     removing.rekeyed[0].members = vec![p.db.fleet_id()];
     removing
-}
-
-/// A vault both devices sync, indexed by a, named by its id in the account
-/// on both, and taken part in by b.
-async fn indexed_on_both(p: &Pair, v: &VaultId) -> (DocId, FleetVaultId) {
-    let doc = syncing(p, v, None).await;
-    let fleet_vault = index_alone(p, v, doc).await;
-    naming(&p.b, v, doc, fleet_vault).await;
-    // Each acts on its own read next, and a's may trail its own write.
-    for peer in [&p.a, &p.b] {
-        until("each to read the vault indexed", || {
-            indexed(peer, fleet_vault).is_some()
-        })
-        .await;
-    }
-    assert_eq!(
-        once_read(|| p.b.service.take_part(take_part_request(p))).await,
-        Ok(taken(vec![IndexedVault {
-            vault: v.clone(),
-            fleet_vault,
-        }]))
-    );
-    (doc, fleet_vault)
 }
 
 /// The account moves `fleet_vault` to a new document at epoch 2, proven
@@ -124,7 +95,9 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
 
     // Nothing to take up before the account moves the vault.
     assert_eq!(
-        once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v))).await,
+        once_read(|| p.b.service.rekeyed_factors(rekeyed(&p.b, &v)))
+            .await
+            .map(drop),
         Err(VerbError::Rekey(RekeyRefused::NotMovedOn))
     );
 
@@ -138,7 +111,9 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
         .await;
     }
     assert_eq!(
-        once_read(|| p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v))).await,
+        once_read(|| p.a.service.rekeyed_factors(rekeyed(&p.a, &v)))
+            .await
+            .map(drop),
         Err(VerbError::Rekey(RekeyRefused::NotSealedHere))
     );
     assert_eq!(
@@ -149,10 +124,10 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
     // b opens the new key, but takes up nothing while its vault still opens
     // with the old keyfile. Its seal is written after the epoch.
     until("b to read its seal", || sealed_to(&p.b, fleet_vault, 1)).await;
-    let opened = once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v)))
+    let opened = once_read(|| p.b.service.rekeyed_factors(rekeyed(&p.b, &v)))
         .await
         .expect("opened");
-    assert_eq!(*opened, NEW_KEYFILE_KEY);
+    assert_eq!(*opened.keyfile_key, NEW_KEYFILE_KEY);
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
         Err(VerbError::Rekey(RekeyRefused::KeyfileNotRekeyed))
@@ -170,13 +145,13 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
     // Its vault changed to the new keyfile, b takes up the new document,
     // publishes there on the account's word, and lets go of the old one.
     // Taken up, that edit is what b publishes to the new document.
-    *p.b.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+    p.b.keys.change_copy(NEW_KEYFILE_KEY);
     // Asked again with its copy already changed (a crash before the
     // take-up), b is given the same keyfile back.
-    let again = once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v)))
+    let again = once_read(|| p.b.service.rekeyed_factors(rekeyed(&p.b, &v)))
         .await
         .expect("opened again");
-    assert_eq!(*again, NEW_KEYFILE_KEY);
+    assert_eq!(*again.keyfile_key, NEW_KEYFILE_KEY);
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
         Ok(new_doc)
@@ -224,7 +199,7 @@ async fn a_rekey_is_not_taken_up_while_the_account_is_moving() {
     })
     .await;
     until("a to read its seal", || sealed_to(&p.a, fleet_vault, 1)).await;
-    once_read(|| p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v)))
+    once_read(|| p.a.service.rekeyed_factors(rekeyed(&p.a, &v)))
         .await
         .expect("opened before the move");
 
@@ -238,7 +213,10 @@ async fn a_rekey_is_not_taken_up_while_the_account_is_moving() {
         .await
         .expect("removed");
     assert_eq!(
-        p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v)).await,
+        p.a.service
+            .rekeyed_factors(rekeyed(&p.a, &v))
+            .await
+            .map(drop),
         Err(VerbError::MoveInFlight)
     );
     assert_eq!(
@@ -581,11 +559,11 @@ async fn the_remover_takes_up_its_rekey_and_takes_part_again_in_what_it_kept() {
         "a takes part again in the vault it kept"
     );
 
-    let opened = once_read(|| p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v)))
+    let opened = once_read(|| p.a.service.rekeyed_factors(rekeyed(&p.a, &v)))
         .await
         .expect("opened");
-    assert_eq!(*opened, NEW_KEYFILE_KEY);
-    *p.a.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+    assert_eq!(*opened.keyfile_key, NEW_KEYFILE_KEY);
+    p.a.keys.change_copy(NEW_KEYFILE_KEY);
     let new_doc = once_read(|| p.a.service.take_up_rekey(rekeyed(&p.a, &v)))
         .await
         .expect("taken up");
@@ -595,7 +573,7 @@ async fn the_remover_takes_up_its_rekey_and_takes_part_again_in_what_it_kept() {
     assert!(
         indexed(&p.a, rekeyed_vault)
             .expect("indexed")
-            .move_proven_from(&rekeyed_doc.0, &KEYFILE_KEY)
+            .move_proven_from(&access(rekeyed_doc), &KEYFILE_KEY)
     );
     p.a.service
         .set_desired(list(new_doc, Some(kept_vault)))
@@ -839,12 +817,10 @@ async fn a_removal_overtaken_while_it_runs_doesnt_finish() {
         until("the removal to make a document", || net.docs_made() > made).await;
         let new_docs = docs_since(&net, made);
         assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
-        p.b.faults()
-            .hang_share_ticket
-            .store(false, Ordering::SeqCst);
+        *lock(&p.b.faults().hang_share_ticket_of) = None;
         new_docs
     };
-    p.b.faults().hang_share_ticket.store(true, Ordering::SeqCst);
+    *lock(&p.b.faults().hang_share_ticket_of) = Some(made_doc(made + 1));
     let (removed, new_docs) = tokio::join!(once_read(remove_c), holding);
     assert!(
         matches!(
@@ -1102,19 +1078,22 @@ async fn a_keyfile_key_the_epoch_doesnt_commit_to_isnt_sealed() {
         VaultSecrets::seal(
             &p.db.fleet_id(),
             &EpochBinding::from(&epoch),
-            &epoch.keyfile_commitment(),
+            &epoch.checks(),
             &p.db.enrolment,
-            ticket.as_bytes(),
-            &[0x3c; 32],
-            &[],
+            &HeldSecrets {
+                ticket: ticket.as_bytes(),
+                doc_secret: &access(new_doc).secret,
+                factors: &factors([0x3c; 32]),
+                move_keys: &[],
+            },
         ),
         Err(SealSecretsError::NotCommitted)
     );
     until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
-    let opened = once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v)))
+    let opened = once_read(|| p.b.service.rekeyed_factors(rekeyed(&p.b, &v)))
         .await
         .expect("opened");
-    assert_eq!(*opened, NEW_KEYFILE_KEY);
+    assert_eq!(*opened.keyfile_key, NEW_KEYFILE_KEY);
 }
 
 /// Nor does it reach the old document while the client names no account:
@@ -1171,14 +1150,16 @@ async fn a_rekey_whose_proof_is_forged_is_refused() {
     rekey_by(&p.a, &p, fleet_vault, &[&p.b], MoveProof::ForgedFromIndexed).await;
     until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
     assert_eq!(
-        once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v))).await,
+        once_read(|| p.b.service.rekeyed_factors(rekeyed(&p.b, &v)))
+            .await
+            .map(drop),
         Err(VerbError::Rekey(RekeyRefused::MoveUnproven))
     );
-    // Taking up checks only that the copy changed to the committed keyfile,
-    // which b never does without the proof.
+    // Nor is the document joined, though b's copy opens with the keyfile.
+    p.b.keys.change_copy(NEW_KEYFILE_KEY);
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
-        Err(VerbError::Rekey(RekeyRefused::KeyfileNotRekeyed))
+        Err(VerbError::Rekey(RekeyRefused::MoveUnproven))
     );
 }
 
@@ -1206,42 +1187,15 @@ async fn refused_unproven(p: &Pair, v: &VaultId, fleet_vault: FleetVaultId) {
     })
     .await;
     assert_eq!(
-        once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, v))).await,
+        once_read(|| p.b.service.rekeyed_factors(rekeyed(&p.b, v)))
+            .await
+            .map(drop),
         Err(VerbError::Rekey(RekeyRefused::MoveUnproven))
     );
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, v))).await,
         Err(VerbError::Rekey(RekeyRefused::MoveUnproven))
     );
-}
-
-/// What taking up `v`'s re-key on `peer` takes once the user vouched for it.
-fn vouched(peer: &Peer, v: &VaultId, vouch: Vouch) -> RekeyedVault {
-    RekeyedVault {
-        word: MoveWord::User(vouch),
-        ..rekeyed(peer, v)
-    }
-}
-
-/// What `peer` offers its user of `v`'s re-key.
-async fn offered(peer: &Peer, v: &VaultId) -> Result<RekeyOffer, VerbError> {
-    once_read(|| {
-        let vault_key = rekeyed(peer, v).vault_key;
-        peer.service.rekey_offer(v.clone(), vault_key)
-    })
-    .await
-}
-
-/// The user's word on `peer`'s offer of `v`'s re-key, with the code read off
-/// `device`, which is all that gave it.
-async fn word_for(peer: &Peer, v: &VaultId, device: &Device) -> Vouch {
-    let offer = offered(peer, v).await.expect("offered");
-    assert_eq!(offer.from, [device.fleet_id()]);
-    Vouch {
-        moved: offer.moved,
-        device: device.fleet_id(),
-        code: DeviceCode::of(&device.fleet_id()),
-    }
 }
 
 /// The user's word counts for one move and one device: not with another
@@ -1302,7 +1256,9 @@ async fn the_users_word_counts_for_the_move_and_device_they_were_shown() {
     ];
     for (word, reason) in refused {
         assert_eq!(
-            once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word))).await,
+            once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
+                .await
+                .map(drop),
             Err(VerbError::Rekey(reason))
         );
         assert_eq!(
@@ -1323,12 +1279,14 @@ async fn the_users_word_counts_for_the_move_and_device_they_were_shown() {
     })
     .await;
     assert_eq!(
-        once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word))).await,
+        once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
+            .await
+            .map(drop),
         Err(VerbError::Rekey(RekeyRefused::OfferChanged))
     );
     let afresh = word_for(&p.b, &v, &p.da).await;
     assert_ne!(afresh.moved, word.moved);
-    once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, afresh)))
+    once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, afresh)))
         .await
         .expect("opened");
     // Nor does the step after the keyfile take the first answer.
@@ -1338,10 +1296,9 @@ async fn the_users_word_counts_for_the_move_and_device_they_were_shown() {
     );
 }
 
-/// A take-up on the user's word that was cut short waits for a copy from
-/// the new document when it is begun again without the word, though the
-/// epoch claims, falsely, to have moved from the document this device is
-/// on. A copy merged from that document meanwhile doesn't end the wait, nor
+/// A take-up on the user's word that was cut short needs the word again,
+/// though the epoch claims, falsely, to have moved from the document this
+/// device is on, and then waits for a copy from the new document. A copy merged from that document meanwhile doesn't end the wait, nor
 /// does a relaunch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vouched_take_up_cut_short_still_waits_for_a_copy() {
@@ -1354,10 +1311,10 @@ async fn a_vouched_take_up_cut_short_still_waits_for_a_copy() {
         let moved = rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], forged).await;
         until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
         let word = word_for(&p.b, &v, &p.da).await;
-        let opened = once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)))
+        let opened = once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
             .await
             .expect("opened");
-        *p.b.keys.keyfile_key.lock().expect("lock") = Some(*opened);
+        p.b.keys.change_copy(*opened.keyfile_key);
         p.b.files.set(&v, b"b's");
 
         let engine_b = p.b.unlock(&v).await;
@@ -1382,9 +1339,12 @@ async fn a_vouched_take_up_cut_short_still_waits_for_a_copy() {
             (&p.b, engine_b)
         };
 
-        // As a client begins again: as for any re-key.
         assert_eq!(
             once_read(|| b.service.take_up_rekey(rekeyed(b, &v))).await,
+            Err(VerbError::Rekey(RekeyRefused::MoveUnproven))
+        );
+        assert_eq!(
+            once_read(|| b.service.take_up_rekey(vouched(b, &v, word))).await,
             Ok(moved)
         );
         naming(b, &v, moved, fleet_vault).await;
@@ -1417,10 +1377,10 @@ async fn a_vouched_take_up_still_waits_after_the_account_went_unread() {
     let moved = rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], forged).await;
     until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
     let word = word_for(&p.b, &v, &p.da).await;
-    let opened = once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)))
+    let opened = once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
         .await
         .expect("opened");
-    *p.b.keys.keyfile_key.lock().expect("lock") = Some(*opened);
+    p.b.keys.change_copy(*opened.keyfile_key);
     assert_eq!(
         p.b.service.establish(v.clone(), old_doc).await,
         Err(VerbError::MovedOn)
@@ -1439,7 +1399,7 @@ async fn a_vouched_take_up_still_waits_after_the_account_went_unread() {
         .expect("account");
 
     assert_eq!(
-        once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
+        once_read(|| p.b.service.take_up_rekey(vouched(&p.b, &v, word))).await,
         Ok(moved)
     );
     naming(&p.b, &v, moved, fleet_vault).await;
@@ -1465,10 +1425,10 @@ async fn a_vouched_wait_outlasts_the_old_document_named_again() {
     rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], forged).await;
     until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
     let word = word_for(&p.b, &v, &p.da).await;
-    let opened = once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)))
+    let opened = once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
         .await
         .expect("opened");
-    *p.b.keys.keyfile_key.lock().expect("lock") = Some(*opened);
+    p.b.keys.change_copy(*opened.keyfile_key);
 
     let back = p
         .account
@@ -1505,6 +1465,8 @@ async fn a_vouched_wait_outlasts_the_old_document_named_again() {
     })
     .await;
 
+    // The copy opens with what the vault is under there now.
+    p.b.keys.let_go_of_kept_aside();
     let proven = MoveProof::FromIndexedUnderNew;
     let both = [&p.a, &p.b];
     let moved = rekey_to(NEW_EPOCH + 2, &p.a, &p, fleet_vault, &both, proven).await;
@@ -1550,7 +1512,7 @@ async fn a_vouched_wait_isnt_ended_from_the_document_it_leaves() {
         rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], forged).await;
         until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
         let word = word_for(&p.b, &v, &p.da).await;
-        let opened = once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)))
+        let opened = once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
             .await
             .expect("opened");
 
@@ -1589,7 +1551,8 @@ async fn a_vouched_wait_isnt_ended_from_the_document_it_leaves() {
             continue;
         }
 
-        *p.b.keys.keyfile_key.lock().expect("lock") = Some(*opened);
+        p.b.keys.change_copy(*opened.keyfile_key);
+        p.b.keys.let_go_of_kept_aside();
         let proven = MoveProof::FromIndexedUnderNew;
         let both = [&p.a, &p.b];
         let moved = rekey_to(NEW_EPOCH + 2, &p.a, &p, fleet_vault, &both, proven).await;
@@ -1642,21 +1605,23 @@ async fn a_rekey_with_no_proof_is_taken_up_on_the_users_word() {
             once_read(|| p.b.service.take_up_rekey(vouched(&p.b, &v, word))).await,
             Err(VerbError::Rekey(RekeyRefused::KeyfileNotRekeyed))
         );
-        let opened = once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)))
+        let opened = once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
             .await
             .expect("opened");
-        assert_eq!(*opened, NEW_KEYFILE_KEY);
-        *p.b.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+        assert_eq!(*opened.keyfile_key, NEW_KEYFILE_KEY);
+        p.b.keys.change_copy(NEW_KEYFILE_KEY);
         // Killed before it joined, b is still refused without the user's
         // word, and is given the same keyfile on it.
         assert_eq!(
-            once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v))).await,
+            once_read(|| p.b.service.rekeyed_factors(rekeyed(&p.b, &v)))
+                .await
+                .map(drop),
             Err(VerbError::Rekey(RekeyRefused::MoveUnproven))
         );
-        let again = once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)))
+        let again = once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
             .await
             .expect("opened again");
-        assert_eq!(*again, NEW_KEYFILE_KEY);
+        assert_eq!(*again.keyfile_key, NEW_KEYFILE_KEY);
         p.b.files.set(&v, b"b's");
         let _engine_b = p.b.unlock(&v).await;
         assert_eq!(
@@ -1716,16 +1681,18 @@ async fn the_users_word_gives_nothing_to_a_device_left_out_or_removed() {
         moved: OfferedMove {
             epoch: epoch.epoch,
             doc: DocId(epoch.doc_id),
-            keyfile_commitment: epoch.keyfile_commitment,
+            checks: epoch.checks,
         },
         device: p.da.fleet_id(),
         code: DeviceCode::of(&p.da.fleet_id()),
     };
     assert_eq!(
-        once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word))).await,
+        once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
+            .await
+            .map(drop),
         Err(VerbError::Rekey(RekeyRefused::OfferChanged))
     );
-    *p.b.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+    p.b.keys.change_copy(NEW_KEYFILE_KEY);
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(vouched(&p.b, &v, word))).await,
         Err(VerbError::Rekey(RekeyRefused::OfferChanged))
@@ -1747,7 +1714,9 @@ async fn the_users_word_gives_nothing_to_a_device_left_out_or_removed() {
     })
     .await;
     assert_eq!(
-        once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word))).await,
+        once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
+            .await
+            .map(drop),
         Err(VerbError::NotEnrolled)
     );
 }
@@ -1781,7 +1750,9 @@ async fn the_users_word_doesnt_count_for_a_device_removed_since() {
         Err(VerbError::Rekey(RekeyRefused::NotSealedHere))
     );
     assert_eq!(
-        once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word))).await,
+        once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
+            .await
+            .map(drop),
         Err(VerbError::Rekey(RekeyRefused::OfferChanged))
     );
 }
@@ -1804,12 +1775,14 @@ async fn a_vouched_keyfile_waits_for_the_wait_to_be_written_down() {
     set_permissions(p.b.state_dir(), Permissions::from_mode(0o500)).expect("chmod");
     for _ in 0..2 {
         assert_eq!(
-            once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word))).await,
+            once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
+                .await
+                .map(drop),
             Err(VerbError::StateUnwritable)
         );
     }
     set_permissions(p.b.state_dir(), Permissions::from_mode(0o700)).expect("chmod");
-    once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)))
+    once_read(|| p.b.service.rekeyed_factors(vouched(&p.b, &v, word)))
         .await
         .expect("opened");
 }
@@ -1829,10 +1802,10 @@ async fn a_rekey_by_the_device_that_joined_the_document_is_taken_up() {
         p.a.status(&v).publish == PublishStatus::MovedOn
     })
     .await;
-    let opened = once_read(|| p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v)))
+    let opened = once_read(|| p.a.service.rekeyed_factors(rekeyed(&p.a, &v)))
         .await
         .expect("opened");
-    assert_eq!(*opened, NEW_KEYFILE_KEY);
+    assert_eq!(*opened.keyfile_key, NEW_KEYFILE_KEY);
 }
 
 /// A member offline while the re-key is made, and until every other holder
@@ -1853,10 +1826,10 @@ async fn a_member_offline_until_the_old_document_is_let_go_takes_up_the_rekey() 
     })
     .await;
     until("a to read its seal", || sealed_to(&p.a, fleet_vault, 1)).await;
-    once_read(|| p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v)))
+    once_read(|| p.a.service.rekeyed_factors(rekeyed(&p.a, &v)))
         .await
         .expect("opened");
-    *p.a.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+    p.a.keys.change_copy(NEW_KEYFILE_KEY);
     assert_eq!(
         once_read(|| p.a.service.take_up_rekey(rekeyed(&p.a, &v))).await,
         Ok(new_doc)
@@ -1875,31 +1848,15 @@ async fn a_member_offline_until_the_old_document_is_let_go_takes_up_the_rekey() 
     })
     .await;
     until("b to read its seal", || sealed_to(&p.b, fleet_vault, 1)).await;
-    let opened = once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v)))
+    let opened = once_read(|| p.b.service.rekeyed_factors(rekeyed(&p.b, &v)))
         .await
         .expect("opened");
-    assert_eq!(*opened, NEW_KEYFILE_KEY);
-    *p.b.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+    assert_eq!(*opened.keyfile_key, NEW_KEYFILE_KEY);
+    p.b.keys.change_copy(NEW_KEYFILE_KEY);
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
         Ok(new_doc)
     );
-}
-
-/// Whether `peer` reads `count` seals for itself at the re-key's epoch
-/// ([`NEW_EPOCH`]) of `fleet_vault`. The epoch is checked too: until the
-/// re-key reaches `peer`, its read still holds the vault at the epoch it
-/// was indexed at, where each member already has its seal, so a count
-/// alone would be met before the move or its seals have been read.
-fn sealed_to(peer: &Peer, fleet_vault: FleetVaultId, count: usize) -> bool {
-    indexed(peer, fleet_vault).is_some_and(|vault| {
-        vault.epoch == NEW_EPOCH
-            && vault
-                .members
-                .iter()
-                .find(|member| member.device_id == peer.device.fleet_id())
-                .is_some_and(|member| member.sealed.len() == count)
-    })
 }
 
 /// Lost or Stolen run by `by` on the pair's account, keeping `survivors`,
@@ -1991,7 +1948,8 @@ async fn takes_up(peer: &Peer, v: &VaultId, fv: FleetVaultId, old_doc: DocId) {
     assert_eq!(minted, NEW_KEYFILE_KEY);
 }
 
-/// As [`takes_up`], holding the keyfile key `held`. Answers the document and
+/// As [`takes_up`], having held the vault on `old_doc` with the keyfile key
+/// `held`. Answers the document and
 /// the keyfile key it takes up.
 async fn takes_up_from(
     peer: &Peer,
@@ -2007,12 +1965,13 @@ async fn takes_up_from(
     assert!(
         indexed(peer, fv)
             .expect("indexed")
-            .move_proven_from(&old_doc.0, &held)
+            .move_proven_from(&access(old_doc), &held)
     );
     let minted = opens_rekeyed(peer, v).await;
     let new_doc = once_read(|| peer.service.take_up_rekey(rekeyed(peer, v)))
         .await
         .expect("taken up");
+    peer.keys.let_go_of_kept_aside();
     assert_ne!(new_doc, old_doc);
     naming(peer, v, new_doc, fv).await;
     let taken = once_read(|| {
@@ -2032,11 +1991,11 @@ async fn takes_up_from(
 /// `peer` opens the re-keyed vault's new keyfile key and changes its copy to
 /// it. Answers the key.
 async fn opens_rekeyed(peer: &Peer, v: &VaultId) -> [u8; 32] {
-    let opened = once_read(|| peer.service.rekeyed_keyfile(rekeyed(peer, v)))
+    let opened = once_read(|| peer.service.rekeyed_factors(rekeyed(peer, v)))
         .await
         .expect("opened");
-    *peer.keys.keyfile_key.lock().expect("lock") = Some(*opened);
-    *opened
+    peer.keys.change_copy(*opened.keyfile_key);
+    *opened.keyfile_key
 }
 
 /// `by` re-keys `v` for `members`.
@@ -2096,7 +2055,9 @@ async fn a_device_a_rekey_on_its_own_leaves_out_gets_nothing_new() {
     })
     .await;
     assert_eq!(
-        once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v))).await,
+        once_read(|| p.b.service.rekeyed_factors(rekeyed(&p.b, &v)))
+            .await
+            .map(drop),
         Err(VerbError::Rekey(RekeyRefused::NotSealedHere))
     );
     devices_seen(&p.b, 2).await;
@@ -2112,14 +2073,13 @@ async fn a_member_that_missed_a_rekey_takes_up_the_next() {
         let p = pair(&net, tunables()).await;
         let v = vault("v");
         let (old_doc, fv) = indexed_on_both(&p, &v).await;
-        let mut held = KEYFILE_KEY;
         if !changed_already {
             p.b.faults().offline.store(true, Ordering::SeqCst);
         }
         assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
         if changed_already {
             until("b to read its seal", || sealed_to(&p.b, fv, 1)).await;
-            held = opens_rekeyed(&p.b, &v).await;
+            opens_rekeyed(&p.b, &v).await;
             p.b.faults().offline.store(true, Ordering::SeqCst);
         }
         let (middle, middle_key) = takes_up_from(&p.a, &v, fv, old_doc, KEYFILE_KEY).await;
@@ -2132,7 +2092,10 @@ async fn a_member_that_missed_a_rekey_takes_up_the_next() {
             indexed(&p.b, fv).is_some_and(|vault| vault.doc_id == latest.0.0)
         })
         .await;
-        assert_eq!(takes_up_from(&p.b, &v, fv, old_doc, held).await, latest);
+        assert_eq!(
+            takes_up_from(&p.b, &v, fv, old_doc, KEYFILE_KEY).await,
+            latest
+        );
     }
 }
 

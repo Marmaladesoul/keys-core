@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::index::{KEYFILE_KEY, index_alone, indexed, naming, once_read, taken};
+use common::index::{KEYFILE_KEY, PASSWORD, index_alone, indexed, naming, once_read, taken};
 use common::rekey::{MoveProof, NEW_KEYFILE_KEY, rekey_by};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,8 +20,8 @@ use keys_sync::state_file::{Loaded, Proof, load};
 use keys_sync::{
     ContentHash, CopiesSkipped, CopyOpener, CopyOpens, DocId, FirstCopyRefused, IndexedVault,
     MergeStatus, MoveWord, NodeId, Phase, PublishStatus, RekeyedVault, Removal, SwitchOffRefused,
-    SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakePart, TakeUpRefused, VaultId,
-    VaultSyncWanted, VerbError,
+    SwitchOn, SwitchedOn, SwitchedOnVault, TakePart, TakeUpRefused, VaultId, VaultSyncWanted,
+    VerbError,
 };
 
 /// a syncs `v` alone, on a document of its own.
@@ -48,6 +48,7 @@ fn b_takes_up(p: &Pair, v: &VaultId) -> SwitchedOnVault {
     SwitchedOnVault {
         vault: v.clone(),
         vault_key: p.db.vault_key(),
+        typed_password: None,
     }
 }
 
@@ -60,12 +61,6 @@ async fn b_names(p: &Pair, v: &VaultId, fleet_vault: FleetVaultId) {
         }])
         .await
         .expect("desired");
-}
-
-impl common::index::Unread for SwitchOnError {
-    fn unread(&self) -> bool {
-        *self == SwitchOnError::Verb(VerbError::FleetUnread)
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -103,9 +98,9 @@ async fn a_vault_switched_on_for_another_device_is_taken_up_there() {
         Ok(vec![fleet_vault])
     );
     assert_eq!(
-        once_read(|| p.b.service.switched_on_keyfile(b_takes_up(&p, &v)))
+        once_read(|| p.b.service.switched_on_factors(b_takes_up(&p, &v)))
             .await
-            .map(|key| *key),
+            .map(|given| *given.keyfile_key),
         Err(TakeUpRefused::NotNamed.into())
     );
     b_names(&p, &v, fleet_vault).await;
@@ -114,9 +109,9 @@ async fn a_vault_switched_on_for_another_device_is_taken_up_there() {
     // The keyfile sealed to b is the vault's; b's copy must open with it
     // before the document is joined.
     assert_eq!(
-        once_read(|| p.b.service.switched_on_keyfile(b_takes_up(&p, &v)))
+        once_read(|| p.b.service.switched_on_factors(b_takes_up(&p, &v)))
             .await
-            .map(|key| *key),
+            .map(|given| *given.keyfile_key),
         Ok(KEYFILE_KEY)
     );
     *p.b.keys.keyfile_key.lock().expect("lock") = Some([0xa5; 32]);
@@ -241,9 +236,9 @@ async fn switching_on_and_taking_up_are_refused_where_they_would_mislead() {
     // A list that syncs the vault on a document has it to take part in.
     naming(&p.b, &v, doc, fleet_vault).await;
     assert_eq!(
-        once_read(|| p.b.service.switched_on_keyfile(b_takes_up(&p, &v)))
+        once_read(|| p.b.service.switched_on_factors(b_takes_up(&p, &v)))
             .await
-            .map(|key| *key),
+            .map(|given| *given.keyfile_key),
         Err(TakeUpRefused::AlreadySynced.into())
     );
 }
@@ -489,12 +484,14 @@ async fn a_rekey_taken_up_before_a_copy_merged_still_waits_for_one() {
         vault: v.clone(),
         vault_key: p.db.vault_key(),
         word: MoveWord::Proof,
+        previous_keyfile: p.b.keys.kept_aside(),
+        typed_password: None,
     };
-    let opened = once_read(|| p.b.service.rekeyed_keyfile(rekeyed()))
+    let opened = once_read(|| p.b.service.rekeyed_factors(rekeyed()))
         .await
         .expect("opened");
-    assert_eq!(*opened, NEW_KEYFILE_KEY);
-    *p.b.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+    assert_eq!(*opened.keyfile_key, NEW_KEYFILE_KEY);
+    p.b.keys.change_copy(NEW_KEYFILE_KEY);
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(rekeyed())).await,
         Ok(moved)
@@ -521,7 +518,7 @@ struct Opener(fn(&[u8]) -> CopyOpens);
 
 impl CopyOpener for Opener {
     fn open(&self, copy: &[u8], key: &VaultKey) -> CopyOpens {
-        assert_eq!(*key.password, *b"test-only", "opened with the vault's key");
+        assert_eq!(*key.password, *PASSWORD, "opened with the vault's key");
         (self.0)(copy)
     }
 }

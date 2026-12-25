@@ -19,10 +19,12 @@
 //! error, ask again with the same vaults: once the new document is written,
 //! asking again finishes the same removal rather than starting another,
 //! unless newer records have overtaken it.
+//! A re-keyed vault goes to its members under the password it opens with
+//! here, so a vault the user has shut must be opened first.
 //! Nothing about the vaults changes on this device until the move is named:
 //! then each re-keyed vault reports [`crate::SyncPublishStatus::MovedOn`],
 //! and every member, this device included, takes the re-key up
-//! ([`crate::SyncService::rekeyed_keyfile`],
+//! ([`crate::SyncService::rekeyed_factors`],
 //! [`crate::SyncService::take_up_rekey`]).
 //!
 //! **Following** needs nothing from the client: a device whose read of the
@@ -66,6 +68,7 @@
 use std::sync::Arc;
 
 use keys_account::fleet::{DeviceId, RemovalRefused};
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_sync as ks;
 
 use crate::account::id32;
@@ -100,15 +103,21 @@ pub(crate) fn fleet_device_id(id: &[u8]) -> Result<DeviceId, SyncVerbError> {
     })
 }
 
+/// The key of `keyfile`, given as its file contents, which are wiped once
+/// read.
+pub(crate) fn synced_keyfile_key(
+    keyfile: Vec<u8>,
+) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, SyncVerbError> {
+    keyfile_key(&Zeroizing::new(keyfile)).map_err(|_| SyncVerbError::KeyfileUnreadable)
+}
+
 impl SyncRekeyedVault {
-    /// As the sync service's removal takes it: the keyfile read to its key,
-    /// the file wiped once read.
+    /// As the sync service's removal takes it: the keyfile read to its key.
     fn into_sync(self) -> Result<ks::RekeyedVaultInput, SyncVerbError> {
-        let keyfile = Zeroizing::new(self.keyfile);
+        let keyfile_key = synced_keyfile_key(self.keyfile)?;
         let vault_id = vault_id(&self.vault_id).map_err(|_| SyncVerbError::InvalidId {
             kind: SyncIdKind::Vault,
         })?;
-        let keyfile_key = keyfile_key(&keyfile).map_err(|_| SyncVerbError::KeyfileUnreadable)?;
         let members = device_ids(&self.members)?;
         Ok(ks::RekeyedVaultInput {
             vault_id,
@@ -209,6 +218,9 @@ pub enum SyncRemovalRefused {
     MoveUnproven { vault_id: Vec<u8> },
     /// A vault's epoch can go no higher: write it off and add it again.
     VaultEpochExhausted { vault_id: Vec<u8> },
+    /// A re-keyed vault's password is longer than the account can send its
+    /// devices ([`crate::max_vault_password_bytes`]).
+    PasswordTooLong { vault_id: Vec<u8> },
     /// A re-keyed vault's chosen member isn't a remaining device.
     MemberNotCurrent { device_id: Vec<u8> },
     /// Lost or Stolen: the recovery key isn't the account's.
@@ -268,6 +280,9 @@ impl From<RemovalRefused> for SyncVerbError {
                 vault_id: id.to_vec(),
             },
             RemovalRefused::VaultEpochExhausted(id) => R::VaultEpochExhausted {
+                vault_id: id.to_vec(),
+            },
+            RemovalRefused::PasswordTooLong(id) => R::PasswordTooLong {
                 vault_id: id.to_vec(),
             },
             RemovalRefused::MemberNotCurrent(id) => R::MemberNotCurrent {
@@ -338,7 +353,7 @@ impl SyncService {
     /// [`SyncVerbError::NodeUnavailable`], [`SyncVerbError::Unsealable`];
     /// [`SyncVerbError::KeyUnavailable`] (ask again) or
     /// [`SyncVerbError::KeyFactorsUnusable`] from [`crate::SyncVaultKeys`]
-    /// for the keyfile key a re-keyed vault's move is proven under, and
+    /// for what a re-keyed vault opens with here, and
     /// [`SyncVerbError::KeyfileRequired`] if that vault opens without one;
     /// or a write's.
     pub async fn remove_device(

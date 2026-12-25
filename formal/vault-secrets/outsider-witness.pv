@@ -1,0 +1,6 @@
+(* Sanity: a member does take a password key. Must be false. *)
+
+query e: bitstring, k: bitstring;
+  event(MemberTook(e, k)) ==> false.
+
+process ClassicalIntact | OutsiderWorld
