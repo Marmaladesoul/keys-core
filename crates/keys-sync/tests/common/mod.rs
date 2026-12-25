@@ -1893,6 +1893,8 @@ pub async fn pair(net: &FakeNet, tuned: Tunables) -> Pair {
         .await
         .expect("account");
     enrol(&a, &da).await;
+    // No ticket goes before the account's first read.
+    devices_seen(&a, 1).await;
     let ticket = a.service.share_fleet().await.expect("ticket");
     assert_eq!(b.service.join_fleet(ticket).await, Ok(fleet));
     b.service

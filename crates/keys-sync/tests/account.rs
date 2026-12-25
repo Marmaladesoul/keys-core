@@ -176,8 +176,9 @@ async fn the_fleet_document_is_never_a_vaults() {
         .set_account(Some(config(&account, &key, fleet)))
         .await
         .expect("account");
-    until("the fleet to open", || {
-        a.service.account_status().phase == AccountPhase::Open
+    // No ticket goes, and no document is made, before the account's first read.
+    until("the fleet to be read", || {
+        a.service.account_status().read.is_some()
     })
     .await;
     let v = vault("v");
@@ -452,8 +453,9 @@ async fn naming_no_account_keeps_what_was_kept() {
 }
 
 /// Turning a vault's sync on with an account named makes nothing before the
-/// account's first read, nor once it indexes the most vaults an account
-/// supports; with no account named there is always room.
+/// account's first read, when no ticket goes for its document either, nor
+/// once it indexes the most vaults an account supports; with no account
+/// named there is always room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vault_document_is_made_only_once_read_and_while_the_account_has_room() {
     let net = FakeNet::default();
@@ -482,6 +484,7 @@ async fn a_vault_document_is_made_only_once_read_and_while_the_account_has_room(
         b.service.create_doc(vault("before any read")).await,
         Err(VerbError::FleetUnread)
     );
+    assert_eq!(b.service.share_fleet().await, Err(VerbError::FleetUnread));
 
     for n in 0..MAX_ACCOUNT_VAULTS {
         let n = u8::try_from(n).expect("fits a byte");
