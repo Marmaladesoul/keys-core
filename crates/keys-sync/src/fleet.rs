@@ -83,6 +83,8 @@ use keys_account::next_sequence;
 use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 
+use crate::budget::{Budget, Rate};
+use crate::config::ALLOWANCE_UNIT_BYTES;
 use crate::friends::FriendshipStatus;
 use crate::ids::{AuthorId, ContentHash, DocId, NodeId};
 use crate::service::VerbError;
@@ -101,6 +103,25 @@ pub const MAX_FLEET_ENTRIES: usize = 4096;
 /// more records than a read keeps in all, so past it the writer is
 /// misbehaving, and its new entries are skipped.
 pub const MAX_ENTRIES_PER_KNOWN_WRITER: usize = crate::state_file::MAX_KEPT_FLEET_ENTRIES;
+
+const MIB: u64 = 1024 * 1024;
+
+/// The most of its entries' stated sizes a read takes from one writer it
+/// knows; past it, as past [`MAX_ENTRIES_PER_KNOWN_WRITER`], its new
+/// entries are skipped ([`AccountProblem::TooManyEntries`]). Twice what
+/// the device that writes the most writes, in an account at its limits.
+pub const MAX_BYTES_PER_KNOWN_WRITER: u64 = 16 * MIB;
+
+/// The most of their entries' stated sizes a read takes from the writers
+/// it doesn't know, together; past it, it skips them all.
+pub const MAX_BYTES_BY_OTHERS: u64 = 8 * MIB;
+
+/// The most of its entries' stated sizes one read takes, which bounds what
+/// it holds at once. Past it, the writers this device must hear from come
+/// first (those a move waits for), then the others it knows, smallest first,
+/// so one writing a lot drops out before anyone writing less; then the
+/// writers it doesn't know. Those that don't fit are skipped.
+pub const MAX_BYTES_PER_READ: u64 = 32 * MIB;
 
 /// How many entries of one document are being tried at once, not counting
 /// late ones. Late ones aren't ended for others, as the one ended could be a
@@ -463,6 +484,12 @@ impl Overflowed {
         self.writers.is_subset(writers) && self.others.is_none()
     }
 
+    /// Whether the listing of every writer the reader didn't know was past
+    /// its cap.
+    pub(crate) fn others_past_cap(&self) -> bool {
+        self.others.is_some()
+    }
+
     /// Whether every entry `writers` wrote was listed.
     pub(crate) fn spares(&self, writers: &BTreeSet<AuthorId>) -> bool {
         self.writers.is_disjoint(writers)
@@ -496,11 +523,16 @@ pub(crate) struct ReadInput {
     pub(crate) config: AccountConfig,
     pub(crate) kept: Vec<FleetEntry>,
     pub(crate) known: BTreeSet<AuthorId>,
+    /// The writers taken first, should the read be past
+    /// [`MAX_BYTES_PER_READ`]: this device's own, and those a move it was
+    /// asked for waits for.
+    pub(crate) first: BTreeSet<AuthorId>,
     /// The fetches earlier reads began.
     pub(crate) fetching: Fetching,
     pub(crate) call_timeout: Duration,
     pub(crate) patience: Duration,
     pub(crate) deadline: Duration,
+    pub(crate) allowances: Allowances,
 }
 
 /// Lists, fetches and reads the fleet document.
@@ -512,21 +544,33 @@ pub(crate) async fn read<T: Transport>(
         config,
         kept,
         known,
+        first,
         mut fetching,
         call_timeout,
         patience,
         deadline,
+        allowances,
     } = input;
     if !kept.is_empty() && !kept_still_opens(&config, kept.clone()).await? {
         return Err(ReadFailure::Mismatch);
     }
-    let listed = list(&transport, config.doc, &known, FLEET_CAPS, call_timeout).await?;
+    let listed = list(
+        &transport,
+        config.doc,
+        &known,
+        &first,
+        FLEET_CAPS,
+        call_timeout,
+    )
+    .await?;
     let listing = Listing {
         entries: listed.entries.iter().map(named).collect(),
         known: known.clone(),
+        first,
     };
     fetching.unknown = listed.entries.iter().map(|e| e.author).collect();
     fetching.unknown.retain(|author| !known.contains(author));
+    fetching.keep_allowances_of(&known);
     // From here: checking what was kept and listing take what they take, and
     // mustn't leave no time to read the values.
     let deadline = Instant::now() + deadline;
@@ -543,6 +587,7 @@ pub(crate) async fn read<T: Transport>(
             patience,
             quiet: patience,
             deadline,
+            allowances: Some(allowances),
         },
         &mut fetching,
     )
@@ -574,6 +619,8 @@ pub(crate) struct Listing {
     entries: BTreeSet<Named>,
     /// The writers listed as known ones.
     known: BTreeSet<AuthorId>,
+    /// And those taken first.
+    first: BTreeSet<AuthorId>,
 }
 
 impl Listing {
@@ -590,7 +637,15 @@ impl Listing {
         but: &BTreeSet<AuthorId>,
         call_timeout: Duration,
     ) -> Result<bool, TransportError> {
-        let listed = list(transport, doc, &self.known, FLEET_CAPS, call_timeout).await?;
+        let listed = list(
+            transport,
+            doc,
+            &self.known,
+            &self.first,
+            FLEET_CAPS,
+            call_timeout,
+        )
+        .await?;
         if listed.incomplete || !listed.overflowed.only_by(but) {
             return Ok(false);
         }
@@ -615,6 +670,23 @@ pub(crate) struct FetchLimits {
     pub(crate) quiet: Duration,
     /// When to stop: what isn't fetched by then is missed.
     pub(crate) deadline: Instant,
+    /// What fetching from each writer may cost, if anything bounds it.
+    pub(crate) allowances: Option<Allowances>,
+}
+
+/// What newly fetched values may cost, in [`ALLOWANCE_UNIT_BYTES`]: each
+/// known writer's its own, the unknown writers' one between them. A value
+/// already in this node's store costs nothing.
+#[derive(Clone, Copy)]
+pub(crate) struct Allowances {
+    pub(crate) writer: Rate,
+    pub(crate) others: Rate,
+}
+
+/// What fetching `entry` costs: the bytes it may take, in
+/// [`ALLOWANCE_UNIT_BYTES`].
+fn cost(entry: &Entry, limits: FetchLimits) -> u64 {
+    max_bytes(entry, limits).div_ceil(ALLOWANCE_UNIT_BYTES)
 }
 
 /// The entries fetched, in no order.
@@ -637,13 +709,23 @@ struct Flight {
     late_at: Instant,
     is_late: bool,
     task: tokio::task::AbortHandle,
+    /// What it was charged, and to whose allowance: given back should it
+    /// fail with nothing landed.
+    charged: Option<Charge>,
+}
+
+#[derive(Clone, Copy)]
+struct Charge {
+    cost: u64,
+    rate: Rate,
+    to_others: bool,
 }
 
 /// The fetches under way from one document, and whose turn is next. It
 /// outlives a read, so an entry slower than a read still arrives. In memory
 /// only. Dropping it ends its fetches.
 pub(crate) struct Fetching {
-    running: tokio::task::JoinSet<Result<(), TransportError>>,
+    running: tokio::task::JoinSet<FetchEnd>,
     flights: BTreeMap<tokio::task::Id, Flight>,
     /// How many tries at each entry failed.
     tries: BTreeMap<Named, u32>,
@@ -660,6 +742,15 @@ pub(crate) struct Fetching {
     failing: BTreeSet<AuthorId>,
     /// The writers the account, or this friendship, doesn't know.
     pub(crate) unknown: BTreeSet<AuthorId>,
+    /// What each known writer's newly fetched values may still cost. Kept
+    /// while the writer is known, listed or not, so deleting and writing
+    /// entries again earns nothing.
+    allowances: BTreeMap<AuthorId, Budget>,
+    /// The unknown writers', together.
+    others_allowance: Option<Budget>,
+    /// The writers with an entry the last fetching left waiting because
+    /// their allowance couldn't cover it.
+    pub(crate) over_allowance: BTreeSet<AuthorId>,
     /// Entries that arrived and no read has taken yet.
     arrived: Arc<AtomicUsize>,
     /// Told as each arrives.
@@ -684,6 +775,9 @@ impl Fetching {
             first_places: AuthorOrder::default(),
             failing: BTreeSet::new(),
             unknown: BTreeSet::new(),
+            allowances: BTreeMap::new(),
+            others_allowance: None,
+            over_allowance: BTreeSet::new(),
             arrived: Arc::default(),
             on_arrival: Arc::new(on_arrival),
         }
@@ -707,6 +801,18 @@ impl Fetching {
     fn queue_last(&mut self, author: AuthorId) {
         self.last_place += 1;
         self.places.insert(author, self.last_place);
+    }
+
+    /// Gives back what a fetch that came to nothing was charged.
+    fn give_back(&mut self, author: AuthorId, charge: Charge) {
+        let budget = if charge.to_others {
+            self.others_allowance.as_mut()
+        } else {
+            self.allowances.get_mut(&author)
+        };
+        if let Some(budget) = budget {
+            budget.give_back(charge.rate, charge.cost);
+        }
     }
 
     fn failed(&mut self, entry: Named) {
@@ -778,10 +884,17 @@ impl Fetching {
     /// shared evenly, first between the lanes with an entry waiting, then
     /// between a lane's writers, in the order of their places. So no
     /// writer's entries, nor any number of new writers, keep out another's.
-    fn next(&self, waiting: &[Entry]) -> Option<usize> {
+    /// Only entries whose writer's allowance covers them are tried; the
+    /// rest wait, and their writers are noted
+    /// ([`Self::over_allowance`]).
+    fn next(&mut self, waiting: &[Entry], limits: FetchLimits, now: Instant) -> Option<usize> {
         if self.timely().count() >= FETCHES_AT_ONCE {
             return None;
         }
+        let affordable: Vec<bool> = waiting
+            .iter()
+            .map(|entry| self.affords(entry, limits, now))
+            .collect();
         let mut by_lane: BTreeMap<Lane, usize> = BTreeMap::new();
         let mut by_writer: BTreeMap<AuthorId, usize> = BTreeMap::new();
         for flight in self.timely() {
@@ -799,8 +912,56 @@ impl Fetching {
                 *index,
             )
         };
-        let first = waiting.iter().enumerate().min_by_key(rank)?;
+        let first = waiting
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| affordable[*index])
+            .min_by_key(rank)?;
         Some(first.0)
+    }
+
+    /// The allowance `author`'s fetches draw on.
+    fn allowance(
+        &mut self,
+        author: AuthorId,
+        allowances: Allowances,
+        now: Instant,
+    ) -> (&mut Budget, Rate) {
+        if self.unknown.contains(&author) {
+            let rate = allowances.others;
+            (
+                self.others_allowance
+                    .get_or_insert_with(|| Budget::new(rate, now)),
+                rate,
+            )
+        } else {
+            let rate = allowances.writer;
+            (
+                self.allowances
+                    .entry(author)
+                    .or_insert_with(|| Budget::new(rate, now)),
+                rate,
+            )
+        }
+    }
+
+    /// Whether `entry`'s writer can afford it, noting the writer if not.
+    fn affords(&mut self, entry: &Entry, limits: FetchLimits, now: Instant) -> bool {
+        let Some(allowances) = limits.allowances else {
+            return true;
+        };
+        let cost = cost(entry, limits);
+        let (budget, rate) = self.allowance(entry.author, allowances, now);
+        let affords = budget.affords(rate, now, cost);
+        if !affords {
+            self.over_allowance.insert(entry.author);
+        }
+        affords
+    }
+
+    /// Forgets the allowances of writers no longer `known`.
+    pub(crate) fn keep_allowances_of(&mut self, known: &BTreeSet<AuthorId>) {
+        self.allowances.retain(|author, _| known.contains(author));
     }
 
     /// Whether one of `waiting` is by a sound writer nothing is being
@@ -808,6 +969,7 @@ impl Fetching {
     fn untried(&self, waiting: &[Entry]) -> bool {
         waiting.iter().any(|entry| {
             self.lane(&entry.author) == Lane::Sound
+                && !self.over_allowance.contains(&entry.author)
                 && !self.timely().any(|flight| flight.entry.0 == entry.author)
         })
     }
@@ -819,7 +981,17 @@ impl Fetching {
         entry: &Entry,
         limits: FetchLimits,
     ) {
-        let (reference, hash, max) = (entry_ref(entry), entry.hash, max_bytes(limits));
+        let (reference, hash, max) = (entry_ref(entry), entry.hash, max_bytes(entry, limits));
+        let charged = limits.allowances.map(|allowances| {
+            let (now, cost) = (Instant::now(), cost(entry, limits));
+            let (budget, rate) = self.allowance(entry.author, allowances, now);
+            budget.take_some(rate, now, cost);
+            Charge {
+                cost,
+                rate,
+                to_others: self.unknown.contains(&entry.author),
+            }
+        });
         let transport = Arc::clone(transport);
         let arrived = Arc::clone(&self.arrived);
         let on_arrival = Arc::clone(&self.on_arrival);
@@ -833,18 +1005,27 @@ impl Fetching {
                 arrived.fetch_add(1, Ordering::SeqCst);
                 on_arrival();
             }
-            result
+            // A store that can't say counts as having taken it.
+            let landed = result.is_ok() || transport.landed_any(hash).await.unwrap_or(true);
+            FetchEnd { result, landed }
         });
-        self.under_way(entry, limits.patience, &task);
+        self.under_way(entry, limits.patience, &task, charged);
     }
 
     /// Notes `task` as the fetch of `entry`, whose writer has had its turn.
-    fn under_way(&mut self, entry: &Entry, patience: Duration, task: &tokio::task::AbortHandle) {
+    fn under_way(
+        &mut self,
+        entry: &Entry,
+        patience: Duration,
+        task: &tokio::task::AbortHandle,
+        charged: Option<Charge>,
+    ) {
         let flight = Flight {
             entry: named(entry),
             late_at: Instant::now() + patience,
             is_late: false,
             task: task.clone(),
+            charged,
         };
         self.flights.insert(task.id(), flight);
         self.queue_last(entry.author);
@@ -858,15 +1039,25 @@ impl Fetching {
     }
 
     fn settle(&mut self, ended: Ended) -> Option<(Named, Result<(), TransportError>)> {
-        let (id, result) = match ended {
-            Ok((id, result)) => (id, result),
+        let (id, FetchEnd { result, landed }) = match ended {
+            Ok((id, end)) => (id, end),
             // It panicked, or was ended here, and then it isn't listed.
-            Err(lost) => (lost.id(), Err(TransportError::Failed)),
+            Err(lost) => (
+                lost.id(),
+                FetchEnd {
+                    result: Err(TransportError::Failed),
+                    landed: true,
+                },
+            ),
         };
         if result.is_ok() {
             self.arrived.fetch_sub(1, Ordering::SeqCst);
         }
-        let entry = self.flights.remove(&id)?.entry;
+        let flight = self.flights.remove(&id)?;
+        if let Some(charge) = flight.charged.filter(|_| !landed) {
+            self.give_back(flight.entry.0, charge);
+        }
+        let entry = flight.entry;
         // (One over the cap is never a record, and no fault in fetching.)
         if !matches!(result, Ok(()) | Err(TransportError::ContentTooLarge)) {
             self.failed(entry.clone());
@@ -875,8 +1066,15 @@ impl Fetching {
     }
 }
 
+/// How a fetch ended, and whether any of the value landed in this node's
+/// store: one that failed with nothing landed cost nothing.
+struct FetchEnd {
+    result: Result<(), TransportError>,
+    landed: bool,
+}
+
 /// A fetch's task, ended.
-type Ended = Result<(tokio::task::Id, Result<(), TransportError>), tokio::task::JoinError>;
+type Ended = Result<(tokio::task::Id, FetchEnd), tokio::task::JoinError>;
 
 /// What is known of a writer. Each shares the slots evenly with the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -900,8 +1098,13 @@ fn entry_ref(entry: &Entry) -> EntryRef {
     }
 }
 
-fn max_bytes(limits: FetchLimits) -> u64 {
-    u64::try_from(limits.max_bytes).unwrap_or(u64::MAX)
+/// The most of `entry`'s value taken: the size the entry states, so a
+/// writer can't state little and send more ([`TransportError::ContentTooLarge`],
+/// never a record), and never past the longest value fetched.
+fn max_bytes(entry: &Entry, limits: FetchLimits) -> u64 {
+    entry
+        .size
+        .min(u64::try_from(limits.max_bytes).unwrap_or(u64::MAX))
 }
 
 /// The value of `entry` in `doc`, if this node's own store has it whole and
@@ -914,7 +1117,7 @@ async fn held<T: Transport>(
     entry: &Entry,
     limits: FetchLimits,
 ) -> Result<Option<Vec<u8>>, ReadFailure> {
-    let held = transport.held(doc, entry_ref(entry), entry.hash, max_bytes(limits));
+    let held = transport.held(doc, entry_ref(entry), entry.hash, max_bytes(entry, limits));
     match tokio::time::timeout_at(limits.deadline, held).await {
         Ok(Err(TransportError::NodeLost)) => Err(node_lost()),
         Ok(Ok(value)) => Ok(value.filter(|value| ContentHash::of(value) == entry.hash)),
@@ -944,6 +1147,7 @@ pub(crate) async fn fetch<T: Transport>(
     fetching: &mut Fetching,
 ) -> Result<Fetched, ReadFailure> {
     fetching.clear_ended()?;
+    fetching.over_allowance.clear();
     let mut with_values = Vec::new();
     let mut outstanding = Outstanding::default();
     let mut writers = BTreeSet::new();
@@ -973,7 +1177,7 @@ pub(crate) async fn fetch<T: Transport>(
     loop {
         let now = Instant::now();
         fetching.mark_late(now);
-        while let Some(index) = fetching.next(&waiting) {
+        while let Some(index) = fetching.next(&waiting, limits, now) {
             fetching.start(transport, doc, &waiting.remove(index), limits);
         }
         let quiet = quiet_at <= now && !fetching.untried(&waiting);
@@ -1090,26 +1294,34 @@ pub(crate) struct Listed {
     pub(crate) overflowed: Overflowed,
 }
 
-/// The most entries each listing takes.
+/// The most entries, and bytes their entries state, a listing takes.
 #[derive(Clone, Copy)]
 pub(crate) struct ListingCaps {
-    /// From one writer the account knows.
+    /// Entries from one writer the account knows.
     pub(crate) known_writer: usize,
-    /// From the whole document, for every other writer's.
+    /// Entries from the whole document, for every other writer's.
     pub(crate) others: usize,
+    pub(crate) known_writer_bytes: u64,
+    pub(crate) others_bytes: u64,
+    pub(crate) read_bytes: u64,
 }
 
 /// What listing a fleet document takes.
 const FLEET_CAPS: ListingCaps = ListingCaps {
     known_writer: MAX_ENTRIES_PER_KNOWN_WRITER,
     others: MAX_FLEET_ENTRIES,
+    known_writer_bytes: MAX_BYTES_PER_KNOWN_WRITER,
+    others_bytes: MAX_BYTES_BY_OTHERS,
+    read_bytes: MAX_BYTES_PER_READ,
 };
 
-/// Lists each known writer's entries, then every other writer's.
+/// Lists each known writer's entries, then every other writer's, within
+/// `caps`: `first` are taken first under [`ListingCaps::read_bytes`].
 pub(crate) async fn list<T: Transport>(
     transport: &Arc<T>,
     doc: DocId,
     known: &BTreeSet<AuthorId>,
+    first: &BTreeSet<AuthorId>,
     caps: ListingCaps,
     call_timeout: Duration,
 ) -> Result<Listed, TransportError> {
@@ -1123,7 +1335,71 @@ pub(crate) async fn list<T: Transport>(
         &mut listed,
     )
     .await?;
+    bound_bytes(&mut listed, known, first, caps);
     Ok(listed)
+}
+
+/// Skips, as overflowed, each known writer whose entries state more than
+/// [`ListingCaps::known_writer_bytes`], and the others if theirs state more
+/// than [`ListingCaps::others_bytes`]; then, while what is left states more
+/// than [`ListingCaps::read_bytes`], whoever doesn't fit: `first` are kept,
+/// then known writers smallest first, then the others. An entry too long
+/// ever to be a record is never fetched, so it costs nothing here.
+fn bound_bytes(
+    listed: &mut Listed,
+    known: &BTreeSet<AuthorId>,
+    first: &BTreeSet<AuthorId>,
+    caps: ListingCaps,
+) {
+    let cost = |entry: &Entry| {
+        if fleet_entry_to_fetch(entry.size) {
+            entry.size
+        } else {
+            0
+        }
+    };
+    let mut by_writer: BTreeMap<AuthorId, u64> = BTreeMap::new();
+    let mut others: u64 = 0;
+    for entry in &listed.entries {
+        let total = if known.contains(&entry.author) {
+            by_writer.entry(entry.author).or_default()
+        } else {
+            &mut others
+        };
+        *total = total.saturating_add(cost(entry));
+    }
+    let mut skipped: BTreeSet<AuthorId> = by_writer
+        .iter()
+        .filter(|(_, bytes)| **bytes > caps.known_writer_bytes)
+        .map(|(author, _)| *author)
+        .collect();
+    let mut by_size: Vec<(bool, u64, AuthorId)> = by_writer
+        .iter()
+        .filter(|(author, _)| !skipped.contains(author))
+        .map(|(author, bytes)| (!first.contains(author), *bytes, *author))
+        .collect();
+    by_size.sort_unstable();
+    let mut total: u64 = 0;
+    for (later, bytes, author) in by_size {
+        if later && total.saturating_add(bytes) > caps.read_bytes {
+            skipped.insert(author);
+        } else {
+            total = total.saturating_add(bytes);
+        }
+    }
+    let others_skipped =
+        others > caps.others_bytes || total.saturating_add(others) > caps.read_bytes;
+    listed.entries.retain(|entry| {
+        if known.contains(&entry.author) {
+            !skipped.contains(&entry.author)
+        } else {
+            !others_skipped
+        }
+    });
+    listed.overflowed.writers.extend(skipped);
+    if others_skipped {
+        listed.overflowed.others = Some(known.clone());
+    }
 }
 
 /// Lists `doc`'s entries by each of `authors`, each up to a cap.
@@ -1249,7 +1525,19 @@ pub(crate) async fn put<T: Transport>(
 mod fetching_tests {
     use super::*;
 
-    const PATIENCE: Duration = Duration::from_secs(5);
+    pub(super) const PATIENCE: Duration = Duration::from_secs(5);
+
+    /// Limits with nothing metered.
+    pub(super) fn unmetered() -> FetchLimits {
+        FetchLimits {
+            max_bytes: MAX_SEALED_BYTES,
+            call_timeout: PATIENCE,
+            patience: PATIENCE,
+            quiet: PATIENCE,
+            deadline: Instant::now() + PATIENCE,
+            allowances: None,
+        }
+    }
 
     fn entry(author: u8, index: u8) -> Entry {
         Entry {
@@ -1276,11 +1564,11 @@ mod fetching_tests {
         }));
         fetching.take_on(&wanted, &writers);
         let mut started = Vec::new();
-        while let Some(index) = fetching.next(waiting) {
+        while let Some(index) = fetching.next(waiting, unmetered(), Instant::now()) {
             let entry = waiting.remove(index);
             started.push(entry.author.0[0]);
             let task = fetching.running.spawn(std::future::pending());
-            fetching.under_way(&entry, PATIENCE, &task);
+            fetching.under_way(&entry, PATIENCE, &task, None);
         }
         started
     }
@@ -1348,7 +1636,11 @@ mod fetching_tests {
             // One arrives, and its slot is filled.
             fetching.arrived.fetch_add(1, Ordering::SeqCst);
             let id = *fetching.flights.keys().next().expect("under way");
-            assert!(fetching.settle(Ok((id, Ok(())))).is_some());
+            let arrived = FetchEnd {
+                result: Ok(()),
+                landed: true,
+            };
+            assert!(fetching.settle(Ok((id, arrived))).is_some());
             if fill(&mut fetching, &mut waiting).contains(&late_comer) {
                 return;
             }
@@ -1375,6 +1667,7 @@ mod fetching_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::fetching_tests::{PATIENCE, unmetered};
     use super::*;
 
     fn author(byte: u8) -> AuthorId {
@@ -1459,6 +1752,251 @@ mod tests {
         // A writer that wasn't known may have entries unlisted.
         others.others = Some(BTreeSet::from([author(3)]));
         assert!(!others.spares(&remaining));
+    }
+
+    /// The caps against the largest account supported
+    /// ([`keys_account::fleet::MAX_ACCOUNT_DEVICES`] devices,
+    /// [`keys_account::fleet::MAX_ACCOUNT_VAULTS`] vaults), at the sealed
+    /// sizes post-quantum records were measured at. The biggest honest
+    /// writer is a device that removed another and re-keyed every vault:
+    /// the successor and tombstone, every account record, and per vault the
+    /// epoch, carried members, look, its holding, the vault's secrets for
+    /// each member and a switch intent for each device (all it carries over
+    /// as its own). Every other device writes a holding per vault and its
+    /// own name and info. The remover's entries must also leave the room a
+    /// move keeps free for its taking part after.
+    #[test]
+    fn the_largest_account_supported_fits_every_cap() {
+        use keys_account::fleet::{MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS};
+        const ENROLMENT: u64 = 14_691;
+        const VAULT_SECRETS_FOR_ONE: u64 = 7_431;
+        const CARRIED_MEMBERS: u64 = 7_214;
+        const VAULT_EPOCH: u64 = 6_990;
+        const SEALED_ACCOUNT_KEYS: u64 = 6_747;
+        const HOLDING: u64 = 4_130;
+        const VAULT_LOOK: u64 = 3_511;
+        const DEVICE_NAME: u64 = 3_518;
+        // Not measured: a device name's size bounds it, the same signature
+        // over a shorter payload (a vault id, a device id and a flag).
+        const SWITCH_INTENT: u64 = DEVICE_NAME;
+        // Settings and People, each at a holding's size, generously many.
+        const OTHER_ACCOUNT_RECORDS: u64 = 10;
+        // The byte caps leave room for records to grow, half as much again;
+        // the entry cap is the one the account's size was chosen to fit.
+        const BYTES_HEADROOM_PERCENT: u64 = 150;
+        const WHOLE_PERCENT: u64 = 100;
+
+        let devices = MAX_ACCOUNT_DEVICES as u64;
+        let vaults = MAX_ACCOUNT_VAULTS as u64;
+        // Epoch, carried members, look and holding.
+        let vault_bytes = VAULT_EPOCH + CARRIED_MEMBERS + VAULT_LOOK + HOLDING;
+        let vault_entries = 4;
+        let remover_bytes = 2 * HOLDING
+            + devices * (ENROLMENT + SEALED_ACCOUNT_KEYS + 2 * DEVICE_NAME)
+            + OTHER_ACCOUNT_RECORDS * HOLDING
+            + vaults * (vault_bytes + devices * (VAULT_SECRETS_FOR_ONE + SWITCH_INTENT));
+        let remover_entries =
+            2 + devices * 4 + OTHER_ACCOUNT_RECORDS + vaults * (vault_entries + 2 * devices);
+        let other_bytes = vaults * HOLDING + 2 * DEVICE_NAME;
+        let account_bytes = remover_bytes + (devices - 1) * other_bytes;
+
+        assert!(
+            remover_entries + crate::succession::MOVE_HEADROOM_ENTRIES as u64
+                <= MAX_ENTRIES_PER_KNOWN_WRITER as u64
+        );
+        assert!(
+            remover_bytes * BYTES_HEADROOM_PERCENT <= MAX_BYTES_PER_KNOWN_WRITER * WHOLE_PERCENT
+        );
+        assert!(account_bytes * BYTES_HEADROOM_PERCENT <= MAX_BYTES_PER_READ * WHOLE_PERCENT);
+        // A device reading the whole account for the first time fetches
+        // each writer's records within its first burst.
+        assert!(
+            remover_bytes <= crate::config::FLEET_WRITER_ALLOWANCE.burst * ALLOWANCE_UNIT_BYTES
+        );
+    }
+
+    /// `count` entries by `writer`, each stating `size` bytes.
+    fn entries_of(writer: u8, count: usize, size: u64) -> Vec<Entry> {
+        (0..count)
+            .map(|i| Entry {
+                author: author(writer),
+                key: u32::try_from(i).expect("few").to_be_bytes().to_vec(),
+                hash: ContentHash([writer; 32]),
+                size,
+                timestamp_micros: 0,
+            })
+            .collect()
+    }
+
+    fn listed(entries: Vec<Vec<Entry>>) -> Listed {
+        Listed {
+            entries: entries.into_iter().flatten().collect(),
+            incomplete: false,
+            overflowed: Overflowed::default(),
+        }
+    }
+
+    fn writers_listed(listed: &Listed) -> BTreeSet<AuthorId> {
+        listed.entries.iter().map(|e| e.author).collect()
+    }
+
+    /// A full-sized record, and how many of them make `bytes`.
+    const RECORD: u64 = MAX_SEALED_BYTES as u64;
+    fn records_in(bytes: u64) -> usize {
+        usize::try_from(bytes.div_ceil(RECORD)).expect("fits")
+    }
+
+    #[test]
+    fn a_known_writer_past_its_bytes_is_skipped_alone() {
+        let known = BTreeSet::from([author(1), author(2)]);
+        let mut listed = listed(vec![
+            entries_of(1, records_in(MAX_BYTES_PER_KNOWN_WRITER) + 1, RECORD),
+            entries_of(2, 10, RECORD),
+        ]);
+        bound_bytes(&mut listed, &known, &BTreeSet::new(), FLEET_CAPS);
+        assert_eq!(writers_listed(&listed), BTreeSet::from([author(2)]));
+        assert!(listed.overflowed.only_by(&BTreeSet::from([author(1)])));
+        assert!(listed.overflowed.spares(&BTreeSet::from([author(2)])));
+    }
+
+    #[test]
+    fn unknown_writers_past_their_bytes_are_skipped_together() {
+        let known = BTreeSet::from([author(1)]);
+        let mut listed = listed(vec![
+            entries_of(1, 10, RECORD),
+            entries_of(7, records_in(MAX_BYTES_BY_OTHERS) / 2 + 1, RECORD),
+            entries_of(8, records_in(MAX_BYTES_BY_OTHERS) / 2 + 1, RECORD),
+        ]);
+        bound_bytes(&mut listed, &known, &BTreeSet::new(), FLEET_CAPS);
+        assert_eq!(writers_listed(&listed), known);
+        assert!(listed.overflowed.spares(&known));
+        assert!(!listed.overflowed.spares(&BTreeSet::from([author(7)])));
+    }
+
+    #[test]
+    fn past_the_read_s_bytes_the_writers_waited_for_come_first_then_the_smallest() {
+        let known: BTreeSet<_> = (1..=4).map(author).collect();
+        // Three writers each under their own cap, past the read's together,
+        // and one small. Writer 3 is waited for.
+        let per_writer = records_in(MAX_BYTES_PER_KNOWN_WRITER);
+        let entries = || {
+            listed(vec![
+                entries_of(1, per_writer * 7 / 10, RECORD),
+                entries_of(2, per_writer * 65 / 100, RECORD),
+                entries_of(3, per_writer * 7 / 10, RECORD),
+                entries_of(4, 1, RECORD),
+            ])
+        };
+        let mut smallest_first = entries();
+        bound_bytes(&mut smallest_first, &known, &BTreeSet::new(), FLEET_CAPS);
+        assert_eq!(
+            writers_listed(&smallest_first),
+            BTreeSet::from([author(1), author(2), author(4)]),
+            "the smallest first, then by id among those as big"
+        );
+        let mut waited_for = entries();
+        let first = BTreeSet::from([author(3)]);
+        bound_bytes(&mut waited_for, &known, &first, FLEET_CAPS);
+        assert_eq!(
+            writers_listed(&waited_for),
+            BTreeSet::from([author(2), author(3), author(4)]),
+            "the writer waited for comes before any smaller"
+        );
+        assert!(waited_for.overflowed.spares(&first));
+    }
+
+    #[test]
+    fn an_entry_too_long_to_be_a_record_costs_nothing() {
+        let known = BTreeSet::from([author(1)]);
+        let mut listed = listed(vec![entries_of(1, 4, MAX_BYTES_PER_KNOWN_WRITER)]);
+        bound_bytes(&mut listed, &known, &BTreeSet::new(), FLEET_CAPS);
+        assert!(!listed.overflowed.any());
+    }
+
+    #[test]
+    fn a_fetch_takes_no_more_than_its_entry_states() {
+        let mut entry = entries_of(1, 1, 10).remove(0);
+        assert_eq!(max_bytes(&entry, unmetered()), 10);
+        entry.size = u64::MAX;
+        assert_eq!(max_bytes(&entry, unmetered()), RECORD);
+    }
+
+    /// Limits where each writer's allowance is `burst` KiB, refilled one a
+    /// second.
+    fn metered(burst: u64) -> FetchLimits {
+        let rate = Rate {
+            burst,
+            refill: Duration::from_secs(1),
+        };
+        FetchLimits {
+            allowances: Some(Allowances {
+                writer: rate,
+                others: rate,
+            }),
+            ..unmetered()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_past_its_allowance_waits_and_its_failures_cost_nothing() {
+        let limits = metered(2);
+        let mut fetching = Fetching::default();
+        // Two KiB entries by writer 1, one by writer 2.
+        let mut waiting = entries_of(1, 3, 1024);
+        waiting.extend(entries_of(2, 1, 1024));
+        let writers = waiting.iter().map(|e| e.author).collect();
+        fetching.take_on(&waiting, &writers);
+        let now = Instant::now();
+        let mut started = Vec::new();
+        while let Some(index) = fetching.next(&waiting, limits, now) {
+            let entry = waiting.remove(index);
+            started.push(entry.author.0[0]);
+            let task = fetching.running.spawn(std::future::pending());
+            let charged = limits.allowances.map(|allowances| {
+                let (budget, rate) = fetching.allowance(entry.author, allowances, now);
+                assert!(budget.take_some(rate, now, cost(&entry, limits)));
+                Charge {
+                    cost: cost(&entry, limits),
+                    rate,
+                    to_others: false,
+                }
+            });
+            fetching.under_way(&entry, PATIENCE, &task, charged);
+        }
+        started.sort_unstable();
+        assert_eq!(started, vec![1, 1, 2], "writer 1's third waits");
+        assert_eq!(fetching.over_allowance, BTreeSet::from([author(1)]));
+
+        // One of writer 1's fails with nothing landed: given back.
+        let id = *fetching
+            .flights
+            .iter()
+            .find(|(_, f)| f.entry.0 == author(1))
+            .expect("under way")
+            .0;
+        let failed = FetchEnd {
+            result: Err(TransportError::ContentUnavailable),
+            landed: false,
+        };
+        assert!(fetching.settle(Ok((id, failed))).is_some());
+        assert_eq!(fetching.next(&waiting, limits, now), Some(0));
+
+        // Had some of it landed, it would have cost what it was charged.
+        let id = *fetching.flights.keys().next().expect("under way");
+        let charge = fetching.flights[&id].charged;
+        let author_of = fetching.flights[&id].entry.0;
+        let landed = FetchEnd {
+            result: Err(TransportError::ContentUnavailable),
+            landed: true,
+        };
+        let (budget, rate) =
+            fetching.allowance(author_of, metered(2).allowances.expect("metered"), now);
+        let before = budget.affords(rate, now, 2);
+        assert!(fetching.settle(Ok((id, landed))).is_some());
+        let (budget, rate) =
+            fetching.allowance(author_of, metered(2).allowances.expect("metered"), now);
+        assert_eq!(budget.affords(rate, now, 2), before);
+        assert!(charge.is_some());
     }
 }
 

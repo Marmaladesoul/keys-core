@@ -484,6 +484,14 @@ pub trait Transport: Send + Sync + 'static {
         max_bytes: u64,
     ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + Send;
 
+    /// Whether this node's own store holds any of content `hash`, whole or
+    /// in part: after a failed fetch, whether it cost anything. Asks no
+    /// peer.
+    fn landed_any(
+        &self,
+        hash: ContentHash,
+    ) -> impl Future<Output = Result<bool, TransportError>> + Send;
+
     /// Resolves once `peer` says its store holds the whole of content
     /// `hash`, asking the peer itself and waiting while it doesn't yet. An
     /// error says the peer couldn't be reached or stopped answering first;

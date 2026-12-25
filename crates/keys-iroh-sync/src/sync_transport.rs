@@ -568,6 +568,14 @@ impl Transport for IrohTransport {
             .map_err(|e| self.failed("forgetting a peer", &e))
     }
 
+    async fn landed_any(&self, hash: ContentHash) -> Result<bool, TransportError> {
+        self.up()?;
+        self.node
+            .landed_any_blob(iroh_blobs::Hash::from_bytes(hash.0))
+            .await
+            .map_err(|e| self.failed("reading held content", &e))
+    }
+
     async fn held_by(&self, peer: NodeId, hash: ContentHash) -> Result<(), TransportError> {
         let peer = PublicKey::from_bytes(&peer.0).map_err(|_| TransportError::Failed)?;
         self.node

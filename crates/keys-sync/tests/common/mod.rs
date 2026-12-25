@@ -330,6 +330,8 @@ pub struct Faults {
     /// Content gone from this device's own store, as evicted content is,
     /// though it fetched or wrote it.
     pub gone_from_store: Mutex<BTreeSet<ContentHash>>,
+    /// Content of which a failed fetch left part in this device's store.
+    pub landed_in_part: Mutex<BTreeSet<ContentHash>>,
     /// Content this device's own store can't read back.
     pub unreadable_in_store: Mutex<BTreeSet<ContentHash>>,
     /// Content this device's own store gives back cut short, as a read the
@@ -1127,6 +1129,12 @@ impl Transport for FakeTransport {
         let hash = self.net.write(doc, self.author, &key, value);
         lock(&self.net.0).held.insert((self.endpoint, hash));
         Ok(hash)
+    }
+
+    async fn landed_any(&self, hash: ContentHash) -> Result<bool, TransportError> {
+        self.up()?;
+        Ok(lock(&self.faults.landed_in_part).contains(&hash)
+            || lock(&self.net.0).held.contains(&(self.endpoint, hash)))
     }
 
     async fn held_by(&self, peer: NodeId, hash: ContentHash) -> Result<(), TransportError> {

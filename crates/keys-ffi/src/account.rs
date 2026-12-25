@@ -248,6 +248,10 @@ pub enum AccountFfiError {
     /// it fit); the planner here never does.
     #[error("the account holds too much for a removal to carry over")]
     RemovalTooLarge,
+    /// Writers the account doesn't count among its devices are unread, and
+    /// a plain removal waits for them; Lost or Stolen doesn't.
+    #[error("writers the account doesn't count are unread, so the removal waits")]
+    RemovalUnknownWritersUnread,
 }
 
 impl From<kp::StoredKeysError> for AccountFfiError {

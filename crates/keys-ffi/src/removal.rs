@@ -112,6 +112,7 @@ impl From<RemovalRefused> for AccountFfiError {
             RemovalRefused::SurvivorRemoved(_) => Self::RemovalSurvivorRemoved,
             RemovalRefused::VaultEpochExhausted(_) => Self::RemovalVaultEpochExhausted,
             RemovalRefused::TooLarge => Self::RemovalTooLarge,
+            RemovalRefused::UnknownWritersUnread => Self::RemovalUnknownWritersUnread,
             RemovalRefused::Random => Self::Random,
             RemovalRefused::Seal(error) => error.into(),
             RemovalRefused::Record(error) => error.into(),

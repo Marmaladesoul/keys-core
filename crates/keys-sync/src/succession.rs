@@ -575,10 +575,16 @@ impl<T: Transport> Ctx<T> {
                 config: config.clone(),
                 kept: Vec::new(),
                 known: known.clone(),
+                // Every writer this waits for.
+                first: known.clone(),
                 fetching: std::mem::take(&mut fetching),
                 patience: self.tunables.fleet_fetch_patience,
                 call_timeout: self.tunables.transport_call_timeout,
                 deadline: self.tunables.fleet_read_deadline,
+                allowances: fleet::Allowances {
+                    writer: self.tunables.fleet_writer_allowance,
+                    others: self.tunables.fleet_others_allowance,
+                },
             };
             match fleet::read(Arc::clone(&self.transport), input).await {
                 Ok(outcome) => {
@@ -803,7 +809,7 @@ async fn plan<T: Transport>(
 /// It covers that taking part only: an account within its limits leaves
 /// far more free (about 260 entries at 16 devices and 50 vaults), and one
 /// held past them may need more.
-const MOVE_HEADROOM_ENTRIES: usize = keys_account::fleet::MAX_ACCOUNT_VAULTS;
+pub(crate) const MOVE_HEADROOM_ENTRIES: usize = keys_account::fleet::MAX_ACCOUNT_VAULTS;
 
 /// Refuses what this device would write to a move's new document if it
 /// leaves less than [`MOVE_HEADROOM_ENTRIES`] free of what a reader takes
