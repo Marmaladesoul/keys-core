@@ -21,9 +21,9 @@ use keys_pairing::FleetKey;
 use keys_sync::state_file::{Loaded, load, store};
 use keys_sync::{
     AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, LostOrStolen,
-    MAX_BYTES_PER_KNOWN_WRITER, MAX_BYTES_PER_READ, MAX_ENTRIES_PER_KNOWN_WRITER,
-    MAX_FLEET_ENTRIES, NodeId, RemoveDevice, RemoveDeviceError, RoundEnd, SyncHint, TakePart,
-    Tunables, VerbError,
+    MAX_BYTES_BY_OTHERS, MAX_BYTES_PER_KNOWN_WRITER, MAX_BYTES_PER_READ,
+    MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, NodeId, RemoveDevice, RemoveDeviceError,
+    RoundEnd, SyncHint, TakePart, Tunables, VerbError,
 };
 
 /// Every device of an account running the core on one fleet document, each
@@ -2762,6 +2762,58 @@ async fn a_verb_that_may_miss_nothing_reads_a_device_crowded_out() {
         refused > 0,
         "the survivor was crowded out of the first read"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_whose_first_read_found_nobody_still_reads_a_large_account() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (first, joiner) = (account.device(), account.device());
+    let (a, j) = (Peer::start(&net, &first), Peer::start(&net, &joiner));
+    for peer in [&a, &j] {
+        peer.service.set_desired(Vec::new()).await.expect("desired");
+    }
+    let key = fleet_key();
+    let doc = a.service.create_fleet().await.expect("fleet");
+    a.service
+        .set_account(Some(config(&account, &key, doc)))
+        .await
+        .expect("account");
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    let ticket = loop {
+        match a.service.share_fleet().await {
+            Err(VerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(SETTLE / 10).await;
+            }
+            result => break result.expect("ticket"),
+        }
+    };
+    assert_eq!(j.service.join_fleet(ticket).await, Ok(doc));
+    j.service
+        .set_account(Some(config(&account, &key, doc)))
+        .await
+        .expect("account");
+    // Its first read finds the document empty.
+    until("the joiner's first read", || {
+        j.service.account_status().read.is_some()
+    })
+    .await;
+    // Then the first device writes more than the writers a device doesn't
+    // know may write together, and enrols.
+    let record = keys_account::fleet::MAX_SEALED_BYTES as u64;
+    let records = usize::try_from(MAX_BYTES_BY_OTHERS / record).expect("fits") + 8;
+    write_full_records(&net, doc, first.author, 1, records);
+    a.service
+        .write_fleet(FleetRecord::Enrolment(first.enrolment.clone()))
+        .await
+        .expect("enrolment");
+    until("the joiner to read the first device", || {
+        j.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.devices.len() == 1)
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

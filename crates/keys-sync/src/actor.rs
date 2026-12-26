@@ -3315,7 +3315,16 @@ impl<B: TransportBinder> Actor<B> {
             .chain(kept.iter().map(|e| AuthorId(e.author)))
             .chain(std::iter::once(transport.author_id()))
             .collect();
-        let knows_roster = self.roster.is_some();
+        // A read that found no enrolment of this device, as a first read
+        // can before the document's entries have arrived, hasn't read the
+        // account's roster.
+        let me = transport.author_id();
+        let knows_roster = self.roster.as_ref().is_some_and(|roster| {
+            roster
+                .devices()
+                .iter()
+                .any(|d| AuthorId(d.author_id()) == me)
+        });
         let tunables = &self.config.tunables;
         let (call_timeout, deadline) = (
             tunables.transport_call_timeout,
