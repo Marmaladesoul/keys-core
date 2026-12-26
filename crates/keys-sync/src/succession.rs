@@ -575,6 +575,7 @@ impl<T: Transport> Ctx<T> {
                 config: config.clone(),
                 kept: Vec::new(),
                 known: known.clone(),
+                knows_roster: true,
                 // Every writer this waits for.
                 first: known.clone(),
                 fetching: std::mem::take(&mut fetching),
