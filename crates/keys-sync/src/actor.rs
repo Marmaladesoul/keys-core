@@ -952,9 +952,10 @@ struct AccountSlot {
     own_writes: OwnWrites,
     /// What its other devices answer when asked to sync the document.
     answers: DocAnswers,
-    /// The writers a move this device was asked for waits for: reads take
-    /// them first ([`ReadInput::first`]). In memory only; cleared as the
-    /// move ends or another is asked.
+    /// The writers a move this device was asked for, or a verb that may
+    /// miss nothing, waits for: reads take them first
+    /// ([`ReadInput::first`]). In memory only; cleared as a move ends or
+    /// another is asked.
     waited_for: BTreeSet<AuthorId>,
     /// The writers the latest read found over their allowance, logged as
     /// they went over.
@@ -3314,6 +3315,7 @@ impl<B: TransportBinder> Actor<B> {
             .chain(kept.iter().map(|e| AuthorId(e.author)))
             .chain(std::iter::once(transport.author_id()))
             .collect();
+        let knows_roster = self.roster.is_some();
         let tunables = &self.config.tunables;
         let (call_timeout, deadline) = (
             tunables.transport_call_timeout,
@@ -3346,6 +3348,7 @@ impl<B: TransportBinder> Actor<B> {
             config: account.config.clone(),
             kept,
             known,
+            knows_roster,
             first,
             fetching: account.fetching.take().unwrap_or_else(|| {
                 let me = self.me.clone();

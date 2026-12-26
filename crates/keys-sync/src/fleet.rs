@@ -108,17 +108,21 @@ const MIB: u64 = 1024 * 1024;
 
 /// The most of its entries' stated sizes a read takes from one writer it
 /// knows; past it, as past [`MAX_ENTRIES_PER_KNOWN_WRITER`], its new
-/// entries are skipped ([`AccountProblem::TooManyEntries`]). Twice what
-/// the device that writes the most writes, in an account at its limits.
+/// entries are skipped ([`AccountProblem::TooManyEntries`]). About 1.6
+/// times what the device that writes the most writes, in an account at its
+/// limits.
 pub const MAX_BYTES_PER_KNOWN_WRITER: u64 = 16 * MIB;
 
 /// The most of their entries' stated sizes a read takes from the writers
-/// it doesn't know, together; past it, it skips them all.
+/// it doesn't know, together; past it, it skips them all. A device that has
+/// read no roster yet can't tell its devices from anyone else, so it bounds
+/// each writer as a known one instead.
 pub const MAX_BYTES_BY_OTHERS: u64 = 8 * MIB;
 
-/// The most of its entries' stated sizes one read takes, which bounds what
-/// it holds at once. Past it, the writers this device must hear from come
-/// first (those a move waits for), then the others it knows, smallest first,
+/// The most of its entries' stated sizes one read takes, besides the
+/// writers it must hear from. Those (the writers a move, or a verb that may
+/// miss nothing, waits for) are always taken, each within
+/// [`MAX_BYTES_PER_KNOWN_WRITER`]; then the others it knows, smallest first,
 /// so one writing a lot drops out before anyone writing less; then the
 /// writers it doesn't know. Those that don't fit are skipped.
 pub const MAX_BYTES_PER_READ: u64 = 32 * MIB;
@@ -523,6 +527,11 @@ pub(crate) struct ReadInput {
     pub(crate) config: AccountConfig,
     pub(crate) kept: Vec<FleetEntry>,
     pub(crate) known: BTreeSet<AuthorId>,
+    /// Whether `known` comes from a roster this device has read. Until it
+    /// has one (the first read of a document it was moved or paired into,
+    /// or after its state was lost), it can't tell its devices from anyone
+    /// else, so each writer listed is bounded as a known one.
+    pub(crate) knows_roster: bool,
     /// The writers taken first, should the read be past
     /// [`MAX_BYTES_PER_READ`]: this device's own, and those a move it was
     /// asked for waits for.
@@ -544,6 +553,7 @@ pub(crate) async fn read<T: Transport>(
         config,
         kept,
         known,
+        knows_roster,
         first,
         mut fetching,
         call_timeout,
@@ -554,10 +564,11 @@ pub(crate) async fn read<T: Transport>(
     if !kept.is_empty() && !kept_still_opens(&config, kept.clone()).await? {
         return Err(ReadFailure::Mismatch);
     }
-    let listed = list(
+    let (listed, known) = list(
         &transport,
         config.doc,
         &known,
+        knows_roster,
         &first,
         FLEET_CAPS,
         call_timeout,
@@ -637,10 +648,11 @@ impl Listing {
         but: &BTreeSet<AuthorId>,
         call_timeout: Duration,
     ) -> Result<bool, TransportError> {
-        let listed = list(
+        let (listed, _) = list(
             transport,
             doc,
             &self.known,
+            true,
             &self.first,
             FLEET_CAPS,
             call_timeout,
@@ -1316,15 +1328,18 @@ const FLEET_CAPS: ListingCaps = ListingCaps {
 };
 
 /// Lists each known writer's entries, then every other writer's, within
-/// `caps`: `first` are taken first under [`ListingCaps::read_bytes`].
+/// `caps`: `first` are taken first under [`ListingCaps::read_bytes`]. With
+/// no roster read (`knows_roster` false), every writer listed is then
+/// bounded as a known one. Gives the writers bounded as known.
 pub(crate) async fn list<T: Transport>(
     transport: &Arc<T>,
     doc: DocId,
     known: &BTreeSet<AuthorId>,
+    knows_roster: bool,
     first: &BTreeSet<AuthorId>,
     caps: ListingCaps,
     call_timeout: Duration,
-) -> Result<Listed, TransportError> {
+) -> Result<(Listed, BTreeSet<AuthorId>), TransportError> {
     let mut listed = list_by(transport, doc, known, caps.known_writer, call_timeout).await?;
     listing(
         transport,
@@ -1335,8 +1350,25 @@ pub(crate) async fn list<T: Transport>(
         &mut listed,
     )
     .await?;
-    bound_bytes(&mut listed, known, first, caps);
-    Ok(listed)
+    let known = bound(&mut listed, known, knows_roster, first, caps);
+    Ok((listed, known))
+}
+
+/// [`bound_bytes`] for a listing: with no roster read, every writer listed
+/// is bounded as a known one. Gives the writers bounded as known.
+fn bound(
+    listed: &mut Listed,
+    known: &BTreeSet<AuthorId>,
+    knows_roster: bool,
+    first: &BTreeSet<AuthorId>,
+    caps: ListingCaps,
+) -> BTreeSet<AuthorId> {
+    let mut known = known.clone();
+    if !knows_roster {
+        known.extend(listed.entries.iter().map(|entry| entry.author));
+    }
+    bound_bytes(listed, &known, first, caps);
+    known
 }
 
 /// Skips, as overflowed, each known writer whose entries state more than
@@ -1387,8 +1419,8 @@ fn bound_bytes(
             total = total.saturating_add(bytes);
         }
     }
-    let others_skipped =
-        others > caps.others_bytes || total.saturating_add(others) > caps.read_bytes;
+    let others_skipped = others > 0
+        && (others > caps.others_bytes || total.saturating_add(others) > caps.read_bytes);
     listed.entries.retain(|entry| {
         if known.contains(&entry.author) {
             !skipped.contains(&entry.author)
@@ -1762,8 +1794,8 @@ mod tests {
     /// the successor and tombstone, every account record, and per vault the
     /// epoch, carried members, look, its holding, the vault's secrets for
     /// each member and a switch intent for each device (all it carries over
-    /// as its own). Every other device writes a holding per vault and its
-    /// own name and info. The remover's entries must also leave the room a
+    /// as its own). Every other device writes a holding and its own seal of
+    /// the secrets per vault, and its own name and info. The remover's entries must also leave the room a
     /// move keeps free for its taking part after.
     #[test]
     fn the_largest_account_supported_fits_every_cap() {
@@ -1797,7 +1829,7 @@ mod tests {
             + vaults * (vault_bytes + devices * (VAULT_SECRETS_FOR_ONE + SWITCH_INTENT));
         let remover_entries =
             2 + devices * 4 + OTHER_ACCOUNT_RECORDS + vaults * (vault_entries + 2 * devices);
-        let other_bytes = vaults * HOLDING + 2 * DEVICE_NAME;
+        let other_bytes = vaults * (HOLDING + VAULT_SECRETS_FOR_ONE) + 2 * DEVICE_NAME;
         let account_bytes = remover_bytes + (devices - 1) * other_bytes;
 
         assert!(
@@ -1809,9 +1841,11 @@ mod tests {
         );
         assert!(account_bytes * BYTES_HEADROOM_PERCENT <= MAX_BYTES_PER_READ * WHOLE_PERCENT);
         // A device reading the whole account for the first time fetches
-        // each writer's records within its first burst.
+        // each writer's records within its first burst, each entry's cost
+        // rounded up to a whole unit.
         assert!(
-            remover_bytes <= crate::config::FLEET_WRITER_ALLOWANCE.burst * ALLOWANCE_UNIT_BYTES
+            remover_bytes + remover_entries * ALLOWANCE_UNIT_BYTES
+                <= crate::config::FLEET_WRITER_ALLOWANCE.burst * ALLOWANCE_UNIT_BYTES
         );
     }
 
@@ -1903,6 +1937,46 @@ mod tests {
             "the writer waited for comes before any smaller"
         );
         assert!(waited_for.overflowed.spares(&first));
+    }
+
+    #[test]
+    fn with_no_roster_read_each_writer_is_bounded_on_its_own() {
+        // A device whose first read of a document finds its other devices'
+        // records, more than unknown writers may write together.
+        let me = BTreeSet::from([author(1)]);
+        let each = records_in(MAX_BYTES_BY_OTHERS) * 3 / 4;
+        let entries = || {
+            listed(vec![
+                entries_of(1, 1, RECORD),
+                entries_of(2, each, RECORD),
+                entries_of(3, each, RECORD),
+            ])
+        };
+        let mut first_read = entries();
+        let known = bound(&mut first_read, &me, false, &BTreeSet::new(), FLEET_CAPS);
+        assert_eq!(known, (1..=3).map(author).collect());
+        assert_eq!(writers_listed(&first_read), known);
+        assert!(!first_read.overflowed.any());
+        let mut with_roster = entries();
+        bound(&mut with_roster, &me, true, &BTreeSet::new(), FLEET_CAPS);
+        assert_eq!(writers_listed(&with_roster), me, "as unknown writers");
+    }
+
+    #[test]
+    fn writers_waited_for_past_the_read_s_bytes_leave_no_unknown_writer_unlisted() {
+        let known: BTreeSet<_> = (1..=3).map(author).collect();
+        let per_writer = records_in(MAX_BYTES_PER_KNOWN_WRITER) * 9 / 10;
+        let mut listed = listed(vec![
+            entries_of(1, per_writer, RECORD),
+            entries_of(2, per_writer, RECORD),
+            entries_of(3, per_writer, RECORD),
+        ]);
+        bound_bytes(&mut listed, &known, &known, FLEET_CAPS);
+        assert_eq!(writers_listed(&listed), known);
+        assert!(
+            !listed.overflowed.any(),
+            "no unknown writer wrote, so none was left out"
+        );
     }
 
     #[test]
