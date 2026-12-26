@@ -147,7 +147,9 @@ impl<B: TransportBinder> Actor<B> {
             .as_ref()
             .map(|(read, _)| Arc::clone(read))
             .ok_or(VerbError::FleetUnread)?;
-        let (enough, waited_for) = match removing.may_miss(&read) {
+        let may_miss = removing.may_miss(&read);
+        let misses_nothing = matches!(may_miss, MayMiss::Nothing);
+        let (enough, waited_for) = match may_miss {
             // Every device: past the read's byte cap, the largest of them
             // would otherwise be left out of every read.
             MayMiss::Nothing => (account.missed_nothing(), Some(device_authors(&read))),
@@ -166,6 +168,10 @@ impl<B: TransportBinder> Actor<B> {
             }
             MayMiss::Anything => (true, None),
         };
+        if enough && misses_nothing {
+            // Nothing was missed, so nothing need be read first any more.
+            account.waited_for.clear();
+        }
         if !enough {
             // A move, or a verb that may miss nothing, waits for these:
             // should a read past its byte cap have

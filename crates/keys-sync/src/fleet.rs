@@ -115,17 +115,24 @@ pub const MAX_BYTES_PER_KNOWN_WRITER: u64 = 16 * MIB;
 
 /// The most of their entries' stated sizes a read takes from the writers
 /// it doesn't know, together; past it, it skips them all. A device that has
-/// read no roster yet can't tell its devices from anyone else, so it bounds
-/// each writer as a known one instead.
+/// read no roster naming it can't tell its devices from anyone else, so it
+/// bounds each writer as a known one instead.
 pub const MAX_BYTES_BY_OTHERS: u64 = 8 * MIB;
 
 /// The most of its entries' stated sizes one read takes, besides the
-/// writers it must hear from. Those (the writers a move, or a verb that may
-/// miss nothing, waits for) are always taken, each within
-/// [`MAX_BYTES_PER_KNOWN_WRITER`]; then the others it knows, smallest first,
-/// so one writing a lot drops out before anyone writing less; then the
-/// writers it doesn't know. Those that don't fit are skipped.
+/// writers it must hear from. Those (this device, and the writers a move or
+/// a verb that may miss nothing waits for) are always taken, each within
+/// [`MAX_BYTES_PER_KNOWN_WRITER`], up to [`MAX_WRITERS_TAKEN_FIRST`] of
+/// them, smallest first; then the others it knows, smallest first, so one
+/// writing a lot drops out before anyone writing less; then the writers it
+/// doesn't know. Those that don't fit are skipped.
 pub const MAX_BYTES_PER_READ: u64 = 32 * MIB;
+
+/// The most writers a read takes besides [`MAX_BYTES_PER_READ`]: every
+/// device an account may have. Past it (an account over its limit, or
+/// devices enrolled by someone holding the account key) the rest are read
+/// as other known writers, so what one read holds stays bounded.
+pub const MAX_WRITERS_TAKEN_FIRST: usize = keys_account::fleet::MAX_ACCOUNT_DEVICES;
 
 /// How many entries of one document are being tried at once, not counting
 /// late ones. Late ones aren't ended for others, as the one ended could be a
@@ -527,10 +534,10 @@ pub(crate) struct ReadInput {
     pub(crate) config: AccountConfig,
     pub(crate) kept: Vec<FleetEntry>,
     pub(crate) known: BTreeSet<AuthorId>,
-    /// Whether `known` comes from a roster this device has read. Until it
-    /// has one (the first read of a document it was moved or paired into,
-    /// or after its state was lost), it can't tell its devices from anyone
-    /// else, so each writer listed is bounded as a known one.
+    /// Whether `known` comes from a roster this device has read, one naming
+    /// it. Until then (a document it was moved or paired into, or after its
+    /// state was lost), it can't tell its devices from anyone else, so each
+    /// writer listed is bounded as a known one.
     pub(crate) knows_roster: bool,
     /// The writers taken first, should the read be past
     /// [`MAX_BYTES_PER_READ`]: this device's own, and those a move it was
@@ -1374,9 +1381,10 @@ fn bound(
 /// Skips, as overflowed, each known writer whose entries state more than
 /// [`ListingCaps::known_writer_bytes`], and the others if theirs state more
 /// than [`ListingCaps::others_bytes`]; then, while what is left states more
-/// than [`ListingCaps::read_bytes`], whoever doesn't fit: `first` are kept,
-/// then known writers smallest first, then the others. An entry too long
-/// ever to be a record is never fetched, so it costs nothing here.
+/// than [`ListingCaps::read_bytes`], whoever doesn't fit: up to
+/// [`MAX_WRITERS_TAKEN_FIRST`] of `first`, smallest first, are kept besides
+/// it, then known writers smallest first, then the others. An entry too
+/// long ever to be a record is never fetched, so it costs nothing here.
 fn bound_bytes(
     listed: &mut Listed,
     known: &BTreeSet<AuthorId>,
@@ -1411,9 +1419,13 @@ fn bound_bytes(
         .map(|(author, bytes)| (!first.contains(author), *bytes, *author))
         .collect();
     by_size.sort_unstable();
+    let mut taken_first: usize = 0;
+    // What the writers not taken first take.
     let mut total: u64 = 0;
     for (later, bytes, author) in by_size {
-        if later && total.saturating_add(bytes) > caps.read_bytes {
+        if !later && taken_first < MAX_WRITERS_TAKEN_FIRST {
+            taken_first += 1;
+        } else if total.saturating_add(bytes) > caps.read_bytes {
             skipped.insert(author);
         } else {
             total = total.saturating_add(bytes);
@@ -1909,8 +1921,8 @@ mod tests {
 
     #[test]
     fn past_the_read_s_bytes_the_writers_waited_for_come_first_then_the_smallest() {
-        let known: BTreeSet<_> = (1..=4).map(author).collect();
-        // Three writers each under their own cap, past the read's together,
+        let known: BTreeSet<_> = (1..=5).map(author).collect();
+        // Four writers each under their own cap, past the read's together,
         // and one small. Writer 3 is waited for.
         let per_writer = records_in(MAX_BYTES_PER_KNOWN_WRITER);
         let entries = || {
@@ -1919,6 +1931,7 @@ mod tests {
                 entries_of(2, per_writer * 65 / 100, RECORD),
                 entries_of(3, per_writer * 7 / 10, RECORD),
                 entries_of(4, 1, RECORD),
+                entries_of(5, per_writer * 7 / 10, RECORD),
             ])
         };
         let mut smallest_first = entries();
@@ -1933,8 +1946,8 @@ mod tests {
         bound_bytes(&mut waited_for, &known, &first, FLEET_CAPS);
         assert_eq!(
             writers_listed(&waited_for),
-            BTreeSet::from([author(2), author(3), author(4)]),
-            "the writer waited for comes before any smaller"
+            BTreeSet::from([author(1), author(2), author(3), author(4)]),
+            "the writer waited for is taken besides the read's bytes"
         );
         assert!(waited_for.overflowed.spares(&first));
     }
@@ -1977,6 +1990,18 @@ mod tests {
             !listed.overflowed.any(),
             "no unknown writer wrote, so none was left out"
         );
+    }
+
+    #[test]
+    fn only_so_many_writers_are_taken_besides_the_read_s_bytes() {
+        let count = u8::try_from(MAX_WRITERS_TAKEN_FIRST + 4).expect("few");
+        let known: BTreeSet<_> = (1..=count).map(author).collect();
+        let each = records_in(MAX_BYTES_PER_KNOWN_WRITER) * 9 / 10;
+        let mut listed = listed((1..=count).map(|w| entries_of(w, each, RECORD)).collect());
+        bound_bytes(&mut listed, &known, &known, FLEET_CAPS);
+        // Two more fit in the read's own bytes; the last two don't.
+        assert_eq!(writers_listed(&listed).len(), MAX_WRITERS_TAKEN_FIRST + 2);
+        assert!(listed.overflowed.any());
     }
 
     #[test]
