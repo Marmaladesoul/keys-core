@@ -535,7 +535,7 @@ pub(crate) struct ReadInput {
     pub(crate) kept: Vec<FleetEntry>,
     pub(crate) known: BTreeSet<AuthorId>,
     /// Whether `known` comes from a roster this device has read, one naming
-    /// it. Until then (a document it was moved or paired into, or after its
+    /// it, in a read that missed nothing. Until then (a document it was moved or paired into, or after its
     /// state was lost), it can't tell its devices from anyone else, so each
     /// writer listed is bounded as a known one.
     pub(crate) knows_roster: bool,
@@ -1357,7 +1357,14 @@ pub(crate) async fn list<T: Transport>(
         &mut listed,
     )
     .await?;
-    let known = bound(&mut listed, known, knows_roster, first, caps);
+    let known = bound(
+        &mut listed,
+        transport.author_id(),
+        known,
+        knows_roster,
+        first,
+        caps,
+    );
     Ok((listed, known))
 }
 
@@ -1365,6 +1372,7 @@ pub(crate) async fn list<T: Transport>(
 /// is bounded as a known one. Gives the writers bounded as known.
 fn bound(
     listed: &mut Listed,
+    me: AuthorId,
     known: &BTreeSet<AuthorId>,
     knows_roster: bool,
     first: &BTreeSet<AuthorId>,
@@ -1374,7 +1382,7 @@ fn bound(
     if !knows_roster {
         known.extend(listed.entries.iter().map(|entry| entry.author));
     }
-    bound_bytes(listed, &known, first, caps);
+    bound_bytes(listed, &known, me, first, caps);
     known
 }
 
@@ -1382,12 +1390,13 @@ fn bound(
 /// [`ListingCaps::known_writer_bytes`], and the others if theirs state more
 /// than [`ListingCaps::others_bytes`]; then, while what is left states more
 /// than [`ListingCaps::read_bytes`], whoever doesn't fit: up to
-/// [`MAX_WRITERS_TAKEN_FIRST`] of `first`, smallest first, are kept besides
-/// it, then known writers smallest first, then the others. An entry too
+/// [`MAX_WRITERS_TAKEN_FIRST`] of `first`, `me` first then smallest first,
+/// are kept besides it, then known writers smallest first, then the others. An entry too
 /// long ever to be a record is never fetched, so it costs nothing here.
 fn bound_bytes(
     listed: &mut Listed,
     known: &BTreeSet<AuthorId>,
+    me: AuthorId,
     first: &BTreeSet<AuthorId>,
     caps: ListingCaps,
 ) {
@@ -1413,16 +1422,16 @@ fn bound_bytes(
         .filter(|(_, bytes)| **bytes > caps.known_writer_bytes)
         .map(|(author, _)| *author)
         .collect();
-    let mut by_size: Vec<(bool, u64, AuthorId)> = by_writer
+    let mut by_size: Vec<(bool, bool, u64, AuthorId)> = by_writer
         .iter()
         .filter(|(author, _)| !skipped.contains(author))
-        .map(|(author, bytes)| (!first.contains(author), *bytes, *author))
+        .map(|(author, bytes)| (*author != me, !first.contains(author), *bytes, *author))
         .collect();
     by_size.sort_unstable();
     let mut taken_first: usize = 0;
     // What the writers not taken first take.
     let mut total: u64 = 0;
-    for (later, bytes, author) in by_size {
+    for (_, later, bytes, author) in by_size {
         if !later && taken_first < MAX_WRITERS_TAKEN_FIRST {
             taken_first += 1;
         } else if total.saturating_add(bytes) > caps.read_bytes {
@@ -1899,7 +1908,7 @@ mod tests {
             entries_of(1, records_in(MAX_BYTES_PER_KNOWN_WRITER) + 1, RECORD),
             entries_of(2, 10, RECORD),
         ]);
-        bound_bytes(&mut listed, &known, &BTreeSet::new(), FLEET_CAPS);
+        bound_bytes(&mut listed, &known, author(0), &BTreeSet::new(), FLEET_CAPS);
         assert_eq!(writers_listed(&listed), BTreeSet::from([author(2)]));
         assert!(listed.overflowed.only_by(&BTreeSet::from([author(1)])));
         assert!(listed.overflowed.spares(&BTreeSet::from([author(2)])));
@@ -1913,7 +1922,7 @@ mod tests {
             entries_of(7, records_in(MAX_BYTES_BY_OTHERS) / 2 + 1, RECORD),
             entries_of(8, records_in(MAX_BYTES_BY_OTHERS) / 2 + 1, RECORD),
         ]);
-        bound_bytes(&mut listed, &known, &BTreeSet::new(), FLEET_CAPS);
+        bound_bytes(&mut listed, &known, author(0), &BTreeSet::new(), FLEET_CAPS);
         assert_eq!(writers_listed(&listed), known);
         assert!(listed.overflowed.spares(&known));
         assert!(!listed.overflowed.spares(&BTreeSet::from([author(7)])));
@@ -1935,7 +1944,13 @@ mod tests {
             ])
         };
         let mut smallest_first = entries();
-        bound_bytes(&mut smallest_first, &known, &BTreeSet::new(), FLEET_CAPS);
+        bound_bytes(
+            &mut smallest_first,
+            &known,
+            author(0),
+            &BTreeSet::new(),
+            FLEET_CAPS,
+        );
         assert_eq!(
             writers_listed(&smallest_first),
             BTreeSet::from([author(1), author(2), author(4)]),
@@ -1943,7 +1958,7 @@ mod tests {
         );
         let mut waited_for = entries();
         let first = BTreeSet::from([author(3)]);
-        bound_bytes(&mut waited_for, &known, &first, FLEET_CAPS);
+        bound_bytes(&mut waited_for, &known, author(0), &first, FLEET_CAPS);
         assert_eq!(
             writers_listed(&waited_for),
             BTreeSet::from([author(1), author(2), author(3), author(4)]),
@@ -1966,12 +1981,26 @@ mod tests {
             ])
         };
         let mut first_read = entries();
-        let known = bound(&mut first_read, &me, false, &BTreeSet::new(), FLEET_CAPS);
+        let known = bound(
+            &mut first_read,
+            author(0),
+            &me,
+            false,
+            &BTreeSet::new(),
+            FLEET_CAPS,
+        );
         assert_eq!(known, (1..=3).map(author).collect());
         assert_eq!(writers_listed(&first_read), known);
         assert!(!first_read.overflowed.any());
         let mut with_roster = entries();
-        bound(&mut with_roster, &me, true, &BTreeSet::new(), FLEET_CAPS);
+        bound(
+            &mut with_roster,
+            author(0),
+            &me,
+            true,
+            &BTreeSet::new(),
+            FLEET_CAPS,
+        );
         assert_eq!(writers_listed(&with_roster), me, "as unknown writers");
     }
 
@@ -1984,7 +2013,7 @@ mod tests {
             entries_of(2, per_writer, RECORD),
             entries_of(3, per_writer, RECORD),
         ]);
-        bound_bytes(&mut listed, &known, &known, FLEET_CAPS);
+        bound_bytes(&mut listed, &known, author(0), &known, FLEET_CAPS);
         assert_eq!(writers_listed(&listed), known);
         assert!(
             !listed.overflowed.any(),
@@ -1998,9 +2027,12 @@ mod tests {
         let known: BTreeSet<_> = (1..=count).map(author).collect();
         let each = records_in(MAX_BYTES_PER_KNOWN_WRITER) * 9 / 10;
         let mut listed = listed((1..=count).map(|w| entries_of(w, each, RECORD)).collect());
-        bound_bytes(&mut listed, &known, &known, FLEET_CAPS);
+        // This device, the last by id, comes before the rest as big.
+        let me = author(count);
+        bound_bytes(&mut listed, &known, me, &known, FLEET_CAPS);
         // Two more fit in the read's own bytes; the last two don't.
         assert_eq!(writers_listed(&listed).len(), MAX_WRITERS_TAKEN_FIRST + 2);
+        assert!(writers_listed(&listed).contains(&me));
         assert!(listed.overflowed.any());
     }
 
@@ -2008,7 +2040,7 @@ mod tests {
     fn an_entry_too_long_to_be_a_record_costs_nothing() {
         let known = BTreeSet::from([author(1)]);
         let mut listed = listed(vec![entries_of(1, 4, MAX_BYTES_PER_KNOWN_WRITER)]);
-        bound_bytes(&mut listed, &known, &BTreeSet::new(), FLEET_CAPS);
+        bound_bytes(&mut listed, &known, author(0), &BTreeSet::new(), FLEET_CAPS);
         assert!(!listed.overflowed.any());
     }
 
