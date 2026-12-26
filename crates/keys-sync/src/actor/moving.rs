@@ -178,7 +178,11 @@ impl<B: TransportBinder> Actor<B> {
             // left one of them out, the reads from now on take them first,
             // however many others write more or less, so asking again finds
             // them read.
-            if let Some(waited_for) = waited_for {
+            // A verb that may miss nothing leaves a removal's alone: those
+            // are the writers that removal can't go on without.
+            if let Some(waited_for) =
+                waited_for.filter(|_| !misses_nothing || account.waited_for.is_empty())
+            {
                 account.waited_for = waited_for;
                 account.dirty = true;
             }

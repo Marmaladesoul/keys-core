@@ -110,7 +110,7 @@ pub use first_copy::{CopiesSkipped, CopyOpener, CopyOpens, FirstCopy, FirstCopyR
 pub use fleet::{
     AccountConfig, AccountPhase, AccountProblem, AccountStatus, MAX_BYTES_BY_OTHERS,
     MAX_BYTES_PER_KNOWN_WRITER, MAX_BYTES_PER_READ, MAX_ENTRIES_PER_KNOWN_WRITER,
-    MAX_FLEET_ENTRIES,
+    MAX_FLEET_ENTRIES, MAX_WRITERS_TAKEN_FIRST,
 };
 pub use friends::{
     FriendshipPhase, FriendshipProblem, FriendshipRefused, FriendshipStatus, PersonEnded, Tended,

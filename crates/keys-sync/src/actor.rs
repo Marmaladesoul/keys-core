@@ -960,6 +960,10 @@ struct AccountSlot {
     /// The writers the latest read found over their allowance, logged as
     /// they went over.
     over_allowance: BTreeSet<AuthorId>,
+    /// Whether a read that missed nothing has found a roster naming this
+    /// device: until then reads bound each writer as a known one
+    /// ([`ReadInput::knows_roster`]). In memory only.
+    knows_roster: bool,
 }
 
 /// Whether the account's reads list this device's fleet writes.
@@ -1011,6 +1015,7 @@ impl AccountSlot {
             answers: DocAnswers::default(),
             waited_for: BTreeSet::new(),
             over_allowance: BTreeSet::new(),
+            knows_roster: false,
         }
     }
 
@@ -3316,10 +3321,10 @@ impl<B: TransportBinder> Actor<B> {
             .chain(std::iter::once(transport.author_id()))
             .collect();
         // A read that found no enrolment of this device, as a first read
-        // can before the document's entries have arrived, hasn't read the
-        // account's roster.
+        // can before the document's entries have arrived, or missed some,
+        // hasn't read the account's roster.
         let me = transport.author_id();
-        let knows_roster = self.roster.as_ref().is_some_and(|roster| {
+        let names_me = self.roster.as_ref().is_some_and(|roster| {
             roster
                 .devices()
                 .iter()
@@ -3343,6 +3348,7 @@ impl<B: TransportBinder> Actor<B> {
                 OwnWrites::Unread
             };
         }
+        account.knows_roster |= names_me && account.read.is_some() && account.missed_nothing();
         account.busy = true;
         account.dirty = false;
         account.read_retry_at = None;
@@ -3357,7 +3363,7 @@ impl<B: TransportBinder> Actor<B> {
             config: account.config.clone(),
             kept,
             known,
-            knows_roster,
+            knows_roster: account.knows_roster,
             first,
             fetching: account.fetching.take().unwrap_or_else(|| {
                 let me = self.me.clone();

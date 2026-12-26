@@ -22,8 +22,8 @@ use keys_sync::state_file::{Loaded, load, store};
 use keys_sync::{
     AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, LostOrStolen,
     MAX_BYTES_BY_OTHERS, MAX_BYTES_PER_KNOWN_WRITER, MAX_BYTES_PER_READ,
-    MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, NodeId, RemoveDevice, RemoveDeviceError,
-    RoundEnd, SyncHint, TakePart, Tunables, VerbError,
+    MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, MAX_WRITERS_TAKEN_FIRST, NodeId, RemoveDevice,
+    RemoveDeviceError, RoundEnd, SyncHint, TakePart, Tunables, VerbError,
 };
 
 /// Every device of an account running the core on one fleet document, each
@@ -2648,8 +2648,9 @@ fn write_full_records(
 /// Has the third device enrol, with the account key, enough devices each
 /// writing a little less than the second to fill a read, so that smallest
 /// first they would come before it every time; waits for the first device to
-/// read past the bytes a read takes. Gives the crowd.
-async fn crowd_out_survivor(net: &FakeNet, fleet: &Fleet) -> Vec<Arc<Device>> {
+/// read past the bytes a read takes; `more` adds that many to the crowd.
+/// Gives the crowd.
+async fn crowd_out_survivor(net: &FakeNet, fleet: &Fleet, more: usize) -> Vec<Arc<Device>> {
     let (a, stolen) = (&fleet.peers[0], &fleet.peers[2]);
     let record = keys_account::fleet::MAX_SEALED_BYTES as u64;
     // The survivor has written a fair amount, as a device holding many
@@ -2661,7 +2662,8 @@ async fn crowd_out_survivor(net: &FakeNet, fleet: &Fleet) -> Vec<Arc<Device>> {
     // enough of them to fill a read: smallest first, they would come
     // before it every time.
     let each = survivor_records - 1;
-    let crowd = usize::try_from(MAX_BYTES_PER_READ / (each as u64 * record)).expect("fits") + 2;
+    let crowd =
+        usize::try_from(MAX_BYTES_PER_READ / (each as u64 * record)).expect("fits") + 2 + more;
     let mut fakes = Vec::new();
     for _ in 0..crowd {
         let fake = fleet.account.device();
@@ -2697,7 +2699,7 @@ async fn crowd_out_survivor(net: &FakeNet, fleet: &Fleet) -> Vec<Arc<Device>> {
 async fn lost_or_stolen_finishes_while_a_stolen_device_crowds_out_a_survivor() {
     let net = FakeNet::default();
     let fleet = Fleet::of(&net, 3).await;
-    let fakes = crowd_out_survivor(&net, &fleet).await;
+    let fakes = crowd_out_survivor(&net, &fleet, 0).await;
     // The flood goes on: the crowd keeps rewriting what it wrote.
     let flooding = {
         let (net, doc) = (net.clone(), fleet.doc);
@@ -2739,7 +2741,7 @@ async fn lost_or_stolen_finishes_while_a_stolen_device_crowds_out_a_survivor() {
 async fn a_verb_that_may_miss_nothing_reads_a_device_crowded_out() {
     let net = FakeNet::default();
     let fleet = Fleet::of(&net, 3).await;
-    crowd_out_survivor(&net, &fleet).await;
+    crowd_out_survivor(&net, &fleet, 0).await;
     let a = &fleet.peers[0];
     let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
     let mut refused = 0;
@@ -2762,6 +2764,44 @@ async fn a_verb_that_may_miss_nothing_reads_a_device_crowded_out() {
         refused > 0,
         "the survivor was crowded out of the first read"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_keeps_its_devices_first_while_a_verb_waits_for_every_device() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    // More enrolled than a read takes first, as well as enough to fill
+    // the read's own bytes.
+    crowd_out_survivor(&net, &fleet, MAX_WRITERS_TAKEN_FIRST).await;
+    let a = &fleet.peers[0];
+    let new_account = replaced(&fleet);
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    let mut refused = 0;
+    let moved = loop {
+        match fleet.lost_or_stolen(0, &[1], &new_account, true).await {
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                refused += 1;
+                // A verb that waits for every device, refused too, between
+                // each ask and the read after it.
+                let request = TakePart {
+                    vault_key: fleet.devices[0].vault_key(),
+                };
+                assert!(matches!(
+                    a.service.take_part(request).await,
+                    Err(VerbError::FleetUnread)
+                ));
+                tokio::time::sleep(SETTLE).await;
+            }
+            result => break result.expect("replaced"),
+        }
+    };
+    assert!(
+        refused > 0,
+        "the survivor was crowded out of the first read"
+    );
+    assert_eq!(moved.epoch, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
