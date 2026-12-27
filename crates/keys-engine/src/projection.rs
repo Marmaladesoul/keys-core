@@ -220,7 +220,7 @@ pub(crate) fn project(
         }
 
         // Per-entry `<CustomData>` (migration 0006). Round-trips
-        // Keys-namespaced extensions like `keys.history_tombstones.v1`
+        // Keys-namespaced extensions like `keys.history_tombstones.v2`
         // that need to survive a reconcile→project→save cycle.
         if let Some(rows) = entry_custom_data.get(&entry_uuid) {
             for (key, value, last_modified_ms) in rows {

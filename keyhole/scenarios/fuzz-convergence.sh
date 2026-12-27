@@ -237,7 +237,7 @@ mutate() { # $1=vault $2=device-prefix (unused since attachment names went share
            if [ -n "$e" ]; then "$KEYHOLE" --at "$AT" set-tags "$v" "$e" "t-$((n % 3)),t-$((n % 5))" >/dev/null; fi ;;
         12) e="$(random_entry "$v")"
            # Delete a history snapshot (the privacy fix, part 2): writes a
-           # keys.history_tombstones.v1 record that the peer's ingest unions +
+           # keys.history_tombstones.v2 record that the peer's ingest unions +
            # prunes against, so the deletion propagates cross-peer even though
            # the live entry stays InSync. The oldest version, when the entry
            # has any; one with no history is left alone.

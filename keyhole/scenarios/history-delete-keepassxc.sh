@@ -38,7 +38,7 @@ xc() { printf '%s\n' "$KEYHOLE_PASSWORD" | keepassxc-cli "$1" -q "${@:2}"; }
 reread() { rm -rf "$1.mirror"; }
 
 has_doc() { "$KEYHOLE" cat-attachment "$1" "$uuid" doc.txt >"$TMP/doc" 2>/dev/null && cmp -s "$TMP/doc" "$TMP/scan"; }
-has_record() { "$KEYHOLE" dump-xml "$1" | grep "keys.history_tombstones.v1" >/dev/null; }
+has_record() { "$KEYHOLE" dump-xml "$1" | grep "keys.history_tombstones.v2" >/dev/null; }
 merge_into() { "$KEYHOLE" ingest-peer "$1" "$2" --owner "$3" >/dev/null; }
 exchange() { merge_into "$A" "$B" device-b; merge_into "$B" "$A" device-a; }
 kdbx_major() { od -An -tx1 -j10 -N2 "$1" | tr -d ' \n'; }

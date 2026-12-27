@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Deleting an old version records a tombstone in the entry's
-# `keys.history_tombstones.v1` list, so the deletion reaches every copy. When
+# `keys.history_tombstones.v2` list, so the deletion reaches every copy. When
 # that list can't be read (damaged, or written by a newer build in a form this
 # one can't parse), the delete is refused with HistoryTombstonesUnreadable, an
 # error a client can explain, and writes nothing: the version stays, and the
@@ -56,7 +56,7 @@ for entry in tree.getroot().findall("./Root//Group/Entry"):
         continue
     custom_data = ET.Element("CustomData")
     item = ET.SubElement(custom_data, "Item")
-    ET.SubElement(item, "Key").text = "keys.history_tombstones.v1"
+    ET.SubElement(item, "Key").text = "keys.history_tombstones.v2"
     ET.SubElement(item, "Value").text = value
     entry.insert(list(entry).index(entry.find("History")), custom_data)
 tree.write(target, encoding="utf-8", xml_declaration=True)

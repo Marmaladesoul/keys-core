@@ -472,9 +472,14 @@ fn group_change_stamps(
 /// A whole-entry save that may turn out to change nothing uses
 /// [`finish_entry_edit`] instead, which captures the same pre-edit
 /// snapshot up front but archives it only when the content changed.
-fn push_history_snapshot(tx: &Transaction<'_>, uuid: Uuid) -> Result<(), EngineError> {
+fn push_history_snapshot(
+    tx: &Transaction<'_>,
+    uuid: Uuid,
+    protector: &dyn FieldProtector,
+    now: i64,
+) -> Result<(), EngineError> {
     let snap = build_live_snapshot(tx, &uuid.to_string())?;
-    archive_snapshot(tx, uuid, &snap)
+    archive_snapshot(tx, uuid, &snap, protector, now)
 }
 
 /// Append `snap` to `uuid`'s `entry_history` at the next dense
@@ -483,6 +488,8 @@ fn archive_snapshot(
     tx: &Transaction<'_>,
     uuid: Uuid,
     snap: &HistorySnapshotIo,
+    protector: &dyn FieldProtector,
+    now: i64,
 ) -> Result<(), EngineError> {
     let uuid_str = uuid.to_string();
     let json =
@@ -501,22 +508,25 @@ fn archive_snapshot(
          VALUES (?1, ?2, ?3)",
         params![uuid_str, next_idx, json],
     )?;
-    prune_history(tx, uuid)?;
-    Ok(())
+    prune_history(tx, uuid, protector, now)
 }
 
 /// Prune `entry_history` for `uuid` to honour `meta.history_max_items`
 /// and `meta.history_max_size`, evicting the oldest snapshots first.
 ///
-/// The trim is local: it writes no history tombstone. Tombstones are
-/// grow-only and every copy applies them whatever its own cap, so a
-/// tombstone here would turn this copy's cap into a deletion on every
-/// copy. The caps converge on the more generous one at the next merge
-/// with another copy, whose trim to the merged cap is the one that
-/// tombstones (see `ingest::fold_entry_history_into_mirror`).
+/// Notes each version it drops on the entry's tombstone list, as trimmed.
+/// No other copy drops a version for that; the note only lets a later merge
+/// see that this entry went through it, and so that a copy still on it is
+/// behind and not in conflict. Naming a version takes its plaintext, so a
+/// trim that drops something needs the session key from `protector`.
 ///
 /// Re-packs `history_index` into a dense `0..N` afterwards.
-fn prune_history(tx: &Transaction<'_>, uuid: Uuid) -> Result<(), EngineError> {
+fn prune_history(
+    tx: &Transaction<'_>,
+    uuid: Uuid,
+    protector: &dyn FieldProtector,
+    now: i64,
+) -> Result<(), EngineError> {
     /// Large offset used by the dense `0..N` re-pack to avoid
     /// transient PK collisions while shifting indices.
     const SHIFT: i64 = 1_000_000_000;
@@ -589,6 +599,7 @@ fn prune_history(tx: &Transaction<'_>, uuid: Uuid) -> Result<(), EngineError> {
     if to_delete.is_empty() {
         return Ok(());
     }
+    crate::history_version::note_trimmed(tx, uuid, &to_delete, protector, now)?;
     for idx in &to_delete {
         tx.execute(
             "DELETE FROM entry_history WHERE entry_uuid = ?1 AND history_index = ?2",
@@ -1083,7 +1094,8 @@ pub(crate) fn update_entry(
         )?;
     }
 
-    let (changed, _revision) = finish_entry_edit(tx, uuid, &start, &session, fingerprint_key, now)?;
+    let (changed, _revision) =
+        finish_entry_edit(tx, uuid, &start, protector, &session, fingerprint_key, now)?;
     Ok(changed)
 }
 
@@ -1153,7 +1165,8 @@ pub(crate) fn save_entry(
     write_entry_save_fields(&tx, fingerprint_key, &session, &uuid_str, &save)?;
 
     // ── Archive + stamp (or roll back a no-op) ──
-    let (changed, _revision) = finish_entry_edit(tx, uuid, &start, &session, fingerprint_key, now)?;
+    let (changed, _revision) =
+        finish_entry_edit(tx, uuid, &start, protector, &session, fingerprint_key, now)?;
     Ok(changed)
 }
 
@@ -1323,7 +1336,7 @@ pub(crate) fn save_entry_with_attachments(
 
     // ── Archive + stamp (or roll back a no-op) ── returns the revision of
     // the state this call saved, computed in the transaction.
-    finish_entry_edit(tx, uuid, &start, &session, fingerprint_key, now)
+    finish_entry_edit(tx, uuid, &start, protector, &session, fingerprint_key, now)
 }
 
 /// Refuse attachment edits that contradict themselves: a name repeated in
@@ -1503,6 +1516,7 @@ fn finish_entry_edit(
     tx: Transaction<'_>,
     uuid: Uuid,
     start: &EditStart,
+    protector: &dyn FieldProtector,
     session: &SessionKey,
     fingerprint_key: &[u8; 32],
     now: i64,
@@ -1514,7 +1528,7 @@ fn finish_entry_edit(
         tx.rollback()?;
         return Ok((false, revision));
     }
-    archive_snapshot(&tx, uuid, &start.snapshot)?;
+    archive_snapshot(&tx, uuid, &start.snapshot, protector, now)?;
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
     Ok((true, revision))
@@ -1825,6 +1839,7 @@ fn recompute_has_totp(tx: &Transaction<'_>, uuid: &str) -> Result<(), EngineErro
 /// match.
 pub(crate) fn clear_entry_custom_icon(
     conn: &mut Connection,
+    protector: &dyn FieldProtector,
     uuid: Uuid,
     now: i64,
 ) -> Result<(), EngineError> {
@@ -1833,7 +1848,7 @@ pub(crate) fn clear_entry_custom_icon(
     if !entry_exists(&tx, &uuid_str)? {
         return Err(EngineError::NotFound { entity: "entry" });
     }
-    push_history_snapshot(&tx, uuid)?;
+    push_history_snapshot(&tx, uuid, protector, now)?;
     tx.execute(
         "UPDATE entry SET icon_custom_uuid = NULL WHERE uuid = ?1",
         params![uuid_str],
@@ -2357,7 +2372,7 @@ pub(crate) fn set_protected_field(
     if !entry_exists(&tx, &uuid_str)? {
         return Err(EngineError::NotFound { entity: "entry" });
     }
-    push_history_snapshot(&tx, uuid)?;
+    push_history_snapshot(&tx, uuid, protector, now)?;
     write_custom_field(
         &tx,
         &uuid_str,
@@ -2386,6 +2401,7 @@ pub(crate) fn set_protected_field(
 
 pub(crate) fn set_non_protected_custom_field(
     conn: &mut Connection,
+    protector: &dyn FieldProtector,
     uuid: Uuid,
     field_name: &str,
     value: &str,
@@ -2397,7 +2413,7 @@ pub(crate) fn set_non_protected_custom_field(
     if !entry_exists(&tx, &uuid_str)? {
         return Err(EngineError::NotFound { entity: "entry" });
     }
-    push_history_snapshot(&tx, uuid)?;
+    push_history_snapshot(&tx, uuid, protector, now)?;
     write_custom_field(&tx, &uuid_str, field_name, StoredFieldValue::Plain(value))?;
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
@@ -2406,6 +2422,7 @@ pub(crate) fn set_non_protected_custom_field(
 
 pub(crate) fn remove_custom_field(
     conn: &mut Connection,
+    protector: &dyn FieldProtector,
     uuid: Uuid,
     field_name: &str,
     now: i64,
@@ -2424,7 +2441,7 @@ pub(crate) fn remove_custom_field(
             entity: "custom_field",
         });
     }
-    push_history_snapshot(&tx, uuid)?;
+    push_history_snapshot(&tx, uuid, protector, now)?;
     tx.execute(
         "DELETE FROM entry_protected WHERE entry_uuid = ?1 AND field_name = ?2",
         params![uuid_str, field_name],
@@ -2441,6 +2458,7 @@ pub(crate) fn remove_custom_field(
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn set_tags(
     conn: &mut Connection,
+    protector: &dyn FieldProtector,
     uuid: Uuid,
     tags: Vec<String>,
     now: i64,
@@ -2473,7 +2491,7 @@ pub(crate) fn set_tags(
     normalised_new.dedup();
     let changed = current != normalised_new;
     if changed {
-        push_history_snapshot(&tx, uuid)?;
+        push_history_snapshot(&tx, uuid, protector, now)?;
     }
     tx.execute(
         "DELETE FROM entry_tag WHERE entry_uuid = ?1",
@@ -2503,7 +2521,7 @@ pub(crate) fn delete_history_versions(
     uuid: Uuid,
     projected_at_seq: i64,
     indices: &[u32],
-    tombstones: &[CustomDataItem],
+    tombstones: Option<&CustomDataItem>,
 ) -> Result<(), EngineError> {
     let uuid_str = uuid.to_string();
     // IMMEDIATE so the re-check below runs under the write lock (see the note).
@@ -2518,18 +2536,7 @@ pub(crate) fn delete_history_versions(
     if crate::save::mirror_moved_since(&tx, projected_at_seq)? {
         return Err(EngineError::MirrorChangedMeanwhile);
     }
-    for item in tombstones {
-        tx.execute(
-            "INSERT OR REPLACE INTO entry_custom_data \
-             (entry_uuid, key, value, last_modified_at) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                uuid_str,
-                item.key,
-                item.value,
-                item.last_modified.map(|d| d.timestamp_millis()),
-            ],
-        )?;
-    }
+    crate::ingest::write_entry_tombstone_custom_data(&tx, &uuid_str, tombstones)?;
     // Newest first, so the indices still to go don't move.
     for index in indices.iter().rev() {
         tx.execute(
@@ -2611,7 +2618,6 @@ pub(crate) fn restore_entry_from_history(
     uuid: Uuid,
     projected_at_seq: i64,
     history_index: u32,
-    history_max_items: i32,
     now: i64,
 ) -> Result<(), EngineError> {
     let uuid_str = uuid.to_string();
@@ -2652,8 +2658,6 @@ pub(crate) fn restore_entry_from_history(
 
     // ── 2. Capture pre-restore live state as a new snapshot ──────────
     let pre_restore = build_live_snapshot(&tx, &uuid_str)?;
-    let pre_restore_json = serde_json::to_string(&pre_restore)
-        .map_err(|e| EngineError::Reveal(RevealError::Json(e)))?;
 
     // ── 3. Unwrap snapshot password to recompute derived columns ─────
     let wrapped_pw_bytes =
@@ -2798,62 +2802,8 @@ pub(crate) fn restore_entry_from_history(
     // ── 9. Recompute has_totp from the freshly restored state ────────
     recompute_has_totp(&tx, &uuid_str)?;
 
-    // ── 10. Append pre-restore snapshot at the tail ──────────────────
-    let max_idx: Option<i64> = tx
-        .query_row(
-            "SELECT MAX(history_index) FROM entry_history WHERE entry_uuid = ?1",
-            params![uuid_str],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let next_idx = max_idx.map_or(0, |i| i + 1);
-    tx.execute(
-        "INSERT INTO entry_history (entry_uuid, history_index, snapshot_json) \
-         VALUES (?1, ?2, ?3)",
-        params![uuid_str, next_idx, pre_restore_json],
-    )?;
-
-    // ── 11. Trim oldest snapshots if history_max_items is exceeded ───
-    // Matches the item-count budget pass in
-    // `keepass_core::truncate_history`. Size budget is intentionally
-    // left to the next save/round-trip — modelling serialised XML
-    // bytes from inside the engine duplicates keepass-core's logic
-    // and is brittle in the face of format changes.
-    if history_max_items >= 0 {
-        let cap = i64::from(history_max_items);
-        let count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM entry_history WHERE entry_uuid = ?1",
-            params![uuid_str],
-            |r| r.get(0),
-        )?;
-        if count > cap {
-            let to_drop = count - cap;
-            // A local trim, like `prune_history`'s: no history tombstone.
-            // Drop the `to_drop` rows with the lowest history_index,
-            // then renumber survivors to a dense `0..N`.
-            tx.execute(
-                "DELETE FROM entry_history \
-                 WHERE rowid IN ( \
-                    SELECT rowid FROM entry_history \
-                    WHERE entry_uuid = ?1 \
-                    ORDER BY history_index ASC \
-                    LIMIT ?2 \
-                 )",
-                params![uuid_str, to_drop],
-            )?;
-            // Re-pack remaining indices. Single pass: shift every
-            // surviving row's index down by `to_drop`. Safe even when
-            // the shift produces a transient PK collision because the
-            // shift order is monotonic (smallest index moves to 0).
-            tx.execute(
-                "UPDATE entry_history \
-                 SET history_index = history_index - ?2 \
-                 WHERE entry_uuid = ?1",
-                params![uuid_str, to_drop],
-            )?;
-        }
-    }
+    // ── 10. Archive the pre-restore state, trimming like any edit ────
+    archive_snapshot(&tx, uuid, &pre_restore, protector, now)?;
 
     tx.commit()?;
     Ok(())
@@ -3029,15 +2979,16 @@ fn build_live_snapshot(
             .collect()
     };
 
-    // Per-entry CustomData rows (migration 0006). Captured so the
-    // pushed snapshot can carry `keys.field_conflict.v1` markers and
-    // other Keys-namespaced metadata round-trip through the history.
+    // Per-entry CustomData rows (migration 0006), so they round-trip
+    // through the history. Not the tombstone list: that is about the entry,
+    // and a copy in every old version would store it many times over.
     let custom_data: Vec<HistoryCustomDataItemIo> = {
         let mut stmt = tx.prepare(
             "SELECT key, value, last_modified_at FROM entry_custom_data \
-             WHERE entry_uuid = ?1 ORDER BY key ASC",
+             WHERE entry_uuid = ?1 AND key <> ?2 ORDER BY key ASC",
         )?;
-        let rows = stmt.query_map(params![uuid_str], |r| {
+        let key = keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY;
+        let rows = stmt.query_map(params![uuid_str, key], |r| {
             Ok(HistoryCustomDataItemIo {
                 key: r.get(0)?,
                 value: r.get(1)?,
@@ -3090,6 +3041,7 @@ fn build_live_snapshot(
 /// too much for a file that holds `limit` bytes; see [`ensure_room_for`].
 pub(crate) fn set_attachment(
     conn: &mut Connection,
+    protector: &dyn FieldProtector,
     uuid: Uuid,
     name: &str,
     bytes: &[u8],
@@ -3102,7 +3054,7 @@ pub(crate) fn set_attachment(
         return Err(EngineError::NotFound { entity: "entry" });
     }
     ensure_room_for(&tx, &[bytes], limit)?;
-    push_history_snapshot(&tx, uuid)?;
+    push_history_snapshot(&tx, uuid, protector, now)?;
     apply_attachment_put(&tx, &uuid_str, name, bytes)?;
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
@@ -3111,6 +3063,7 @@ pub(crate) fn set_attachment(
 
 pub(crate) fn remove_attachment(
     conn: &mut Connection,
+    protector: &dyn FieldProtector,
     uuid: Uuid,
     name: &str,
     now: i64,
@@ -3120,7 +3073,7 @@ pub(crate) fn remove_attachment(
     if !entry_exists(&tx, &uuid_str)? {
         return Err(EngineError::NotFound { entity: "entry" });
     }
-    push_history_snapshot(&tx, uuid)?;
+    push_history_snapshot(&tx, uuid, protector, now)?;
     apply_attachment_remove(&tx, &uuid_str, name)?;
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
@@ -3935,10 +3888,12 @@ mod tests {
         }
     }
 
+    const PROTECTOR: FixedProtector = FixedProtector([7; 32]);
+
     /// A `prune_history` call for the structural tests: parse the entry uuid.
     fn prune(tx: &Transaction<'_>, entry: &str) {
         let uuid = Uuid::parse_str(entry).expect("valid uuid");
-        prune_history(tx, uuid).unwrap();
+        prune_history(tx, uuid, &PROTECTOR, 0).unwrap();
     }
 
     /// Spin up a minimal `SQLite` DB with the engine's schema and a single
@@ -3984,8 +3939,9 @@ mod tests {
         } else {
             "[]"
         };
+        let password = b64_encode(&wrap(&SessionKey::from_bytes(PROTECTOR.0), b"").expect("seal"));
         let json = format!(
-            r#"{{"title":"row-{index}","username":"","url":"","modified_at":{index},"custom_data":{cd}}}"#
+            r#"{{"title":"row-{index}","username":"","url":"","password":"{password}","modified_at":{index},"custom_data":{cd}}}"#
         );
         conn.execute(
             "INSERT INTO entry_history (entry_uuid, history_index, snapshot_json) \
@@ -4191,7 +4147,7 @@ mod tests {
 
         // And the attachment can be removed, by its exact stored name.
         let uuid = Uuid::parse_str(&entry).unwrap();
-        remove_attachment(&mut conn, uuid, bad, 1)
+        remove_attachment(&mut conn, &PROTECTOR, uuid, bad, 1)
             .expect("removing a pre-existing unstorable-named attachment must work");
         let left: i64 = conn
             .query_row(
@@ -4261,7 +4217,7 @@ mod tests {
             Err(EngineError::ReservedFieldName { .. })
         ));
         assert!(matches!(
-            set_non_protected_custom_field(&mut conn, uuid, "Notes", "shadow", 1,),
+            set_non_protected_custom_field(&mut conn, &PROTECTOR, uuid, "Notes", "shadow", 1,),
             Err(EngineError::ReservedFieldName { .. })
         ));
         let save = EntrySave {
@@ -4284,7 +4240,7 @@ mod tests {
         for name in ["A\u{B}B", "Pin\r", "\u{FFFF}"] {
             assert!(
                 matches!(
-                    set_non_protected_custom_field(&mut conn, uuid, name, "v", 1),
+                    set_non_protected_custom_field(&mut conn, &PROTECTOR, uuid, name, "v", 1),
                     Err(EngineError::ReservedFieldName { .. })
                 ),
                 "{name:?}"
@@ -4384,7 +4340,15 @@ mod tests {
         room: usize,
     ) -> Result<(), EngineError> {
         let uuid = Uuid::parse_str(entry).expect("valid uuid");
-        set_attachment(conn, uuid, name, bytes, 1, limit_with_room(room))
+        set_attachment(
+            conn,
+            &PROTECTOR,
+            uuid,
+            name,
+            bytes,
+            1,
+            limit_with_room(room),
+        )
     }
 
     /// Assert `result` is the refusal of a vault whose attachments come to
@@ -4424,8 +4388,8 @@ mod tests {
 
         // Off the entry, but the versions before still hold both.
         let uuid = Uuid::parse_str(&entry).unwrap();
-        remove_attachment(&mut conn, uuid, "a", 2).expect("remove");
-        remove_attachment(&mut conn, uuid, "b", 3).expect("remove");
+        remove_attachment(&mut conn, &PROTECTOR, uuid, "a", 2).expect("remove");
+        remove_attachment(&mut conn, &PROTECTOR, uuid, "b", 3).expect("remove");
         assert_refused(attach(&mut conn, &entry, "c", b"x", ROOM), 11, ROOM);
 
         // With those versions gone no save writes the bytes, though the pool

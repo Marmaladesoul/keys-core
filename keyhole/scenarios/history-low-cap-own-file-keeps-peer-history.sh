@@ -3,11 +3,8 @@
 # A copy's merge with its OWN vault file must not turn its own history cap into
 # deletions on other copies. The disk reconcile merges the mirror with the file
 # under the converged (more generous) cap, but both sides are this copy, so that
-# cap is still this copy's own. If the trim there tombstoned what it dropped, a
-# copy that lowered its cap and then reconciled a change another client made to
-# its file would delete those old versions on every copy. Only a merge with
-# ANOTHER copy, at the merged cap, may write a history tombstone; this copy's
-# trim against its own file is local.
+# cap is still this copy's own. What the trim there drops is noted as trimmed,
+# and no other copy drops a version for that.
 #
 # What we assert, across a fresh disk read: A lowers its cap to 1, another
 # client (keepassxc-cli) adds an entry to A's file, and A reconciles with the

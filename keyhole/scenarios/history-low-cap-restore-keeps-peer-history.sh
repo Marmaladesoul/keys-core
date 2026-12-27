@@ -2,13 +2,9 @@
 #
 # Restoring an old version on a copy that holds a low history cap must not
 # delete history on the other copies. The restore appends the version it
-# replaces to history and trims the result to the copy's OWN cap, like an edit.
-# History tombstones are grow-only and every copy applies them whatever its own
-# cap, so if that trim tombstoned what it dropped, one copy's low cap would
-# delete those old versions everywhere. The caps converge on the more generous
-# one; only the trim in a merge with another copy, at that merged cap, may write
-# a tombstone (see history-low-cap-edit-keeps-peer-history.sh, which also pins
-# that that trim still does).
+# replaces to history and trims the result to the copy's OWN cap, like an edit,
+# and like an edit's (see history-low-cap-edit-keeps-peer-history.sh) that trim
+# deletes nothing anywhere else.
 #
 # What we assert, across a fresh disk read: A (cap 1) restores v0; after A and
 # B (cap 10) sync both ways, B still holds every old version, and A gets them

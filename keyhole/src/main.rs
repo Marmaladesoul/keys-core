@@ -863,10 +863,9 @@ enum Command {
     /// Set the vault-wide history retention cap (`<HistoryMaxItems>`), then
     /// persist. A negative value means unlimited (the upstream convention). When a
     /// subsequent edit pushes an entry's history past this cap the oldest
-    /// snapshots are trimmed locally, with no history tombstone: the caps
-    /// converge on the more generous one, so only the trim in a merge with
-    /// another copy, at the merged cap, leaves a `quota_trim` tombstone.
-    /// This verb arms both trims for a scenario.
+    /// snapshots are trimmed, and noted as trimmed, which drops them from no
+    /// other copy: the caps converge on the more generous one, and each copy
+    /// trims to that itself. This verb arms the trims for a scenario.
     SetHistoryMax {
         /// Path to the .kdbx vault.
         vault: PathBuf,
