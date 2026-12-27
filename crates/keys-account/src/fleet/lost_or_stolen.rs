@@ -23,9 +23,9 @@
 //!    epoch above anything the old identity key signed for it.
 //! 3. **The old document gets**, for each remaining device, the new fleet
 //!    key and ticket sealed to it, then the recovery-signed replacement
-//!    ([`AccountReplacement`]) naming the remaining devices, then the old
-//!    identity key's tombstone of each device it removes, last, so a
-//!    partial write can be run again. A recovery-signed replacement
+//!    ([`AccountReplacement`]) naming the remaining devices, last, so a
+//!    partial write can be run again. Every device enrolled there that it
+//!    doesn't name reads there as removed. A recovery-signed replacement
 //!    outranks any other, and a device it names follows it even if the old
 //!    identity key tombstoned it; one the old identity key signed outranks
 //!    any plain successor, but the lost device can race it with one of its
@@ -167,6 +167,14 @@ pub fn plan_lost_or_stolen(
         .map(|d| d.enrolment.device_id())
         .filter(|device| !remains(device))
         .collect();
+    // Once a replacement is in the document (this one's own, from a run that
+    // stopped part way, or one this outranks), the read no longer has what
+    // the devices it leaves out hold, as if it had missed their entries.
+    let read = if old.replacing.is_some() {
+        ReadCompleteness::MissedEntries
+    } else {
+        read
+    };
     let (rekeyed_ids, written_off) = check_vaults(
         old,
         &removed,
@@ -205,8 +213,8 @@ pub fn plan_lost_or_stolen(
     let successor = replacement.successor();
 
     // The old document: the new key and ticket for each remaining device,
-    // this one included, then the replacement, then the old identity key's
-    // tombstones of the devices it removes, last.
+    // this one included, then the replacement, last, which removes every
+    // device it doesn't name.
     let mut old_doc = remaining
         .iter()
         .map(|member| {
@@ -224,9 +232,6 @@ pub fn plan_lost_or_stolen(
     old_doc.push(FleetRecord::AccountReplacement(Box::new(
         replacement.clone(),
     )));
-    for device in &removed {
-        old_doc.push(FleetRecord::Tombstone(Tombstone::sign(by.account, device)));
-    }
 
     let new_doc = new_document(
         old,

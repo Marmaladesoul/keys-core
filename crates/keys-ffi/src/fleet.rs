@@ -773,7 +773,8 @@ pub struct FleetReadResult {
     /// The account's keys replaced from this document (Lost or Stolen), if
     /// they have been: the highest, the recovery key's above the old
     /// identity key's. Under the recovery key a device it names follows it
-    /// even if [`Self::removed`] lists it; one it doesn't name was removed.
+    /// even if [`Self::removed`] lists it; one it doesn't name was removed,
+    /// and is listed there if it is enrolled.
     pub replacement: Option<FleetReplacement>,
     /// This read, for removing a device and following the account on.
     pub succession: Arc<FleetSuccession>,

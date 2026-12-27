@@ -882,7 +882,8 @@ pub struct FleetView {
     pub account_records: Vec<FleetRecord>,
     /// Current devices, in ascending order of device id.
     pub devices: Vec<FleetDevice>,
-    /// Removed devices' ids, ascending.
+    /// Removed devices' ids, ascending: those with a tombstone, and, with
+    /// [`Self::replacing`], every device enrolled here that it doesn't name.
     pub removed: Vec<DeviceId>,
     /// Vaults with an epoch, in ascending order of vault id.
     pub vaults: Vec<FleetVault>,
@@ -1296,10 +1297,16 @@ fn settle(
     refused: &mut Vec<Refusal>,
 ) -> Settled {
     loop {
+        // Removed: whoever has a tombstone, and, once the account's keys are
+        // replaced from here, every device enrolled that the replacement
+        // doesn't name.
+        let replacing = replacing(&opened, doc_id);
         let removed: BTreeSet<DeviceId> = opened
             .iter()
             .filter_map(|o| match &o.record {
                 FleetRecord::Tombstone(tombstone) => Some(tombstone.device_id()),
+                FleetRecord::Enrolment(enrolment) => Some(enrolment.device_id())
+                    .filter(|device| replacing.as_ref().is_some_and(|r| !r.names(device))),
                 _ => None,
             })
             .collect();
@@ -1336,7 +1343,6 @@ fn settle(
 
         // Every enrolment that doesn't clash, a removed device's included.
         let enrolled = least_enrolments(&opened, &clashing);
-        let replacing = replacing(&opened, doc_id);
 
         // Which opened entries count.
         let mut counting = Vec::new();

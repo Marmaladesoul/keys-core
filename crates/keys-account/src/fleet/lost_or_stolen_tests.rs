@@ -500,15 +500,8 @@ fn lost_or_stolen_stopped_part_way_runs_again() {
     let replaced = w.account.replaced().expect("rng");
     let mut old = w.before();
     let plan = w.plan_lost(&old, &replaced).expect("plans");
-    // Everything but the tombstones written.
-    let tombstones = plan
-        .old_doc
-        .iter()
-        .filter(|r| matches!(r, FleetRecord::Tombstone(_)))
-        .count();
-    assert_eq!(tombstones, 1);
-    let written = plan.old_doc.len() - tombstones;
-    old.extend(plan.old_doc[..written].iter().map(|r| w.old(&w.alice, r)));
+    // The old document written, and nothing of the new one.
+    old.extend(plan.old_doc.iter().map(|r| w.old(&w.alice, r)));
     let again = w.plan_lost(&old, &replaced).expect("plans again");
     assert_eq!(again.epoch, plan.epoch);
     assert!(again.replacement.is_same_as(&plan.replacement));
@@ -921,6 +914,70 @@ fn a_replacement_at_another_epoch_is_refused() {
     for epoch in [REPLACEMENT_EPOCH + 1, u64::MAX] {
         assert_eq!(at(epoch).unwrap_err(), RecordError::Malformed);
     }
+}
+
+/// The replacement alone removes every device it doesn't name: nothing else
+/// is written of them, and a device enrolled later under the old key is
+/// removed as it appears.
+#[test]
+fn a_replacement_removes_every_device_it_doesnt_name() {
+    let w = World::new();
+    for recovery in [Some(&w.recovery), None] {
+        let replaced = w.account.replaced().expect("rng");
+        let plan = w
+            .plan_lost_with(&w.before(), &replaced, recovery)
+            .expect("plans");
+        assert!(
+            !plan
+                .old_doc
+                .iter()
+                .any(|r| matches!(r, FleetRecord::Tombstone(_)))
+        );
+        let (mut old, _) = w.lost_with(w.before(), &replaced, recovery);
+        let view = w.read_old(&old).view;
+        assert_eq!(view.removed, [w.carol.id()]);
+        assert_eq!(view.devices.len(), 2);
+
+        let late = Device::new(&w.account);
+        old.push(w.old(&w.carol, &FleetRecord::Enrolment(late.enrolment.clone())));
+        let read = w.read_old(&old);
+        assert!(read.view.is_removed(&late.id()));
+        assert_eq!(read.view.devices.len(), 2);
+        w.follow(&old, &w.bob, &replaced);
+    }
+}
+
+/// Planned again once its replacement is in the document, a run can't read
+/// what the removed device held, so any vault it isn't told of refuses it,
+/// rather than going over with a keyfile that device may have.
+#[test]
+fn a_run_planned_again_must_name_every_vault() {
+    const BOBS: VaultId = [0x62; 16];
+    const BOBS_DOC: [u8; 32] = [0x63; 32];
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let bobs = sign_epoch(&w.account, &BOBS, &BOBS_DOC, 1, &OLD_KEYFILE_KEY, &[]);
+    let mut before = w.before();
+    before.push(w.old(&w.bob, &FleetRecord::VaultEpoch(bobs.clone())));
+    let plan = |old: &[FleetEntry]| {
+        plan_lost_or_stolen(
+            &w.read_old(old).view,
+            &w.remover(),
+            &w.new_account(&replaced),
+            &[w.bob.id()],
+            &w.new_fleet(),
+            &[w.rekeyed_shared(), w.rekeyed_mine()],
+            &[],
+            ReadCompleteness::Whole,
+            write_access,
+        )
+    };
+    let first = plan(&before).expect("nobody may hold it");
+    before.extend(first.old_doc.iter().map(|r| w.old(&w.alice, r)));
+    assert_eq!(
+        plan(&before).unwrap_err(),
+        RemovalRefused::VaultsNotRekeyed(vec![BOBS])
+    );
 }
 
 /// A replacement counts only in the document it leaves: copied into the one

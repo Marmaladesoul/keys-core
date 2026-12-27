@@ -14,9 +14,10 @@
 //! into the old one ([`FleetRemovalPlan`]), then puts the new fleet key,
 //! document and epoch in place of the old and carries its own word over
 //! like any remaining device. It writes nothing more to the old document.
-//! If it stops before the old document's last entry (the tombstone) is
-//! written, it plans again from a fresh read with what it kept, and writes
-//! both again; once the tombstone is in, the removal is done.
+//! If it stops before the old document's last entry (the tombstone, or for
+//! Lost or Stolen the replacement) is written, it plans again from a fresh
+//! read with what it kept, and writes both again; once that is in, the
+//! removal is done.
 //!
 //! **Following.** A device whose read of its fleet document names a
 //! successor ([`FleetReadResult::successor_epoch`]) opens it
@@ -1071,8 +1072,8 @@ impl FleetLostOrStolenPlan {
     }
 
     /// The old document's entries (each remaining device's key and ticket,
-    /// this one's included, then the recovery-signed replacement, then the
-    /// old identity key's tombstone of each device removed), sealed under
+    /// this one's included, then the replacement, which removes every device
+    /// it doesn't name), sealed under
     /// the key the old document was read with: write them, in order, once
     /// the new document's are. Nothing is written to the old document after.
     ///

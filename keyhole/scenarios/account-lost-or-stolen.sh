@@ -12,8 +12,8 @@
 # key, re-keys every vault Carol may hold and every vault she holds herself
 # (`shared` and `mine`), and moves the account to a new fleet document under
 # the new identity key. Into the old document she writes the new fleet key
-# and ticket for Bob, Dave and herself, the replacement the recovery key
-# signed, and the old identity key's tombstone of Carol. Bob follows
+# and ticket for Bob, Dave and herself, and the replacement the recovery key
+# signed, which removes Carol by not naming her. Bob follows
 # unlocked and takes the new account keys up at once; Dave follows locked,
 # reads the new document as the new identity's, and takes the keys up once
 # he unlocks. Carol reads that she was removed, that the replacement doesn't
