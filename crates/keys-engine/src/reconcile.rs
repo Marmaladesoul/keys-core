@@ -394,16 +394,19 @@ fn same_parked_value(a: &keepass_core::model::Entry, b: &keepass_core::model::En
 
 /// The conflict in `shown`, which a resolver showed, on the mirror as it now
 /// is: what a choice made there is applied to once something else has moved the
-/// mirror. `None` if the choice may no longer answer it: the entry, or the
+/// mirror, or a row it answers was stored again. `None` if the choice may no longer answer it: the entry, or the
 /// version held against it, is gone or has changed ([`same_shown_entry`]). With
 /// both as they were, the merge asks what it asked before.
 ///
 /// The version held is compared as rebuilt, not as stored: a sync parks it
-/// again, sealed afresh, though the owner still has the same one. So the rows
-/// the choice answers are read again too.
+/// again, sealed afresh, though the owner still has the same one, or has it
+/// with a later date from a peer that made the same edit ([`same_parked_value`]).
+/// So the rows the choice answers are read again too. The merge still goes by
+/// the date shown: it takes what it doesn't ask about, such as the expiry, from
+/// the side edited last.
 pub(crate) fn conflict_as_shown(
     engine: &Engine,
-    shown: PendingConflictContext,
+    shown: &PendingConflictContext,
 ) -> Result<Option<PendingConflictContext>, EngineError> {
     let surfaced = &shown.remote_rows[0];
     let uuid = surfaced.entry_uuid;
@@ -415,16 +418,25 @@ pub(crate) fn conflict_as_shown(
         .field_protector_arc()
         .acquire_session_key()
         .map_err(|e| EngineError::Serialise(format!("acquire session key: {e}")))?;
-    let remote_vault = theirs_vault(engine, &local.vault, &session_key, &row)?;
-    if !same_shown_entry(uuid, &shown.local_vault, &local.vault)?
-        || !same_shown_entry(uuid, &shown.remote_vault, &remote_vault)?
+    let mut remote_vault = theirs_vault(engine, &local.vault, &session_key, &row)?;
+    if !same_shown_entry(uuid, &shown.local_vault, &local.vault, same_entry)?
+        || !same_shown_entry(uuid, &shown.remote_vault, &remote_vault, same_parked_value)?
     {
         return Ok(None);
+    }
+    let id = keepass_core::model::EntryId(uuid);
+    if let (Some(before), Some(now)) = (
+        find_entry(&shown.remote_vault.root, id),
+        find_entry(&remote_vault.root, id),
+    ) {
+        let mut as_dated = now.clone();
+        as_dated.times.last_modification_time = before.times.last_modification_time;
+        swap_entry_in_tree(&mut remote_vault.root, as_dated);
     }
     let outcome = keepass_merge::merge(&local.vault, &remote_vault)
         .map_err(|e| EngineError::Serialise(format!("merge: {e}")))?;
     Ok(Some(PendingConflictContext {
-        payload: shown.payload,
+        payload: shown.payload.clone(),
         outcome,
         projected_at_seq: local.at_seq,
         local_vault: local.vault,
@@ -434,7 +446,7 @@ pub(crate) fn conflict_as_shown(
 }
 
 /// Whether two vaults both have the entry `uuid`, and it is the same in each:
-/// equal in everything ([`same_entry`]), its history included, but for when it
+/// equal by `same`, its history included, but for when it
 /// was last opened and how often, which another app can change by showing it.
 /// Attachments are compared by their bytes, as a change elsewhere in the vault
 /// can renumber them.
@@ -442,6 +454,7 @@ fn same_shown_entry(
     uuid: uuid::Uuid,
     before: &keepass_core::model::Vault,
     now: &keepass_core::model::Vault,
+    same: fn(&keepass_core::model::Entry, &keepass_core::model::Entry) -> bool,
 ) -> Result<bool, EngineError> {
     let mut pool = Vec::new();
     let mut in_one_pool = |vault: &keepass_core::model::Vault| {
@@ -458,7 +471,7 @@ fn same_shown_entry(
         Ok::<_, EngineError>(Some(entry))
     };
     Ok(match (in_one_pool(before)?, in_one_pool(now)?) {
-        (Some(before), Some(now)) => same_entry(&before, &now),
+        (Some(before), Some(now)) => same(&before, &now),
         _ => false,
     })
 }
