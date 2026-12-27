@@ -119,15 +119,12 @@ out() { OUT="$(cat "$WORK/$1-$2.out")"; }
 
 # moved_on <prefix> [<device>]: the last output is <device>'s read of the
 # new document (its lines starting <prefix>, by default the device's name),
-# made as the new identity's: Alice current, Carol removed (the enrolment
-# Alice copies over is refused as removed),
-# `shared` and `mine` re-keyed.
+# made as the new identity's: Alice current, nothing of Carol, `shared` and
+# `mine` re-keyed.
 moved_on() {
     local who="$1" device="${2:-$1}"
     expect "$who: fleet epoch=1 successor=none"
     expect "$who: device alice self=$([ "$device" = alice ] && echo yes || echo no)"
-    expect "$who: removed carol"
-    expect "$who: refused author=alice reason=removed"
     expect_line_re "^$who: vault shared epoch=2 members="
     expect_line_re "^$who: vault mine epoch=2 members="
     refute_re "^$who: device carol"

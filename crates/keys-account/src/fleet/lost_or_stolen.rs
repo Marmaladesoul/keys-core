@@ -31,10 +31,8 @@
 //!    any plain successor, but the lost device can race it with one of its
 //!    own, and only the recovery code then outranks that.
 //! 4. **The new document is the new identity key's**: the successor that
-//!    names it, every enrolment the old document holds that doesn't clash
-//!    with another (the removed devices' among them) and the remover's, a
-//!    tombstone of every device not remaining,
-//!    the vaults' epochs, carried members and the People's pins and
+//!    names it, the remaining devices' enrolments and nothing of any other
+//!    device, the vaults' epochs, carried members and the People's pins and
 //!    retirements signed again, the re-keyed vaults, the vaults' remaining
 //!    holders, the new account keys sealed to each remaining device
 //!    ([`SealedAccountKeys`]), and what any device may set.
@@ -55,7 +53,7 @@ use std::collections::BTreeSet;
 use keys_pairing::AccountKeys;
 
 use super::read::FleetView;
-use super::record::{DeviceId, FleetRecord, Tombstone, VaultId};
+use super::record::{DeviceId, FleetRecord, VaultId};
 use super::removal::{
     Counted, NewFleet, ReadCompleteness, RekeyedVault, RemovalRefused, Remover, ahead_of_index,
     carry_members, check_new_document, check_vaults, rekey, settable,
@@ -316,9 +314,8 @@ fn signer<'a>(
 }
 
 /// The new document's records: the successor `successor` that names it,
-/// every enrolment (but those clashing with another) and a tombstone of
-/// each device not remaining, the account's other records signed again by
-/// `new_keys` (but the epochs being replaced, and carried members the
+/// the enrolment of each of `remaining`, the account's other records, all
+/// signed again by `new_keys` (but the epochs being replaced, and carried members the
 /// remaining holders replace), the re-keyed vaults, the remaining holders,
 /// the new account keys sealed to each of `remaining`, then what any
 /// device may set.
@@ -335,26 +332,14 @@ fn new_document(
     written_off: &BTreeSet<VaultId>,
     write_access: &impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<Vec<FleetRecord>, RemovalRefused> {
-    let by_id = by.enrolment.device_id();
     let survivor_ids: BTreeSet<DeviceId> = remaining.iter().map(|e| e.device_id()).collect();
     let remains = |device: &DeviceId| survivor_ids.contains(device);
     let mut new_doc = vec![FleetRecord::FleetSuccessor(successor.clone())];
-    let not_remaining: BTreeSet<DeviceId> = old
-        .enrolled
+    // Nothing of a device that doesn't remain, whoever enrolled it: under
+    // the new identity key it was never one of the account's.
+    let account_records = remaining
         .iter()
-        .map(DeviceEnrolment::device_id)
-        .chain(old.removed.iter().copied())
-        .filter(|device| !remains(device))
-        .collect();
-    // The remover's own enrolment even where the old identity key signed
-    // one clashing with it.
-    let enrolments = old
-        .enrolled
-        .iter()
-        .filter(|enrolment| enrolment.device_id() != by_id)
-        .chain([by.enrolment]);
-    let account_records = enrolments
-        .map(|enrolment| FleetRecord::Enrolment(enrolment.clone()))
+        .map(|enrolment| FleetRecord::Enrolment((*enrolment).clone()))
         .chain(
             old.account_records
                 .iter()
@@ -373,9 +358,6 @@ fn new_document(
         );
     for record in account_records {
         new_doc.extend(record.signed_again(new_keys)?);
-    }
-    for device in &not_remaining {
-        new_doc.push(FleetRecord::Tombstone(Tombstone::sign(new_keys, device)));
     }
     for vault in rekeyed {
         new_doc.extend(rekey(

@@ -1096,7 +1096,7 @@ async fn lost_or_stolen_moves_the_kept_devices_to_the_new_identity() {
         assert!(waiting_move(c).is_none());
 
         // Named with the new identity, the new document reads as its: two
-        // devices, the third removed, and the new account keys sealed to b.
+        // devices, nothing of the third, and the new account keys sealed to b.
         let b_id = fleet.devices[1].fleet_id();
         for peer in [a, b] {
             peer.service
@@ -1109,7 +1109,8 @@ async fn lost_or_stolen_moves_the_kept_devices_to_the_new_identity() {
                         r.view.doc_id == moved.doc.0
                             && r.view.epoch == Some(1)
                             && r.view.devices.len() == 2
-                            && r.view.is_removed(&fleet.devices[2].fleet_id())
+                            && r.view.enrolled.len() == 2
+                            && r.view.removed.is_empty()
                             && r.view.sealed_account_keys.iter().any(|(_, sealed)| {
                                 sealed.member() == b_id && sealed.identity() == new_identity
                             })
