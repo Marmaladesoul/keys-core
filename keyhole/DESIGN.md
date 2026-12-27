@@ -170,6 +170,8 @@ itself.
 
 **Scenario-author rule (pipes):** never pipe into a reader that stops early: `grep -q`, `head`, or an awk rule that `exit`s. Scenarios run under `set -o pipefail` (most under `set -e` too). The reader exits at its first match, and a producer still writing (keyhole, `sed`, a `printf` of more than a pipe buffer) then dies of SIGPIPE (exit 141). `pipefail` reports that as the pipeline failing although the reader found its line, and under `set -e` a `$(…)` assignment ends the scenario silently, with an empty log. How often depends on scheduling, so it shows up as a flake under load. Read the pipe to its end instead: `| grep PATTERN >/dev/null`, `| sed -n 1p`, `| awk 'PATTERN && !seen++ {print $1}'`; or search a here-string or file (`grep -q PATTERN <<<"$out"`), where nothing upstream can be cut off. `run-all.sh` refuses to run while any scenario breaks this.
 
+**Scenario-author rule (CI parts):** CI splits the scenarios across several machines, one at a time on each, balanced by each scenario's time in `scenarios/part-times.txt` (see `run-all.sh`). A new scenario runs whether or not it is listed there (it counts as a slow one until it is), and the required check fails unless every `*.sh` in `scenarios/` ran once and passed. Add a line for a new scenario, or refresh the file from a run's log when the times move, so the parts stay even.
+
 ### The persistence watermark (`persistence-state` / `flush`)
 
 Since engine migration 0012 the mirror also carries the engine-owned

@@ -256,7 +256,10 @@ gate_doc() {
 }
 
 gate_keyhole() {
-    require_command keepassxc-cli "install KeePassXC (the scenarios seed real-world KDBX files with it)"
+    # (Building alone needs no KeePassXC: see run-all.sh for how CI splits
+    # the scenarios across machines.)
+    [ -n "${KEYHOLE_BUILD_ONLY:-}" ] ||
+        require_command keepassxc-cli "install KeePassXC (the scenarios seed real-world KDBX files with it)"
     ./keyhole/scenarios/run-all.sh
 }
 
