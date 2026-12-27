@@ -2582,11 +2582,8 @@ pub(crate) fn delete_history_versions(
 /// * Derived columns are recomputed from the restored content:
 ///   `password_strength_bucket`, `password_entropy`,
 ///   `password_fingerprint`, `url_host`, `has_totp`.
-/// * Optional inline `history_max_items` trim drops oldest snapshots
-///   first (matching `keepass_core::truncate_history`'s item-budget
-///   pass). `history_max_size` is left to the next round-trip through
-///   keepass-core's save path — the engine doesn't model serialised
-///   byte budgets here.
+/// * The history is trimmed to the vault's limits as after any edit
+///   ([`prune_history`]).
 ///
 /// Protected-field wrapping reuses the bytes already in the snapshot
 /// JSON: those blobs were sealed under the engine's session key at
