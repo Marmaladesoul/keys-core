@@ -280,6 +280,13 @@ fn the_recovery_code_reinstates_devices_a_thief_removed_first() {
             .as_deref()
             .map(AccountReplacement::successor)
     );
+    // Named under the recovery key, neither reads as removed any more; Carol
+    // does.
+    assert_eq!(at_old.removed, [w.carol.id()]);
+    assert_eq!(
+        sorted(ids(&at_old.devices)),
+        sorted(vec![w.alice.id(), w.bob.id()])
+    );
     let followed = w.follow(&old, &w.bob, &replaced);
     w.follow(&old, &w.alice, &replaced);
     assert_moved(&w, new, &followed, &replaced);
@@ -1041,7 +1048,44 @@ fn a_vault_the_old_key_put_at_the_highest_epoch_is_left_out() {
         // for the user to add it again.
         let left_out: Vec<VaultId> = plan.left_out.iter().map(|v| v.vault_id).collect();
         assert_eq!(left_out, [MINE]);
+        // As the client is told before it starts.
+        let before = vaults_left_out(
+            &read,
+            &BTreeSet::from([SHARED, MINE]),
+            &BTreeSet::from([w.alice.id(), w.bob.id()]),
+        );
+        assert_eq!(before, plan.left_out);
     }
+}
+
+/// The old identity key can sign an epoch above the vault's, on its own
+/// document, that commits to another keyfile key. The vault is re-keyed all
+/// the same, proven under the key its holders have.
+#[test]
+fn an_epoch_the_old_key_signed_for_another_keyfile_doesnt_leave_the_vault_out() {
+    let w = World::new();
+    let mut old = w.before();
+    let forged = sign_epoch(&w.account, &SHARED, &SHARED_DOC, 7, &[0x66; 32], &[]);
+    old.push(w.old(&w.carol, &FleetRecord::VaultEpoch(forged)));
+    let read = w.read_old(&old).view;
+    let shared = read.vaults.iter().find(|v| v.vault_id == SHARED);
+    assert!(shared.is_some_and(|v| v.epoch == 7 && !v.commits_to(&OLD_KEYFILE_KEY)));
+
+    let replaced = w.account.replaced().expect("rng");
+    let (old, new) = w.lost(old, &replaced);
+    let followed = w.follow(&old, &w.bob, &replaced);
+    let view = read_fleet(
+        &followed.new_anchor,
+        &followed.key,
+        &NEW_DOC,
+        Vec::new(),
+        new,
+    )
+    .view;
+    let shared = view.vaults.iter().find(|v| v.vault_id == SHARED);
+    assert!(shared.is_some_and(|v| {
+        v.epoch == 8 && v.move_proven_from(&access(&SHARED_DOC), &OLD_KEYFILE_KEY)
+    }));
 }
 
 #[test]

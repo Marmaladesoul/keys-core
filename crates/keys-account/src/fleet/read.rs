@@ -893,6 +893,8 @@ pub struct FleetView {
     pub devices: Vec<FleetDevice>,
     /// Removed devices' ids, ascending: those with a tombstone, and, with
     /// [`Self::replacing`], every device enrolled here that it doesn't name.
+    /// A device it names under the recovery key isn't removed, tombstone or
+    /// not.
     pub removed: Vec<DeviceId>,
     /// Vaults with an epoch, in ascending order of vault id.
     pub vaults: Vec<FleetVault>,
@@ -1222,7 +1224,7 @@ pub fn read_fleet(
     } = settle(opened, &kept, doc_id, &mut refused);
     let spent = least_per_slot(removed_enrolments);
 
-    let moot = Moot::of(&counting, &removed, replacing.as_ref());
+    let moot = Moot::of(&counting, &removed);
     let spent_invites = moot.people.spent_invites(&counting);
     let removed_people = MootPeople::removals(&counting);
     let kept_opened: Vec<Opened> = kept_entries(counting)
@@ -1312,12 +1314,17 @@ fn settle(
     loop {
         // Removed: whoever has a tombstone, and, once the account's keys are
         // replaced from here, every device enrolled that the replacement
-        // doesn't name.
+        // doesn't name. One it does name under the recovery key isn't,
+        // whatever tombstone the old identity key signed.
         let replacing = replacing(&opened, doc_id);
         let removed: BTreeSet<DeviceId> = opened
             .iter()
             .filter_map(|o| match &o.record {
-                FleetRecord::Tombstone(tombstone) => Some(tombstone.device_id()),
+                FleetRecord::Tombstone(tombstone) => Some(tombstone.device_id()).filter(|device| {
+                    !replacing
+                        .as_ref()
+                        .is_some_and(|r| r.reinstates_device(device))
+                }),
                 FleetRecord::Enrolment(enrolment) => Some(enrolment.device_id())
                     .filter(|device| replacing.as_ref().is_some_and(|r| !r.names(device))),
                 _ => None,
@@ -2232,17 +2239,12 @@ fn any_device_words(kept: &[Opened]) -> Vec<DeviceWord> {
 struct Moot {
     people: MootPeople,
     removed: BTreeSet<DeviceId>,
-    replacing: Option<AccountReplacement>,
     /// Each vault's highest epoch.
     epochs: BTreeMap<VaultId, u64>,
 }
 
 impl Moot {
-    fn of(
-        counting: &[Opened],
-        removed: &BTreeSet<DeviceId>,
-        replacing: Option<&AccountReplacement>,
-    ) -> Self {
+    fn of(counting: &[Opened], removed: &BTreeSet<DeviceId>) -> Self {
         let mut epochs: BTreeMap<VaultId, u64> = BTreeMap::new();
         for o in counting {
             if let FleetRecord::VaultEpoch(epoch) = &o.record {
@@ -2253,15 +2255,13 @@ impl Moot {
         Self {
             people: MootPeople::of(counting),
             removed: removed.clone(),
-            replacing: replacing.cloned(),
             epochs,
         }
     }
 
     /// Whether a record is moot: a settled Person's invite, or anything of a
     /// removed one (see [`MootPeople::makes_moot`]), a vault's secrets below its epoch or for
-    /// a removed device, a vault's password below its epoch, a removed device's successor secrets (unless a recovery-signed
-    /// replacement here names it) or sealed account keys, or a vault's carried members below
+    /// a removed device, a vault's password below its epoch, a removed device's successor secrets or sealed account keys, or a vault's carried members below
     /// its epoch. Secrets, passwords and carried members above
     /// the epoch this reader has are kept: the epoch's record may not have
     /// reached it yet.
@@ -2278,13 +2278,7 @@ impl Moot {
                 .epochs
                 .get(&password.vault_id())
                 .is_some_and(|epoch| password.epoch() < *epoch),
-            FleetRecord::SuccessorSecrets(secrets) => {
-                self.removed.contains(&secrets.member())
-                    && !self
-                        .replacing
-                        .as_ref()
-                        .is_some_and(|r| r.reinstates_member(secrets))
-            }
+            FleetRecord::SuccessorSecrets(secrets) => self.removed.contains(&secrets.member()),
             FleetRecord::SealedAccountKeys(sealed) => self.removed.contains(&sealed.member()),
             FleetRecord::CarriedMembers(carried) => self
                 .epochs

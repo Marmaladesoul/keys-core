@@ -250,7 +250,8 @@ refute_re "^alice: device dave"
 expect "alice: done"
 
 out thief bob
-expect "bob: removed bob"
+# The setup's thief tombstoned him, but the recovery code's word stands.
+refute_re "^bob: removed bob"
 expect "bob: replacement authority=recovery epoch=1 remover=alice names-me=yes"
 expect "bob: followed epoch=1"
 expect "bob: took up the account keys"
