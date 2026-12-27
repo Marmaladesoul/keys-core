@@ -258,6 +258,8 @@ pub(crate) struct FriendReadInput {
     /// The friendship's fetches, kept from read to read, and to serving it
     /// once it ends, so its allowances carry over.
     pub(crate) fetching: Arc<tokio::sync::Mutex<Fetching>>,
+    /// Whether the fetches under way began on a node that is gone.
+    pub(crate) fetches_stale: bool,
     pub(crate) allowances: Allowances,
     pub(crate) holding: HoldingPlaces,
 }
@@ -393,6 +395,10 @@ pub(crate) async fn read<T: Transport>(
     let doc = reader.friend.doc();
     let mut known = input.our_writers.clone();
     known.extend(authors(&read.theirs));
+    let mut fetching = input.fetching.lock().await;
+    if input.fetches_stale {
+        fetching.end_fetches();
+    }
     let listed = fleet::list_by(
         &transport,
         doc,
@@ -402,6 +408,7 @@ pub(crate) async fn read<T: Transport>(
     )
     .await?;
     // From here, as a fleet read's does.
+    // After waiting for the fetching, which a read of before may hold.
     let deadline = tokio::time::Instant::now() + input.deadline;
     let limits = FetchLimits {
         max_bytes: MAX_FRIENDSHIP_VALUE_BYTES,
@@ -411,7 +418,6 @@ pub(crate) async fn read<T: Transport>(
         deadline,
         allowances: Some(input.allowances),
     };
-    let mut fetching = input.fetching.lock().await;
     fetching.exempt.clone_from(&input.our_writers);
     // Taken afresh: a writer unknown before may be the friend's now.
     fetching.unknown.clear();
@@ -484,8 +490,14 @@ pub(crate) async fn hold<T: Transport>(
     patience: Duration,
     deadline: Duration,
     fetching: Arc<tokio::sync::Mutex<Fetching>>,
+    fetches_stale: bool,
     allowances: Allowances,
 ) -> Result<(), ReadFailure> {
+    // Before its deadline starts: a read of before may hold it.
+    let mut fetching = fetching.lock().await;
+    if fetches_stale {
+        fetching.end_fetches();
+    }
     let listed = fleet::list_by(
         &transport,
         doc,
@@ -503,7 +515,6 @@ pub(crate) async fn hold<T: Transport>(
         deadline: tokio::time::Instant::now() + deadline,
         allowances: Some(allowances),
     };
-    let mut fetching = fetching.lock().await;
     fetching.exempt.clone_from(&our_writers);
     let others = Writers::Except(our_writers);
     let keys = &wanted.wanted;

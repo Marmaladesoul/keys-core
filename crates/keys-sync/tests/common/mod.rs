@@ -388,6 +388,8 @@ struct NetState {
     stalled: BTreeSet<AuthorId>,
     /// The author of each entry a fetch waited on so.
     stalls: Vec<AuthorId>,
+    /// How many times each node was lost.
+    losses: BTreeMap<NodeId, u32>,
     /// Authors whose entries' content takes this long to fetch, until the
     /// store that fetches it holds it.
     slow: BTreeMap<AuthorId, Duration>,
@@ -397,6 +399,9 @@ struct NetState {
 
 #[derive(Clone, Default)]
 pub struct FakeNet(Arc<Mutex<NetState>>);
+
+/// How often a fetch nobody answers looks whether its node is lost.
+const STALL_POLL: Duration = Duration::from_millis(20);
 
 impl FakeNet {
     /// The authors a node was asked to replace, in order.
@@ -754,7 +759,9 @@ impl FakeNet {
             };
             state.bound = false;
             state.open.clear();
-            state.sink.clone()
+            let sink = state.sink.clone();
+            *net.losses.entry(node).or_default() += 1;
+            sink
         };
         if let Some(sink) = sink {
             sink.send(TransportEvent::NodeLost);
@@ -1083,7 +1090,15 @@ impl Transport for FakeTransport {
             lock(&self.net.0).stalls.push(entry.author);
         }
         if stalled || lock(&self.net.0).hung.contains(&hash) {
-            std::future::pending::<()>().await;
+            // Nobody answers, until the node it began on is lost.
+            let losses = |net: &NetState| net.losses.get(&self.node).copied();
+            let began = losses(&lock(&self.net.0));
+            loop {
+                tokio::time::sleep(STALL_POLL).await;
+                if losses(&lock(&self.net.0)) != began {
+                    return Err(TransportError::NodeLost);
+                }
+            }
         }
         // As the real one does, it asks what the entry names only as it
         // begins.
