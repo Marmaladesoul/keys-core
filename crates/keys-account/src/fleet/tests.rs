@@ -4713,6 +4713,36 @@ mod vault_secrets {
             assert_eq!(key, Ok(KEYFILE_KEY));
         }
 
+        /// Bob's record for himself, from when he last held the vault, has a
+        /// ticket that names only his own device: whichever sorts first,
+        /// Alice's comes before it.
+        #[test]
+        fn a_device_opens_what_others_sealed_it_before_its_own() {
+            for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
+                let fleet = Fleet::new();
+                let bobs = sealed_by(&fleet, &fleet.bob, &fleet.bob, TICKET, &KEYFILE_KEY);
+                let alices = sealed_for(&fleet, &fleet.bob, TICKET);
+                let mut entries = fleet.enrolled();
+                entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+                entries.push(fleet.own(&fleet.alice, 3, &FleetRecord::VaultSecrets(alices)));
+                entries.push(fleet.own(&fleet.bob, 2, &FleetRecord::VaultSecrets(bobs)));
+                let read = fleet.read(entries);
+                let opened: Vec<DeviceId> = read.view.vaults[0]
+                    .opened_by_sealer(
+                        &read.view.devices,
+                        fleet.bob.keys.sync_keys(),
+                        fleet.bob.keys.vault_key(),
+                        write_access,
+                    )
+                    .map(|(sealer, _)| sealer)
+                    .collect();
+                assert_eq!(
+                    opened,
+                    [&fleet.alice, &fleet.bob].map(|device| device.enrolment.device_id())
+                );
+            }
+        }
+
         /// What Bob opens of the vault in `read` as one record's ticket and
         /// keyfile key.
         fn opened_secrets(
