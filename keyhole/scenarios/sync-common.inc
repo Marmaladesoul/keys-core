@@ -63,6 +63,7 @@ serve() {
         --stop-file "$WORK/$name.stop" --diagnostic-log "$WORK/$name.diag" \
         $(keyfile) "$@" >"$WORK/$name.out" 2>&1 &
     echo $! >"$WORK/$name.pid"
+    echo "$dir" >"$WORK/$name.dir"
 }
 
 # How long `stop` waits for the runs still going to be quiet.
@@ -115,9 +116,11 @@ trap 'stop_all; rm -rf "$WORK"' EXIT
 
 # dump: every run's output so far, for a failure's report, then the end of
 # each run's transport log: iroh-docs' sync engine (rounds started, dropped
-# and finished, inserts, downloads, neighbours) and this crate's own lines.
+# and finished, inserts, downloads, neighbours) and this crate's own lines,
+# then, for each device whose run has stopped, the fleet entries its store
+# holds no content for (by author, key, hash and size, never content).
 dump() {
-    local out diag
+    local out diag dir name
     for out in "$WORK"/*.out; do
         echo "--- $(basename "$out")"; cat "$out"
     done
@@ -125,6 +128,14 @@ dump() {
         [ -e "$diag" ] || continue
         echo "--- $(basename "$diag") (iroh_docs::engine and keys_iroh_sync, last $DIAG_TAIL_LINES lines)"
         grep -E 'iroh_docs::engine|keys_iroh_sync' "$diag" | tail -n "$DIAG_TAIL_LINES" || true
+    done
+    for dir in "$WORK"/*.dir; do
+        [ -e "$dir" ] || continue
+        name="$(basename "$dir" .dir)"
+        kill -0 "$(cat "$WORK/$name.pid")" 2>/dev/null && continue
+        [ -e "$(cat "$dir")/fleet.doc" ] || continue
+        echo "--- $name: fleet entries without content here"
+        "$KEYHOLE" fleet-missing-content "$(cat "$dir")" 2>&1 || true
     done
 }
 
