@@ -1461,3 +1461,41 @@ fn a_replacement_takes_only_the_remaining_devices_word() {
     assert_eq!(settings(&removal.new_doc).len(), 2);
     assert!(settings(&removal.new_doc).contains(&setting("shared", b"carol's")));
 }
+
+/// Before it starts, a client can say which vaults a replacement would leave
+/// out, and which of the devices kept hold each by their own word: never the
+/// lost device, nor one that let the vault go.
+#[test]
+fn the_vaults_a_replacement_would_leave_out_name_who_holds_them() {
+    let w = World::new();
+    let holds_mine = |device: &Device, released: bool| {
+        w.old(
+            device,
+            &FleetRecord::Holding(Holding {
+                vault_id: MINE,
+                epoch: 1,
+                doc_id: MINE_DOC,
+                has_secrets: !released,
+                own_head: None,
+                peer_heads: Vec::new(),
+                released,
+            }),
+        )
+    };
+    let left_out = |old: &[FleetEntry], rekeyed: &[VaultId], survivors: &[DeviceId]| {
+        let rekeyed = rekeyed.iter().copied().collect();
+        vaults_left_out(&w.read_old(old).view, &rekeyed, survivors)
+    };
+    let mine = |held_by: Vec<DeviceId>| LeftOutVault {
+        vault_id: MINE,
+        held_by,
+    };
+    let kept = [w.alice.id(), w.bob.id()];
+    let mut old = w.before();
+    old.push(holds_mine(&w.carol, false));
+    assert_eq!(left_out(&old, &[SHARED, MINE], &kept), []);
+    assert_eq!(left_out(&old, &[SHARED], &kept), [mine(vec![w.bob.id()])]);
+    assert_eq!(left_out(&old, &[SHARED], &[w.alice.id()]), [mine(vec![])]);
+    old.push(holds_mine(&w.bob, true));
+    assert_eq!(left_out(&old, &[SHARED], &kept), [mine(vec![])]);
+}
