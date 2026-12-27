@@ -90,7 +90,7 @@ Anyone who can see or change the traffic or the documents but holds none of an e
 
 **They can't read** the contents of a vault that has a random keyfile (point 1 above covers the exceptions), its keyfile, master passwords, or anything in the fleet document.
 
-**They can't forge.** A device's statements are signed, the list of devices comes from enrolments the account identity key signed, and a keyfile counts only under the account's commitment. So they can't add a device, write as one, swap a contact's pinned key or plant a keyfile.
+**They can't forge.** A device's statements are signed, the list of devices comes from enrolments the account identity key signed, and a keyfile counts only under the account's commitment. So they can't add a device, write as one, swap a contact's pinned key or plant a keyfile. Who a contact is rests on the device that verified them, too: its own signature is on their keys, it counts only while that device is in the account, and a contact's id is made from their keys.
 
 **They can't pair without the code.** Pairing is a PAKE (CPace on ristretto255, with an X-Wing key exchange folded in), so the six-digit code never crosses the wire, and a recorded pairing gives no offline test of it. A run allows one guess and spends its code, whatever its outcome. A code lasts five minutes at most, and each side's sheet allows three runs, each on a fresh code. A code that leaks after its run gives nothing away.
 
