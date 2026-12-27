@@ -53,6 +53,8 @@ mod mutations;
 mod queries;
 mod reveal;
 
+pub(crate) use conflict::MERGE_REPROJECT_ATTEMPTS;
+
 /// Lifecycle / health classification for an [`Engine`].
 ///
 /// Surfaced via [`Engine::state`]. The variants form a small state

@@ -25,13 +25,17 @@
 //!    record carries no value and no side — secret-safe; the chosen value
 //!    rides as ordinary protected entry data that step 2 already set.
 //! 4. Reconcile timestamps and re-ingest the merged [`Vault`] into
-//!    `SQLite` in a single transaction, refused if the mirror's
-//!    `mutation_seq` has moved since the stash: the merged vault is a
+//!    `SQLite` in a single transaction, which lands only if the mirror's
+//!    `mutation_seq` hasn't moved since the stash: the merged vault is a
 //!    whole-vault snapshot and would discard whatever moved it. In the
 //!    same transaction, drop only the owner (`conflict_*`) rows the
 //!    resolver read — the surfaced row and any other owner's row with the
 //!    same value, as stashed — so a row the user never saw stays parked.
-//! 5. Emit [`crate::events::ChangeEvent::ExternalChangeMerged`] with
+//! 5. If the mirror had moved, project it again. With the entry in conflict and
+//!    the version held against it both as the resolver showed them, go back to
+//!    step 2 on the fresh projection, a bounded number of times. Otherwise
+//!    refuse.
+//! 6. Emit [`crate::events::ChangeEvent::ExternalChangeMerged`] with
 //!    empty `conflicts`.
 //!
 //! ## Atomicity
@@ -51,7 +55,7 @@
 //! in delta list, missing resolution for a `delete_edit` conflict,
 //! `KeepBoth` on a single-sided attachment) is collapsed to
 //! [`EngineError::ResolutionMismatch`] via the `MergeError` Display. A
-//! moved mirror is refused with the same error: nothing has been applied,
+//! choice step 5 refuses gets the same error: nothing has been applied,
 //! the conflict stays held, and the caller rebuilds the resolver from
 //! `held_conflict_payload`.
 
@@ -64,11 +68,11 @@ use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::conflict_rows;
-use crate::engine::Engine;
+use crate::engine::{Engine, MERGE_REPROJECT_ATTEMPTS};
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, ConflictPayload};
-use crate::ingest::EntryPart;
-use crate::reconcile::MergeStats;
+use crate::ingest::{EntryPart, ProjectedIngest};
+use crate::reconcile::{MergeStats, conflict_as_shown};
 
 use crate::util::PASSWORD_FIELD;
 use crate::util::tree::find_entry;
@@ -140,32 +144,67 @@ pub(crate) fn apply_conflict_resolution(
         })?;
     engine.discard_pending_conflict_payload(id);
 
-    let PendingConflictContext {
-        payload: _,
-        outcome,
-        projected_at_seq,
-        local_vault,
-        remote_vault,
-        remote_rows,
-    } = ctx;
-
-    // 2. Apply the merge against an owned copy of the local side.
-    //    `apply_merge` does its own read-only validation pass before
-    //    any mutation; a validation failure bails here without
-    //    touching SQLite or the engine state.
     // Stamp the resolution record from the engine's injected clock, not
     // the system wall clock — otherwise a test / fuzzer that pins edit
     // times via a FixedClock gets a `resolved_at` in real "now", later
     // than every pinned edit and resolution it is compared with
     // (Finding #9). Production (SystemClock) is unaffected.
     let now = engine.now();
-    let mut merged = local_vault;
-    keepass_merge::apply_merge(&mut merged, &remote_vault, &outcome, resolution).map_err(|e| {
-        EngineError::ResolutionMismatch {
-            reason: e.to_string(),
+    let mut shown = ctx;
+    for _ in 0..MERGE_REPROJECT_ATTEMPTS {
+        let merged = resolved_vault(&shown, resolution, now)?;
+        // 4. Re-ingest the merged vault directly. No KDBX envelope needed: the
+        //    database header (cipher / KDF / `meta.*` rows) is unchanged by an
+        //    in-memory re-ingest, so the replace reuses the existing rows.
+        //    This also drops the baseline refresh the eager-merge path did — the
+        //    owner-rows switch took `set_last_saved_kdbx_bytes` off this path
+        //    (the caller saves the resolved projection out of band).
+        //
+        //    The conflict rows the user's choice answers (the one the resolver
+        //    showed, and any other owner's parking the same value) are dropped
+        //    with it, so the badge clears, but only those and only as read: the
+        //    user chose against that peer value, not against a newer one
+        //    re-parked since, nor against another owner's different value,
+        //    which may still carry changes local lacks. Those stay parked for
+        //    the next settle or resolver open. (Cross-peer clearing rides the
+        //    resolution records written in step 3.)
+        match engine.ingest_projected_vault(&merged, shown.projected_at_seq, &shown.remote_rows)? {
+            ProjectedIngest::Landed => {
+                emit_resolved(engine, &shown.outcome);
+                return Ok(());
+            }
+            // 5. Something else changed the vault meanwhile. The choice still
+            //    stands if what it was made on hasn't changed.
+            ProjectedIngest::MirrorMoved => {
+                shown = conflict_as_shown(engine, shown)?.ok_or_else(|| {
+                    EngineError::ResolutionMismatch {
+                        reason: "the entry changed after the resolver opened".to_owned(),
+                    }
+                })?;
+            }
         }
-    })?;
-    keepass_merge::reconcile_timestamps(&mut merged, &remote_vault);
+    }
+    Err(EngineError::ResolutionMismatch {
+        reason: "the vault kept changing while the choice was applied".to_owned(),
+    })
+}
+
+/// The local vault of `shown` with `resolution` applied, and recorded.
+fn resolved_vault(
+    shown: &PendingConflictContext,
+    resolution: &Resolution,
+    now: DateTime<Utc>,
+) -> Result<Vault, EngineError> {
+    // 2. Apply the merge against an owned copy of the local side.
+    //    `apply_merge` does its own read-only validation pass before
+    //    any mutation; a validation failure bails here without
+    //    touching SQLite or the engine state.
+    let mut merged = shown.local_vault.clone();
+    keepass_merge::apply_merge(&mut merged, &shown.remote_vault, &shown.outcome, resolution)
+        .map_err(|e| EngineError::ResolutionMismatch {
+            reason: e.to_string(),
+        })?;
+    keepass_merge::reconcile_timestamps(&mut merged, &shown.remote_vault);
 
     // 3. Record the resolution into the merged vault's Meta so it
     //    propagates: the next save writes a `keys.conflict_resolutions.v1`
@@ -176,31 +215,11 @@ pub(crate) fn apply_conflict_resolution(
     //    carries no value and no side — the chosen value rides as ordinary
     //    protected entry data, which `apply_merge` already set above.
     record_resolutions_into_meta(&mut merged, resolution, now)?;
+    Ok(merged)
+}
 
-    // 4. Re-ingest the merged vault directly. No KDBX envelope needed: the
-    //    database header (cipher / KDF / `meta.*` rows) is unchanged by an
-    //    in-memory re-ingest, so the replace reuses the existing rows.
-    //    This also drops the baseline refresh the eager-merge path did — the
-    //    owner-rows switch took `set_last_saved_kdbx_bytes` off this path
-    //    (the caller saves the resolved projection out of band).
-    //
-    //    The conflict rows the user's choice answers (the one the resolver
-    //    showed, and any other owner's parking the same value) are dropped
-    //    with it, so the badge clears, but only those and only as read: the
-    //    user chose against that peer value, not against a newer one
-    //    re-parked since, nor against another owner's different value,
-    //    which may still carry changes local lacks. Those stay parked for
-    //    the next settle or resolver open. (Cross-peer clearing rides the
-    //    resolution records written in step 3.)
-    match engine.ingest_projected_vault(&merged, projected_at_seq, &remote_rows)? {
-        crate::ingest::ProjectedIngest::Landed => {}
-        crate::ingest::ProjectedIngest::MirrorMoved => {
-            return Err(EngineError::ResolutionMismatch {
-                reason: "the vault changed after the resolver opened".to_owned(),
-            });
-        }
-    }
-
+/// Tell the frontend a conflict resolved from `outcome` has landed.
+fn emit_resolved(engine: &Engine, outcome: &MergeOutcome) {
     // 6. Emit the success event. Stats are best-effort — the resolved
     //    state has already landed and the frontend's primary signal is
     //    that the conflict has cleared; cardinality of the merge here
@@ -225,8 +244,6 @@ pub(crate) fn apply_conflict_resolution(
         history_pruned: 0,
     };
     engine.emit(ChangeEvent::ExternalChangeMerged { applied });
-
-    Ok(())
 }
 
 /// Write a [`ConflictResolution`] record into `merged`'s Meta for every
