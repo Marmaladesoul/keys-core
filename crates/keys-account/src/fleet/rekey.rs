@@ -22,11 +22,18 @@
 //! Letting them follow would mean taking a proof from a document they have
 //! left, and so from a device since left out of the vault.
 //!
+//! **A vault the account doesn't index is put back the same way**
+//! ([`plan_vault_put_back`]): one Lost or Stolen left out, or a removal wrote
+//! off, still held here on its old document. It keeps its id, so the other
+//! devices that hold it there find it moved on, with the proof, and take it up
+//! by themselves. Two devices that each put it back before the other's reaches
+//! them are two re-keys at once.
+//!
 //! Pure, like the other planners.
 
 use keys_pairing::{AccountKeys, DeviceVaultKey};
 
-use super::index::is_current;
+use super::index::{FIRST_VAULT_EPOCH, is_current};
 use super::intent::SwitchIntent;
 use super::password::PasswordSlot;
 use super::read::FleetView;
@@ -50,6 +57,10 @@ pub enum VaultRekeyRefused {
     /// doesn't index.
     #[error("the vault isn't indexed on the document this device holds it on")]
     NotIndexedHere,
+    /// The account indexes the vault being put back: it is re-keyed, or its
+    /// re-key taken up, instead.
+    #[error("the account indexes the vault already")]
+    AlreadyIndexed,
     /// The keyfile key the vault opens with here isn't the one the account
     /// committed to for the vault's current epoch.
     #[error("the vault's keyfile key isn't the one the account committed to")]
@@ -123,12 +134,7 @@ pub fn plan_vault_rekey(
     vault: &RekeyedVault<'_>,
     write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<Vec<FleetRecord>, VaultRekeyRefused> {
-    if DeviceEnrolment::open(&me.to_bytes(), &account.identity_public_key()).is_err() {
-        return Err(VaultRekeyRefused::NotTheAccount);
-    }
-    if !is_current(view, me) {
-        return Err(VaultRekeyRefused::NotCurrent);
-    }
+    check_account(view, account, me)?;
     let me_id = me.device_id();
     let current = view
         .vaults
@@ -147,10 +153,104 @@ pub fn plan_vault_rekey(
     {
         return Err(VaultRekeyRefused::PasswordDiffers);
     }
+    if current.claims_moved_from(&vault.doc_id) {
+        return Err(VaultRekeyRefused::NotANewDocument);
+    }
+    let next = next_epoch(view, current).ok_or(VaultRekeyRefused::EpochExhausted)?;
+    let mut left = vec![LeftDocument::from(&vault.from)];
+    left.extend(current.left_documents(&view.devices, &me_id, vault_key));
+    left.truncate(super::MAX_MOVE_PROOFS);
+    let slot = current
+        .password_slot_of(&me_id)
+        .map_or(PasswordSlot::A, PasswordSlot::other);
+    let moved = move_vault(view, account, me, vault, write_access, next, &left, slot)?;
+    let switched_on = vault
+        .members
+        .iter()
+        .filter(|member| current.switched_off_for(member))
+        .map(|member| {
+            FleetRecord::SwitchIntent(SwitchIntent {
+                vault_id: vault.vault_id,
+                device_id: *member,
+                on: true,
+            })
+        });
+    Ok(switched_on.chain(moved).collect())
+}
+
+/// The records that put `vault`, which the account doesn't index, back into
+/// it, by this device (`me`), as read in `view`, in the order to write them:
+/// the vault's secrets at its first epoch there sealed to each member, this
+/// device's own after the others'; its password; and last the epoch, signed
+/// by `account` and proven from the document this device holds the vault on.
+///
+/// The account has nothing to check the vault's keyfile against, so a device
+/// that holds it under another one finds the move unproven. `view` must have
+/// missed nothing: an epoch it missed would be another re-key of the vault,
+/// made at once with this one.
+///
+/// `vault.factors` and `write_access` are as for [`plan_vault_rekey`]. Cut
+/// short before the epoch is in, nothing has moved: ask again.
+///
+/// # Errors
+/// [`VaultRekeyRefused`].
+pub fn plan_vault_put_back(
+    view: &FleetView,
+    account: &AccountKeys,
+    me: &DeviceEnrolment,
+    vault: &RekeyedVault<'_>,
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
+) -> Result<Vec<FleetRecord>, VaultRekeyRefused> {
+    check_account(view, account, me)?;
+    if view.vaults.iter().any(|v| v.vault_id == vault.vault_id) {
+        return Err(VaultRekeyRefused::AlreadyIndexed);
+    }
+    move_vault(
+        view,
+        account,
+        me,
+        vault,
+        write_access,
+        FIRST_VAULT_EPOCH,
+        &[LeftDocument::from(&vault.from)],
+        PasswordSlot::A,
+    )
+}
+
+/// Refuses keys that aren't the account's, or a device that isn't one of its
+/// current ones.
+fn check_account(
+    view: &FleetView,
+    account: &AccountKeys,
+    me: &DeviceEnrolment,
+) -> Result<(), VaultRekeyRefused> {
+    if DeviceEnrolment::open(&me.to_bytes(), &account.identity_public_key()).is_err() {
+        return Err(VaultRekeyRefused::NotTheAccount);
+    }
+    if !is_current(view, me) {
+        return Err(VaultRekeyRefused::NotCurrent);
+    }
+    Ok(())
+}
+
+/// The records that move `vault` to its new document at the epoch `next`,
+/// proven from each of `left`: sealed to each member chosen, this device
+/// (`me`) last, with its password in this device's slot `slot`.
+#[allow(clippy::too_many_arguments)]
+fn move_vault(
+    view: &FleetView,
+    account: &AccountKeys,
+    me: &DeviceEnrolment,
+    vault: &RekeyedVault<'_>,
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
+    next: u64,
+    left: &[LeftDocument],
+    slot: PasswordSlot,
+) -> Result<Vec<FleetRecord>, VaultRekeyRefused> {
+    let me_id = me.device_id();
     let access = write_access(vault.ticket)
         .filter(|access| access.doc_id == vault.doc_id)
-        .filter(|access| access.doc_id != current.doc_id)
-        .filter(|access| !current.claims_moved_from(&access.doc_id))
+        .filter(|access| access.doc_id != vault.from.access.doc_id)
         .ok_or(VaultRekeyRefused::NotANewDocument)?;
     if *vault.factors.keyfile_key == *vault.from.keyfile_key {
         return Err(VaultRekeyRefused::SameKeyfile);
@@ -169,24 +269,7 @@ pub fn plan_vault_rekey(
                 .ok_or(VaultRekeyRefused::MemberNotCurrent(*member))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let next = next_epoch(view, current).ok_or(VaultRekeyRefused::EpochExhausted)?;
-    let mut left = vec![LeftDocument::from(&vault.from)];
-    left.extend(current.left_documents(&view.devices, &me_id, vault_key));
-    left.truncate(super::MAX_MOVE_PROOFS);
-    let slot = current
-        .password_slot_of(&me_id)
-        .map_or(PasswordSlot::A, PasswordSlot::other);
-    let moved = moved_epoch(account, &me_id, vault, &access, next, &left, &members, slot)?;
-    let switched_on = vault
-        .members
-        .iter()
-        .filter(|member| current.switched_off_for(member))
-        .map(|member| {
-            FleetRecord::SwitchIntent(SwitchIntent {
-                vault_id: vault.vault_id,
-                device_id: *member,
-                on: true,
-            })
-        });
-    Ok(switched_on.chain(moved).collect())
+    Ok(moved_epoch(
+        account, &me_id, vault, &access, next, left, &members, slot,
+    )?)
 }

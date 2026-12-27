@@ -424,7 +424,8 @@ impl SyncService {
     /// moved a vault to, which no device that remains holds, on the one
     /// below it that it still syncs). Every other vault is left out of the
     /// account, one given in `rekeyed` included: each device stops syncing it
-    /// as it follows, and the user adds it again. Show those first, from
+    /// as it follows, and the user can put it back from one that holds it
+    /// ([`SyncService::put_back_vault`]). Show those first, from
     /// [`crate::removal::FleetSuccession::vaults_left_out`] on the account
     /// status's read.
     ///

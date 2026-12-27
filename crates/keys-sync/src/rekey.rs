@@ -114,6 +114,19 @@ pub struct RekeyVault {
     pub account: Arc<AccountKeys>,
     pub vault_key: Arc<DeviceVaultKey>,
     pub members: Vec<FleetDeviceId>,
+    /// Whether the account indexes the vault now.
+    pub vault_is: RekeyedVaultIs,
+}
+
+/// Where a vault being re-keyed on its own stands in the account. The client
+/// says which it means, so a change of members never puts a vault back that
+/// the account left out meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RekeyedVaultIs {
+    /// Indexed, on the document this device syncs it on.
+    Indexed,
+    /// In no index: Lost or Stolen left it out, or a removal wrote it off.
+    LeftOut,
 }
 
 impl fmt::Debug for RekeyVault {
@@ -121,6 +134,7 @@ impl fmt::Debug for RekeyVault {
         f.debug_struct("RekeyVault")
             .field("vault", &self.vault)
             .field("members", &self.members.len())
+            .field("vault_is", &self.vault_is)
             .finish_non_exhaustive()
     }
 }

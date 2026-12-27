@@ -89,7 +89,8 @@ pub struct LostOrStolenPlan {
     pub replacement: AccountReplacement,
     pub old_doc: Vec<FleetRecord>,
     pub new_doc: Vec<FleetRecord>,
-    /// The vaults the new document leaves out, for the user to add again.
+    /// The vaults the new document leaves out, for the user to put back
+    /// ([`super::plan_vault_put_back`]).
     pub left_out: Vec<LeftOutVault>,
 }
 

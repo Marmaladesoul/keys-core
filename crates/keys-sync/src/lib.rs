@@ -124,7 +124,7 @@ pub use index::{IndexOutcome, IndexVault, IndexVaultError, IndexedVault, TakePar
 pub use keyfile::SealedFactors;
 pub use rekey::{
     MoveWord, OfferedMove, RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault,
-    Vouch,
+    RekeyedVaultIs, Vouch,
 };
 pub use service::{Removal, SyncHint, SyncService, VaultSyncWanted, VerbError};
 pub use status::{

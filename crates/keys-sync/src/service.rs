@@ -838,9 +838,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// or (past an epoch no remaining device holds) one below it, since it
     /// proves each move with that document's write secret. Every other vault
     /// is left out of the account's new document: each device stops syncing
-    /// it as it follows, and the user adds it again. Show which those are
-    /// first (`keys_account::fleet::vaults_left_out`), while the user can
-    /// still switch one on here, or run this from a device that holds it.
+    /// it as it follows, and the user can put it back from one that holds it
+    /// ([`Self::rekey_vault`]). Show which those are first
+    /// (`keys_account::fleet::vaults_left_out`), while the user can still
+    /// switch one on here, or run this from a device that holds it.
     ///
     /// On `Ok` the move carries the new identity: name it
     /// ([`Self::set_account`] with the new identity, the move's key and
@@ -1072,9 +1073,22 @@ impl<B: TransportBinder> SyncService<B> {
     /// A member that doesn't sync the vault yet finds it switched on for it
     /// instead ([`Self::switched_on`]).
     ///
+    /// With `request.vault_is` [`crate::RekeyedVaultIs::LeftOut`], it puts a
+    /// vault the account doesn't index back into it, under the id the list
+    /// names it by, moved from the document this device still syncs it on
+    /// ([`crate::PublishStatus::NotIndexed`]). A member that holds it there
+    /// takes it up as any re-key. Refused `AlreadyIndexed` once another
+    /// device's has reached this one, which is then taken up; of two made
+    /// before that, the account keeps one, and the device that made the other
+    /// takes it up on the user's word ([`Self::rekey_offer`]). Ask the user
+    /// first, and only where the recovery code signed the replacement of the
+    /// account's keys that left it out
+    /// ([`keys_account::backup::BackupKeyRecord::replaced_by_code`]).
+    ///
     /// Asked again after a failure, for the same members or others, it
     /// re-keys the vault if the first ask hadn't moved it, and is refused
-    /// `NotIndexedHere` if it had: the re-key is then taken up. Do ask again,
+    /// `NotIndexedHere` (`AlreadyIndexed`, putting one back) if it had: the
+    /// re-key is then taken up. Do ask again,
     /// the app having stopped part-way included, if the vault hasn't moved
     /// on: until then a member that hadn't taken the vault's last re-key up
     /// may be refused it (`NotSealedHere`).

@@ -29,8 +29,8 @@ use keys_sync::{
     AccountConfig, AccountProblem, AuthorId, ContentHash, DocId, FleetMove, IndexOutcome,
     IndexVault, IndexVaultError, IndexedVault, IngestError, IngestOutcome, KdfBounds, KdfCostId,
     LostOrStolen, OfferedMove, PeerKdf, PublishStatus, RekeyRefused, RekeyVault, RekeyVaultError,
-    RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport, Tunables, VaultId,
-    VaultSyncWanted, VerbError, Vouch,
+    RekeyedVaultInput, RekeyedVaultIs, RemoveDevice, RemoveDeviceError, TakePart, Transport,
+    Tunables, VaultId, VaultSyncWanted, VerbError, Vouch,
 };
 use zeroize::Zeroizing;
 
@@ -2177,6 +2177,7 @@ async fn rekeys(
             account: p.account.keys(),
             vault_key: by.device.vault_key(),
             members: members.clone(),
+            vault_is: RekeyedVaultIs::Indexed,
         })
     })
     .await

@@ -140,6 +140,10 @@ pub enum SyncRekeyVaultRefused {
     /// re-key up, first. Asked again after a failure, it means the vault was
     /// re-keyed after all.
     NotIndexedHere,
+    /// The account indexes the vault being put back
+    /// ([`SyncService::put_back_vault`]): another device put it back first,
+    /// or this one did after all. Take its re-key up.
+    AlreadyIndexed,
     /// The keyfile the vault opens with here isn't the one the account
     /// committed to for it, or it opens without one.
     KeyfileDiffers,
@@ -159,6 +163,22 @@ pub enum SyncRekeyVaultRefused {
     EpochExhausted,
 }
 
+fn rekey_request(
+    vault_id: String,
+    account: &PairingAccountKeys,
+    members: &[Vec<u8>],
+    my_key: &DeviceVaultKey,
+    place: ks::RekeyedVaultIs,
+) -> Result<ks::RekeyVault, SyncVerbError> {
+    Ok(ks::RekeyVault {
+        vault: self::vault_id(vault_id)?,
+        account: Arc::clone(&account.inner),
+        vault_key: my_key.shared(),
+        members: device_ids(members)?,
+        vault_is: place,
+    })
+}
+
 impl From<ks::RekeyVaultError> for SyncVerbError {
     fn from(error: ks::RekeyVaultError) -> Self {
         use SyncRekeyVaultRefused as R;
@@ -171,6 +191,7 @@ impl From<ks::RekeyVaultError> for SyncVerbError {
             V::NotTheAccount => R::NotTheAccount,
             V::NotCurrent => R::NotCurrent,
             V::NotIndexedHere => R::NotIndexedHere,
+            V::AlreadyIndexed => R::AlreadyIndexed,
             V::KeyfileDiffers => R::KeyfileDiffers,
             V::PasswordDiffers => R::PasswordDiffers,
             V::Seal(SealSecretsError::PasswordTooLong) => R::PasswordTooLong,
@@ -386,12 +407,45 @@ impl SyncService {
         members: Vec<Vec<u8>>,
         my_key: Arc<DeviceVaultKey>,
     ) -> Result<(), SyncVerbError> {
-        let request = ks::RekeyVault {
-            vault: self::vault_id(vault_id)?,
-            account: Arc::clone(&account.inner),
-            vault_key: my_key.shared(),
-            members: device_ids(&members)?,
-        };
+        let place = ks::RekeyedVaultIs::Indexed;
+        let request = rekey_request(vault_id, &account, &members, &my_key, place)?;
+        Ok(self.inner.rekey_vault(request).await?)
+    }
+
+    /// Puts the vault `vault_id` back into the account, for `members`: one
+    /// this device still holds and the account doesn't index
+    /// ([`crate::SyncPublishStatus::NotIndexed`]), as Lost or Stolen left it
+    /// out. It keeps the id the list names it by, and moves to a new document
+    /// under a new keyfile, as [`Self::rekey_vault`] moves one the account
+    /// indexes; everything said there holds here. This device and every
+    /// member that held it before then find it moved on and take it up as any
+    /// re-key, with no question, and their changes merge.
+    ///
+    /// Ask the user first, on one device: "Sync it again?". Offer it only
+    /// where the recovery code signed the replacement that left the vault out
+    /// ([`crate::BackupKey::replaced_by_code`]); otherwise suggest running
+    /// Lost or Stolen with the code. Nothing records a "no": the vault goes
+    /// on saying it isn't indexed, so go on offering it there.
+    ///
+    /// Said yes to on two devices before either heard of the other, the
+    /// account keeps one. The device that made the other is refused it
+    /// ([`SyncRekeyRefused::MoveUnproven`]) with nothing lost, and takes it up
+    /// on the user's word ([`Self::rekey_offer`]). One the other didn't
+    /// choose as a member needs the vault switched on for it first
+    /// ([`SyncRekeyRefused::NotSealedHere`]).
+    ///
+    /// # Errors
+    /// As for [`Self::rekey_vault`], with
+    /// [`SyncRekeyVaultRefused::AlreadyIndexed`] if the account indexes it.
+    pub async fn put_back_vault(
+        &self,
+        vault_id: String,
+        account: Arc<PairingAccountKeys>,
+        members: Vec<Vec<u8>>,
+        my_key: Arc<DeviceVaultKey>,
+    ) -> Result<(), SyncVerbError> {
+        let place = ks::RekeyedVaultIs::LeftOut;
+        let request = rekey_request(vault_id, &account, &members, &my_key, place)?;
         Ok(self.inner.rekey_vault(request).await?)
     }
 

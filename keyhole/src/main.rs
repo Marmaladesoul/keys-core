@@ -1951,7 +1951,13 @@ enum Command {
         /// `--leave-out` names; no device leaves the account.
         #[arg(long, group = "rekeying", conflicts_with_all = ["moving", "move_vault_unproven", "exhaust_vault_epoch"])]
         rekey_vault: bool,
-        /// With `--rekey` or `--rekey-vault`: a device of the account to
+        /// Put a vault the account doesn't index back into it, from the
+        /// document this device still syncs it on, for every device the fleet
+        /// lists but those `--leave-out` names, if the recovery code signed
+        /// the account's last replacement.
+        #[arg(long, group = "rekeying", conflicts_with_all = ["moving", "rekey_vault", "move_vault_unproven", "exhaust_vault_epoch"])]
+        put_back: bool,
+        /// With `--rekey`, `--rekey-vault` or `--put-back`: a device of the account to
         /// leave out of the re-key, by its directory or a file holding its
         /// id.
         #[arg(long, requires = "rekeying")]
@@ -2434,6 +2440,7 @@ async fn main() -> Result<()> {
             remove_once,
             rekey,
             rekey_vault,
+            put_back,
             leave_out,
             unjoined,
             typed_password_env,
@@ -2519,7 +2526,10 @@ async fn main() -> Result<()> {
                     rekey,
                     leave_out: leave_out.clone(),
                 }),
-                rekey_vault: rekey_vault.then_some(sync_succession::RekeyVaultArgs { leave_out }),
+                rekey_vault: (rekey_vault || put_back).then_some(sync_succession::RekeyVaultArgs {
+                    leave_out,
+                    put_back,
+                }),
                 unjoined,
                 vouch: vouch_for.zip(vouch_code),
                 typed_password: typed_password_env

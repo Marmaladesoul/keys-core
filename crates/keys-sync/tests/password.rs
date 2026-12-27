@@ -19,8 +19,8 @@ use keys_account::fleet::{
 };
 use keys_sync::{
     DocId, IndexOutcome, IndexVaultError, KeyError, RekeyRefused, RekeyVault, RekeyVaultError,
-    Removal, SealedFactors, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused,
-    TakenPart, VaultId, VaultSyncWanted, VerbError,
+    RekeyedVaultIs, Removal, SealedFactors, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault,
+    TakeUpRefused, TakenPart, VaultId, VaultSyncWanted, VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -355,6 +355,7 @@ async fn rekey_for_a(p: &Pair, v: &VaultId) -> Result<(), RekeyVaultError> {
             account: p.account.keys(),
             vault_key: p.da.vault_key(),
             members: vec![p.da.fleet_id()],
+            vault_is: RekeyedVaultIs::Indexed,
         })
     })
     .await
