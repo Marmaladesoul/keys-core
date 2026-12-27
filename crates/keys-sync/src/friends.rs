@@ -546,7 +546,9 @@ pub(crate) async fn hold<T: Transport>(
     fetching.unknown = unknown.entries.iter().map(|e| e.author).collect();
     let entries = under(&listed.entries, keys).chain(unknown.entries);
     let got = fleet::fetch(&transport, doc, entries, limits, &mut fetching).await?;
-    if listed.incomplete || unknown.incomplete || got.missed != Missed::Nothing {
+    // Entries left out for their allowance aren't held yet either.
+    let left_out = fetching.turn_covered_at.is_some();
+    if listed.incomplete || unknown.incomplete || got.missed != Missed::Nothing || left_out {
         return Err(ReadFailure::Transport(TransportError::ContentUnavailable));
     }
     Ok(())

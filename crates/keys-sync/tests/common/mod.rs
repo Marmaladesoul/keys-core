@@ -372,6 +372,8 @@ struct NetState {
     fetches: Vec<(ContentHash, u64)>,
     /// Every listing of a document's entries, one per round.
     lists: usize,
+    /// Each document's listings of the entries under one key.
+    key_lists: BTreeMap<DocId, usize>,
     /// The query and the number of entries returned, for each listing.
     listed: Vec<(EntryQuery, usize)>,
     /// Content no peer serves: a fetch of it finds nothing.
@@ -705,6 +707,15 @@ impl FakeNet {
             .filter(|(h, _)| *h == hash)
             .map(|(_, max)| *max)
             .collect()
+    }
+
+    /// How many times any node listed the entries under one of `doc`'s keys.
+    pub fn key_lists(&self, doc: DocId) -> usize {
+        lock(&self.0)
+            .key_lists
+            .get(&doc)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// How many times any node listed a document's entries.
@@ -1065,7 +1076,8 @@ impl Transport for FakeTransport {
     ) -> Result<Picked, TransportError> {
         hang_while(&self.faults.hang_list_all).await;
         self.up()?;
-        let net = lock(&self.net.0);
+        let mut net = lock(&self.net.0);
+        *net.key_lists.entry(doc).or_default() += 1;
         let entries = net.docs.get(&doc).into_iter().flat_map(|d| d.values());
         let mut picking = pick.picking();
         entries
