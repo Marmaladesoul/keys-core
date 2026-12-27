@@ -340,7 +340,8 @@ pub enum SyncPublishStatus {
     /// the vault left the account, and where the recovery code signed the
     /// account's last replacement (`BackupKey::replaced_by_code`) offer to
     /// sync it again (`SyncService::put_back_vault`: a new document and
-    /// keyfile, which the other devices that hold it take up by themselves).
+    /// keyfile, which the other devices that hold it on this document take
+    /// up by themselves).
     /// Never clear the vault's id to keep syncing it as
     /// it is: a vault the list names by no id is outside the account's
     /// checks, so it would publish to this document again. Derived from

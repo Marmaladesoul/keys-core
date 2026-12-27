@@ -4,6 +4,9 @@
 use keys_pairing::vault_seal::MoveKey;
 
 use super::*;
+use crate::backup::BackupKeyRecord;
+use crate::fleet::replacement::ReplacementSigner;
+use crate::test_support::{FIRST_CODE_GENERATION, code_signs, replace_to};
 
 /// The keyfile key and document of the shared vault's epoch `epoch`; its
 /// first are [`World::before`]'s.
@@ -632,6 +635,104 @@ fn a_re_key_that_would_leave_the_vault_wrong_is_refused() {
     );
 }
 
+/// The vault [`World::before`]'s account doesn't index, held here on
+/// `doc_at(4)` under `key_at(4)`.
+const LEFT_OUT: VaultId = [0x5c; 16];
+
+/// Alice's plan to put `vault_id` back into the account as `entries` read, on
+/// `doc` under `key`, for `members`.
+fn put_back(
+    w: &World,
+    backup_key: &BackupKeyRecord,
+    entries: &[FleetEntry],
+    vault_id: VaultId,
+    (doc, key): ([u8; 32], [u8; KEYFILE_KEY_BYTES]),
+    members: &[&Device],
+) -> Result<Vec<FleetRecord>, VaultRekeyRefused> {
+    plan_vault_put_back(
+        &w.read_old(entries).view,
+        &w.account,
+        backup_key,
+        &w.alice.enrolment,
+        &RekeyedVault {
+            vault_id,
+            doc_id: doc,
+            ticket: &doc,
+            factors: &factors(&key),
+            password: PASSWORD,
+            members: members.iter().map(|member| member.id()).collect(),
+            from: MovedFrom {
+                access: &access(&doc_at(4)),
+                keyfile_key: &key_at(4),
+            },
+        },
+        ticket_document,
+    )
+}
+
+/// The backup key of `w`'s account, set up for `account`'s keys.
+fn backup_key_for(w: &World, account: &AccountKeys) -> BackupKeyRecord {
+    BackupKeyRecord::set_up(&w.recovery, account, None).expect("set up")
+}
+
+/// The backup key of `w`'s account, set up for the keys `old` and carried
+/// past their replacement by the account's present ones, signed by `signer`.
+fn backup_key_past(w: &World, old: &AccountKeys, signer: ReplacementSigner<'_>) -> BackupKeyRecord {
+    backup_key_for(w, old)
+        .with_replacement(
+            &replace_to(old, &w.account, signer),
+            &w.account.recovery_public_key(),
+        )
+        .expect("extends")
+}
+
+/// A vault goes back only where the backup key shows that the recovery code
+/// signed the last replacement of the account's keys, and only while the
+/// account has room.
+#[test]
+fn a_vault_is_put_back_only_past_the_codes_replacement_and_where_there_is_room() {
+    let w = World::new();
+    let entries = w.before();
+    let old = w.account.replaced().expect("rng");
+    let plan = |backup_key: &BackupKeyRecord, entries: &[FleetEntry]| {
+        let members = [&w.alice, &w.bob];
+        let place = (doc_at(5), key_at(5));
+        put_back(&w, backup_key, entries, LEFT_OUT, place, &members).map(|_| ())
+    };
+    // The account's own keys signed the last replacement, there was none
+    // since the backup key was set up, or it stops at the keys before.
+    for backup_key in [
+        backup_key_past(&w, &old, ReplacementSigner::AccountKey(&old)),
+        backup_key_for(&w, &w.account),
+        backup_key_for(&w, &old),
+    ] {
+        assert_eq!(
+            plan(&backup_key, &entries),
+            Err(VaultRekeyRefused::NotReplacedByCode)
+        );
+    }
+
+    let by_code = backup_key_past(&w, &old, code_signs(&w.recovery, FIRST_CODE_GENERATION));
+    assert_eq!(plan(&by_code, &entries), Ok(()));
+    let mut full = entries;
+    for n in w.read_old(&full).view.vaults.len()..MAX_ACCOUNT_VAULTS {
+        let n = 0x80 + u8::try_from(n).expect("few enough");
+        let epoch = sign_epoch(
+            &w.account,
+            &[n; 16],
+            &[n; 32],
+            FIRST_VAULT_EPOCH,
+            &key_at(1),
+            &[],
+        );
+        full.push(w.old(&w.bob, &FleetRecord::VaultEpoch(epoch)));
+    }
+    assert_eq!(
+        plan(&by_code, &full),
+        Err(VaultRekeyRefused::Full(AccountFull::Vaults))
+    );
+}
+
 /// A vault the account doesn't index goes back into it at its first epoch,
 /// under the id it had, proven from the document it was on: a device that
 /// still holds it there under the same keyfile can check the move, one the
@@ -639,28 +740,12 @@ fn a_re_key_that_would_leave_the_vault_wrong_is_refused() {
 /// back again.
 #[test]
 fn a_vault_left_out_is_put_back_from_the_document_it_was_on() {
-    const LEFT_OUT: VaultId = [0x5c; 16];
     let w = World::new();
     let mut entries = w.before();
-    let plan = |entries: &[FleetEntry], vault_id, doc: [u8; 32], key, members: &[&Device]| {
-        plan_vault_put_back(
-            &w.read_old(entries).view,
-            &w.account,
-            &w.alice.enrolment,
-            &RekeyedVault {
-                vault_id,
-                doc_id: doc,
-                ticket: &doc,
-                factors: &factors(&key),
-                password: PASSWORD,
-                members: members.iter().map(|member| member.id()).collect(),
-                from: MovedFrom {
-                    access: &access(&doc_at(4)),
-                    keyfile_key: &key_at(4),
-                },
-            },
-            ticket_document,
-        )
+    let old = w.account.replaced().expect("rng");
+    let by_code = backup_key_past(&w, &old, code_signs(&w.recovery, FIRST_CODE_GENERATION));
+    let plan = |entries: &[FleetEntry], vault_id, doc, key, members: &[&Device]| {
+        put_back(&w, &by_code, entries, vault_id, (doc, key), members)
     };
     let both = [&w.alice, &w.bob];
     for (doc, key, members, refused) in [

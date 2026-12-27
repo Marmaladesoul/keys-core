@@ -23,11 +23,13 @@
 //! left, and so from a device since left out of the vault.
 //!
 //! **A vault the account doesn't index is put back the same way**
-//! ([`plan_vault_put_back`]): one Lost or Stolen left out, or a removal wrote
-//! off, still held here on its old document. It keeps its id, so the other
-//! devices that hold it there find it moved on, with the proof, and take it up
-//! by themselves. Two devices that each put it back before the other's reaches
-//! them are two re-keys at once.
+//! ([`plan_vault_put_back`]), where the recovery code signed the account's
+//! last replacement: still held here on its old document. It keeps its id, so
+//! the other devices that hold it on that document find it moved on, with the
+//! proof, and take it up by themselves. One still on a document the vault left
+//! before that can't check the move, as the proofs from older documents went
+//! with the vault's old epoch, and needs its user's word. Two devices that each
+//! put it back before the other's reaches them are two re-keys at once.
 //!
 //! Pure, like the other planners.
 
@@ -35,12 +37,14 @@ use keys_pairing::{AccountKeys, DeviceVaultKey};
 
 use super::index::{FIRST_VAULT_EPOCH, is_current};
 use super::intent::SwitchIntent;
+use super::limits::AccountFull;
 use super::password::PasswordSlot;
 use super::read::FleetView;
 use super::record::{DeviceId, FleetRecord, LeftDocument};
 use super::removal::{RekeyedVault, moved_epoch, next_epoch};
 use super::secrets::SealSecretsError;
 use crate::DeviceEnrolment;
+use crate::backup::BackupKeyRecord;
 use crate::ticket::WriteAccess;
 
 /// Why a vault can't be re-keyed as asked. Nothing is planned.
@@ -61,6 +65,14 @@ pub enum VaultRekeyRefused {
     /// re-key taken up, instead.
     #[error("the account indexes the vault already")]
     AlreadyIndexed,
+    /// The backup key given doesn't show that the recovery code signed the
+    /// last replacement of the account's keys, so a lost device may have, and
+    /// chosen which devices the account has: a vault isn't put back for them.
+    #[error("the recovery code didn't sign the account's last replacement")]
+    NotReplacedByCode,
+    /// The account indexes the most vaults it may.
+    #[error(transparent)]
+    Full(#[from] AccountFull),
     /// The keyfile key the vault opens with here isn't the one the account
     /// committed to for the vault's current epoch.
     #[error("the vault's keyfile key isn't the one the account committed to")]
@@ -189,6 +201,11 @@ pub fn plan_vault_rekey(
 /// missed nothing: an epoch it missed would be another re-key of the vault,
 /// made at once with this one.
 ///
+/// `backup_key` is the account's as this device keeps it: a vault is put back
+/// only where it shows that the recovery code signed the last replacement of
+/// the account's keys ([`BackupKeyRecord::replaced_by_code`]), so that whoever
+/// had the code chose the devices it is sealed to.
+///
 /// `vault.factors` and `write_access` are as for [`plan_vault_rekey`]. Cut
 /// short before the epoch is in, nothing has moved: ask again.
 ///
@@ -197,6 +214,7 @@ pub fn plan_vault_rekey(
 pub fn plan_vault_put_back(
     view: &FleetView,
     account: &AccountKeys,
+    backup_key: &BackupKeyRecord,
     me: &DeviceEnrolment,
     vault: &RekeyedVault<'_>,
     write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
@@ -205,6 +223,10 @@ pub fn plan_vault_put_back(
     if view.vaults.iter().any(|v| v.vault_id == vault.vault_id) {
         return Err(VaultRekeyRefused::AlreadyIndexed);
     }
+    if !backup_key.replaced_by_code(account) {
+        return Err(VaultRekeyRefused::NotReplacedByCode);
+    }
+    view.room_for_vault()?;
     move_vault(
         view,
         account,
