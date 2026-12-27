@@ -226,22 +226,29 @@ let World =
    device and be named by the check. Tombstones and plain successors are
    left out of the follower altogether, which accepts more than the reader
    does: the old account key can tombstone any device, and the replacement
-   outranks any successor. Which devices the replacement names is the
-   user's choice and left out too: it decides who may follow, not what
+   outranks any successor. It ignores which devices the replacement names,
+   too, which again accepts more: the names decide who may follow, not what
    they follow to. Then, as the new identity's, it reads the sealer's
    enrolment there and takes up the account keys sealed to it if they are
    that identity's and the encryption key the replacement signed, under the
    recovery key it holds: the envelope names no sender, so the keys count
-   only as the ones the replacement names. *)
+   only as the ones the replacement names.
+
+   What the names do decide is who was removed: a device reads that from a
+   replacement that doesn't name it. The replacement here names the remover
+   and one device the user keeps, `keptDevice`; any device at all may read
+   it. *)
 
 free skr: sigkey [private].
 free freshIdentity: sigkey [private].
 free freshEncryption: kemsk [private].
+free keptDevice: sigkey [private].
 
 event NewAccount(sigkey, kemsk).
 event Replaced(bitstring, bitstring, bitstring, spkey, kempk).
 event FollowedReplacement(spkey, bitstring, bitstring, bitstring, spkey, kempk).
 event TookUp(spkey, sigkey, kemsk).
+event SawLeftOut(spkey).
 
 (* The new account keys sealed for one remaining device, chosen by its id
    `mid`, in the new document: to the vault key of an enrolment read off
@@ -264,7 +271,7 @@ let FollowReplacement =
   in(net, (repl: bitstring, replSig: bitstring, signer: bitstring, record: bitstring,
            recordSig: bitstring));
   if verify(replacementAuthority(spk(skr), spk(ska)), repl, replSig) then
-  let replacement(=docOf(oldCap), e, check, newId, newEnc, cert) = repl in
+  let replacement(=docOf(oldCap), e, check, newId, newEnc, cert, named) = repl in
   let enrolment(sealer, sealerRelay, sealerVault) = cert in
   if keyid(sealer) = signer then
   if verify(sealer, (signer, record), recordSig) then
@@ -286,6 +293,23 @@ let FollowReplacement =
   if spk(key) = newId && kempub(encKey) = newEnc then
   event TookUp(me, key, encKey).
 
+(* The device the user keeps: honest, and a remaining device like any
+   other. *)
+let KeptDevice =
+  new rk: kemsk; new vk: kemsk;
+  out(net, enrolled(ska, keptDevice, enrolment(spk(keptDevice), kempub(rk), kempub(vk))));
+  insert survivor(spk(keptDevice), keptDevice, rk, vk).
+
+(* A device, any at all, concludes that Lost or Stolen removed it: from a
+   replacement of the document it reads, under the recovery key, that
+   doesn't name it. *)
+let SeeLeftOut =
+  in(net, (me: spkey, repl: bitstring, replSig: bitstring));
+  if verify(replacementAuthority(spk(skr), spk(ska)), repl, replSig) then
+  let replacement(=docOf(oldCap), e, check, newId, newEnc, cert, remaining(a, b)) = repl in
+  if keyid(me) <> a && keyid(me) <> b then
+  event SawLeftOut(me).
+
 let LostWorld =
   out(net, spk(skr));
   out(net, docOf(oldCap));
@@ -304,7 +328,9 @@ let LostWorld =
   let check = mac(newKey, docOf(newCap)) in
   event NewKey(newKey);
   event Replaced(epoch1, newKey, newTicket, spk(newAccount), kempub(newEncryption));
-  let repl = replacement(docOf(oldCap), epoch1, check, spk(newAccount), kempub(newEncryption), certS) in
+  let named = remaining(keyid(spk(skS)), keyid(spk(keptDevice))) in
+  let repl = replacement(docOf(oldCap), epoch1, check, spk(newAccount), kempub(newEncryption),
+                         certS, named) in
   out(net, (repl, sign(skr, repl)));
   (* Signed again by the new identity: the device's signature carries
      over. *)
@@ -313,7 +339,9 @@ let LostWorld =
   | (!SyncLeakedSurvivor)
   | (!SealFor(skS, newKey, newTicket, check))
   | (!SealAccountFor(spk(skS), docOf(newCap), newAccount, newEncryption))
-  | (!FollowReplacement) ).
+  | (!FollowReplacement)
+  | KeptDevice
+  | (!SeeLeftOut) ).
 
 (* ─── Taking up a re-key: the move proof and the commitment ──────────────
 
