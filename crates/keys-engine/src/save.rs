@@ -71,7 +71,7 @@ pub struct SelfWriteSignature {
 ///
 /// Recorded after a successful
 /// [`Engine::ingest_from_kdbx`](crate::engine::Engine::ingest_from_kdbx)
-/// (via [`Engine::record_kdbx_state_signature`](crate::engine::Engine::record_kdbx_state_signature))
+/// (via [`Engine::record_ingested_kdbx_signature`](crate::engine::Engine::record_ingested_kdbx_signature))
 /// and after a successful [`Engine::save_to_kdbx`](crate::engine::Engine::save_to_kdbx)
 /// (automatic — the save path already has the path on hand). Persisted
 /// in the `setting` table so the value survives engine close + reopen.
@@ -133,6 +133,154 @@ impl VouchedFile {
         let file = Self::of(&bytes, signature);
         Ok((bytes, file))
     }
+}
+
+/// What the mirror records of a set of key factors (password + keyfile): the
+/// [`key_factor_check_value`] of those factors, and the KDF parameters it was
+/// derived under. Both come from one unlocked handle, so the value and the
+/// salt behind it never disagree.
+///
+/// The mirror accepts the factors of one record, and of a second from just
+/// before a save that changes them reaches the file until the change is
+/// recorded: a save cut short at either point leaves a file that opens under
+/// one of the two.
+///
+/// [`key_factor_check_value`]: keepass_core::crypto::key_factor_check_value
+//
+// `Debug` is written by hand (below) to keep the check value — a complete
+// offline password verifier, paired with the parameters — out of any
+// formatted output.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct KeyFactorRecord {
+    /// HMAC of the transformed key under the check-value label — proves which
+    /// factors last opened the vault, without revealing key material.
+    pub(crate) check_value: [u8; KEY_FACTOR_CHECK_VALUE_LEN],
+    /// The KDF parameters (a `VariantDictionary` encoding) `check_value` was
+    /// derived under, so a candidate can be re-derived under exactly these
+    /// when a file carries another salt. For a KDBX3 vault they are its
+    /// AES-KDF transform seed and round count, encoded the same way.
+    pub(crate) kdf_params: Vec<u8>,
+}
+
+/// The length of a [`keepass_core::crypto::key_factor_check_value`].
+const KEY_FACTOR_CHECK_VALUE_LEN: usize = 32;
+
+impl core::fmt::Debug for KeyFactorRecord {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeyFactorRecord")
+            .field("check_value", &"<redacted>")
+            .field(
+                "kdf_params",
+                &format_args!("<{} bytes>", self.kdf_params.len()),
+            )
+            .finish()
+    }
+}
+
+impl KeyFactorRecord {
+    /// Read the factor record a vault file was just opened or written under,
+    /// from its unlocked handle.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Serialise`] if a KDBX3 file's KDF settings can't be
+    /// encoded.
+    pub(crate) fn of(unlocked: &Kdbx<Unlocked>) -> Result<Self, EngineError> {
+        let kdf_params = match &unlocked.outer_header().version_fields {
+            keepass_core::format::VersionFields::V4 { kdf_parameters, .. } => {
+                kdf_parameters.clone()
+            }
+            keepass_core::format::VersionFields::V3 {
+                transform_seed,
+                transform_rounds,
+                ..
+            } => keepass_core::format::KdfParams::AesKdf {
+                seed: transform_seed.0,
+                rounds: *transform_rounds,
+            }
+            .to_var_dictionary_blob()
+            .map_err(|e| EngineError::Serialise(format!("encode the KDF settings: {e}")))?,
+        };
+        Ok(Self {
+            check_value: unlocked.key_factor_check_value(),
+            kdf_params,
+        })
+    }
+
+    /// The one of `recorded` that `key` is, if any: one KDF run for each, under
+    /// the salt and settings it was recorded with.
+    pub(crate) fn opened_by(
+        key: &CompositeKey,
+        recorded: &[Self],
+    ) -> Result<Option<Self>, EngineError> {
+        for record in recorded {
+            let params = crate::meta::decode_kdf_params(&record.kdf_params)?;
+            let transformed =
+                keepass_core::crypto::derive_transformed_key(key, &params).map_err(|_| {
+                    EngineError::Serialise("derive the key to check it against the vault's".into())
+                })?;
+            let value = keepass_core::crypto::key_factor_check_value(&transformed);
+            if record.has_check_value(&value) {
+                return Ok(Some(record.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether these are the same factors under the same salt.
+    pub(crate) fn is_one_of(&self, recorded: &[Self]) -> bool {
+        recorded
+            .iter()
+            .any(|record| record.has_check_value(&self.check_value))
+    }
+
+    fn has_check_value(&self, value: &[u8; KEY_FACTOR_CHECK_VALUE_LEN]) -> bool {
+        use subtle::ConstantTimeEq;
+        self.check_value[..].ct_eq(&value[..]).into()
+    }
+
+    /// The setting row this is stored as: the check value, then the parameters.
+    pub(crate) fn to_row(&self) -> Vec<u8> {
+        [&self.check_value[..], &self.kdf_params].concat()
+    }
+
+    /// # Errors
+    ///
+    /// [`EngineError::MirrorNeedsRebuild`] for a row too short to hold one. It
+    /// is damage, and reading it as "nothing recorded" would accept any
+    /// password.
+    pub(crate) fn from_row(row: &[u8]) -> Result<Self, EngineError> {
+        let (check_value, kdf_params) = row
+            .split_first_chunk()
+            .ok_or(EngineError::MirrorNeedsRebuild)?;
+        Ok(Self {
+            check_value: *check_value,
+            kdf_params: kdf_params.to_vec(),
+        })
+    }
+}
+
+/// A change of the vault's password or keyfile made outside this mirror, which
+/// the user has confirmed by giving the factors the vault had. See
+/// [`Engine::reconcile_after_key_change`](crate::engine::Engine::reconcile_after_key_change).
+#[derive(Clone, Copy)]
+pub struct KeyChange<'a> {
+    /// The factors the vault had: the ones this mirror recorded.
+    pub previous: &'a CompositeKey,
+    pub end_on: EndOn,
+}
+
+/// Which factors a vault ends on when its file opens under others than its
+/// mirror recorded. Knowing the recorded ones doesn't say the change is
+/// wanted, so the caller says which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndOn {
+    /// The ones the mirror recorded: the file is a restored backup, or the
+    /// change isn't wanted. The file is then owed a save under them
+    /// ([`Engine::restore_recorded_key`](crate::engine::Engine::restore_recorded_key)).
+    Recorded,
+    /// The ones the file opens under.
+    Opened,
 }
 
 /// How much of the mirror a [`VouchedFile`] holds, as reported with it.
@@ -255,7 +403,7 @@ pub(crate) fn mirror_moved_since(
 impl KdbxStateSignature {
     /// Stat `path` and build a signature from its `(mtime, size)` —
     /// the same truncating-millisecond formula
-    /// [`Engine::record_kdbx_state_signature`](crate::engine::Engine::record_kdbx_state_signature)
+    /// [`Engine::record_ingested_kdbx_signature`](crate::engine::Engine::record_ingested_kdbx_signature)
     /// persists, so a caller-side comparison can never drift from the
     /// recorded value.
     ///
@@ -317,14 +465,15 @@ pub(crate) fn save(
     kdbx: &mut Kdbx<Unlocked>,
     temp_dir: Option<&Path>,
 ) -> Result<(VouchedFile, i64), EngineError> {
+    let opened = KeyFactorRecord::of(kdbx)?;
     save_inner(
         engine,
         path,
         kdbx,
         temp_dir,
+        &opened,
         None,
         Destination::VaultFile,
-        false,
     )
 }
 
@@ -333,7 +482,7 @@ pub(crate) fn save(
 pub(crate) fn save_new(
     engine: &mut Engine,
     path: &Path,
-    envelope: &mut Kdbx<Unlocked>,
+    envelope: &mut NewEnvelope,
     role: NewFileRole,
     temp_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
@@ -341,8 +490,8 @@ pub(crate) fn save_new(
         NewFileRole::VaultFile => Destination::NewVaultFile,
         NewFileRole::Copy => Destination::NewCopy,
     };
-    let (written, seq_at_start) =
-        save_inner(engine, path, envelope, temp_dir, None, destination, false)?;
+    let NewEnvelope { kdbx, key } = envelope;
+    let (written, seq_at_start) = save_inner(engine, path, kdbx, temp_dir, key, None, destination)?;
     if role == NewFileRole::Copy {
         return Ok(());
     }
@@ -367,8 +516,10 @@ pub(crate) fn save_new(
     // display could read stale until a reconcile; the data is intact.)
     // Surface it typed so the caller keeps the new file rather than treating
     // the save as failed.
-    engine
-        .settle_new_file(&written, envelope.outer_header(), seq_at_start)
+    KeyFactorRecord::of(kdbx)
+        .and_then(|factors| {
+            engine.settle_new_file(&written, kdbx.outer_header(), seq_at_start, &factors)
+        })
         .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;
     Ok(())
 }
@@ -386,26 +537,47 @@ pub enum NewFileRole {
     Copy,
 }
 
-/// The KDF settings a new envelope for this vault is minted at: those its
-/// mirror recorded, from
-/// [`Engine::new_envelope_settings`](crate::engine::Engine::new_envelope_settings).
-/// Detached from the engine so the derivation needn't hold it.
-pub struct NewEnvelopeSettings(pub(crate) keepass_core::format::KdfParams);
+/// What a new envelope for this vault is minted with, from
+/// [`Engine::new_envelope_settings`](crate::engine::Engine::new_envelope_settings):
+/// the KDF settings its mirror recorded, and the key factors it accepts.
+/// Detached from the engine so the derivations needn't hold it.
+pub struct NewEnvelopeSettings {
+    pub(crate) kdf: keepass_core::format::KdfParams,
+    pub(crate) accepted: Vec<KeyFactorRecord>,
+}
+
+/// An empty envelope keyed by a vault's own key, for
+/// [`Engine::save_to_new_kdbx`](crate::engine::Engine::save_to_new_kdbx).
+/// Only [`NewEnvelopeSettings::mint`] makes one.
+pub struct NewEnvelope {
+    kdbx: Kdbx<Unlocked>,
+    /// The key, as the mirror recorded it if it's the vault's.
+    key: KeyFactorRecord,
+}
 
 impl NewEnvelopeSettings {
     /// Mint an empty KDBX4 envelope keyed by `key`: AES-256-CBC, these KDF
-    /// settings, every seed fresh. Slow: it runs the key derivation.
+    /// settings, every seed fresh. Slow: it runs the key derivation, and once
+    /// more to look `key` up among the vault's. Any other is refused when it's
+    /// saved.
     ///
     /// # Errors
     ///
-    /// [`EngineError::Serialise`] if the OS random source or the derivation
+    /// [`EngineError::Serialise`] if the OS random source or a derivation
     /// fails.
-    pub fn mint(&self, key: &CompositeKey) -> Result<Kdbx<Unlocked>, EngineError> {
+    pub fn mint(&self, key: &CompositeKey) -> Result<NewEnvelope, EngineError> {
         // The name is never written: a save replaces the empty vault's
         // contents, name and root group included.
-        Kdbx::create_empty_v4(key, "")
-            .and_then(|mut kdbx| kdbx.rekey_with_kdf(key, &self.0).map(|()| kdbx))
-            .map_err(|e| EngineError::Serialise(format!("create a new vault envelope: {e}")))
+        let kdbx = Kdbx::create_empty_v4(key, "")
+            .and_then(|mut kdbx| kdbx.rekey_with_kdf(key, &self.kdf).map(|()| kdbx))
+            .map_err(|e| EngineError::Serialise(format!("create a new vault envelope: {e}")))?;
+        // The envelope's salt is new, so the save can't tell from the envelope
+        // whether this is the vault's key.
+        let key = match KeyFactorRecord::opened_by(key, &self.accepted)? {
+            Some(recorded) => recorded,
+            None => KeyFactorRecord::of(&kdbx)?,
+        };
+        Ok(NewEnvelope { kdbx, key })
     }
 }
 
@@ -422,6 +594,7 @@ pub(crate) fn save_rekeyed(
     engine: &mut Engine,
     path: &Path,
     kdbx: &mut Kdbx<Unlocked>,
+    held: &KeyFactorRecord,
     new_key: &CompositeKey,
     temp_dir: Option<&Path>,
 ) -> Result<VouchedFile, EngineError> {
@@ -430,13 +603,9 @@ pub(crate) fn save_rekeyed(
         path,
         kdbx,
         temp_dir,
+        held,
         Some(new_key),
         Destination::VaultFile,
-        // A re-key rotates only the crypto envelope (fresh salt and seeds); the
-        // KDF COST is unchanged, so the recorded KDF facts still match the file
-        // and a written-but-unrecorded re-key is marked merged like a plain
-        // save. KDF-cost changes go through `save_adopting_kdf`.
-        false,
     )?;
     Ok(written)
 }
@@ -455,6 +624,7 @@ pub(crate) fn save_adopting_kdf(
     engine: &mut Engine,
     path: &Path,
     kdbx: &mut Kdbx<Unlocked>,
+    held: &KeyFactorRecord,
     temp_dir: Option<&Path>,
 ) -> Result<(VouchedFile, i64), EngineError> {
     save_inner(
@@ -462,9 +632,9 @@ pub(crate) fn save_adopting_kdf(
         path,
         kdbx,
         temp_dir,
+        held,
         None,
-        Destination::VaultFile,
-        true,
+        Destination::VaultFileAtNewKdfCost,
     )
 }
 
@@ -600,12 +770,11 @@ fn save_inner(
     path: &Path,
     kdbx: &mut Kdbx<Unlocked>,
     temp_dir: Option<&Path>,
+    // The factors the caller holds the vault by. Refused unless the mirror
+    // still accepts them.
+    held: &KeyFactorRecord,
     rekey: Option<&CompositeKey>,
     destination: Destination,
-    // Whether this save changes the vault's KDF COST (a peer-KDF adoption). A
-    // re-key that only rotates the envelope is not that. Gates the merged-file
-    // mark in `record_after_write`.
-    kdf_changed: bool,
 ) -> Result<(VouchedFile, i64), EngineError> {
     // A mirror that never captured its file's facets would write a file
     // without them: refuse before anything is projected or written.
@@ -658,6 +827,10 @@ fn save_inner(
             .map_err(|e| EngineError::Serialise(e.to_string()))?;
     }
 
+    // The key factors this file is being written under — read after any
+    // re-key. Recorded with the correspondence below.
+    let factors = KeyFactorRecord::of(kdbx)?;
+
     // 3. Serialise.
     let bytes = kdbx
         .save_to_bytes()
@@ -668,12 +841,18 @@ fn save_inner(
     //    rename gap rather than the whole projection. A write that refuses
     //    any file at the path has nothing to check.
     let existing = match destination {
-        Destination::VaultFile => {
+        Destination::VaultFile | Destination::VaultFileAtNewKdfCost => {
             ensure_replaceable(engine, path)?;
             Existing::Replace
         }
         Destination::NewVaultFile | Destination::NewCopy => Existing::Refuse,
     };
+    // Nor in anyone's hands but the vault's: this is the one place every save
+    // passes, so a file with an old password is never saved over or carried
+    // on from, whoever calls. Here rather than at the start so that a change
+    // another process made while this save ran is seen.
+    let next = (!matches!(destination, Destination::NewCopy)).then_some(&factors);
+    engine.admit_save(held, next)?;
     let written_file = write_durably(path, &bytes, temp_dir, existing)?;
     // The bytes are durably on disk now, whatever the bookkeeping below does.
     #[cfg(feature = "test-hooks")]
@@ -695,7 +874,7 @@ fn save_inner(
         written_file,
         seq_at_start,
         destination,
-        kdf_changed,
+        &factors,
     )
     .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))
 }
@@ -714,7 +893,7 @@ fn record_after_write(
     written_file: File,
     seq_at_start: i64,
     destination: Destination,
-    kdf_changed: bool,
+    factors: &KeyFactorRecord,
 ) -> Result<(VouchedFile, i64), EngineError> {
     let written_meta = written_signature(path, written_file)?;
     let signature = KdbxStateSignature::from_metadata(&written_meta)?;
@@ -761,7 +940,7 @@ fn record_after_write(
     // `SaveDue` path, which opens under no approval and would spin on
     // `KdfApprovalRequired`. A plain re-key keeps the KDF cost — its recorded
     // facts still match the file — so it IS marked merged, like any save.
-    if !kdf_changed {
+    if !matches!(destination, Destination::VaultFileAtNewKdfCost) {
         let recorded = engine.kdbx_state_signature()?;
         engine.set_merged_file(signature, recorded);
     }
@@ -781,7 +960,7 @@ fn record_after_write(
     // start, not as of now. The file is vouched for by the bytes just written;
     // the stat is only the hint that goes with them, and it is of the file
     // this save wrote, whatever is at `path` now.
-    engine.record_kdbx_correspondence(written, seq_at_start)?;
+    engine.record_kdbx_correspondence(written, seq_at_start, factors)?;
 
     // Sweep the mirror's attachment blob pool — the mirror-side twin of
     // keepass-core's save-time `gc_binaries_pool` for the file just written.
@@ -882,6 +1061,9 @@ pub fn write_new_atomically(
 enum Destination {
     /// Its file: replaced, if it is one the mirror has absorbed.
     VaultFile,
+    /// Its file, replaced by one at another KDF cost: a peer's settings
+    /// adopted. A re-key that only rotates the envelope isn't that.
+    VaultFileAtNewKdfCost,
     /// Its file from now on, which must not exist yet.
     NewVaultFile,
     /// A copy, which must not exist yet and records nothing.
@@ -1282,7 +1464,8 @@ mod tests {
         let mut again = reopen(&kdbx_path);
         let new_key = CompositeKey::from_password(b"a new password");
         crate::save::arm_post_write_failure();
-        let err = save_rekeyed(&mut engine, &kdbx_path, &mut again, &new_key, None)
+        let err = engine
+            .rekey_to_kdbx(&kdbx_path, &mut again, &new_key, None)
             .expect_err("the post-write bookkeeping failure surfaces as an error");
         assert!(
             matches!(err, EngineError::SaveWrittenNotRecorded(_)),
@@ -1343,5 +1526,130 @@ mod tests {
         std::fs::write(&theirs, b"someone else's").expect("other file");
         std::fs::rename(&theirs, &path).expect("rename over");
         assert_eq!(written_signature(&path, written).expect("stat").len(), 4);
+    }
+
+    /// An engine whose mirror has recorded `composite()` as the factors that
+    /// open its vault file, with the vault's path.
+    fn engine_recording_password(dir: &Path) -> (Engine, PathBuf) {
+        let db_path = dir.join("mirror.db");
+        let kdbx_path = dir.join("vault.kdbx");
+        let mut kdbx =
+            Kdbx::create_empty_v4_with_protector(&composite(), "test", Some(protector()))
+                .expect("create empty vault");
+        let root = kdbx.vault().root.id;
+        kdbx.add_entry(root, NewEntry::new("seed"))
+            .expect("seed entry");
+        let mut engine = Engine::open(&db_path, &FixedKey, protector(), None).expect("open engine");
+        engine.ingest_from_kdbx(&kdbx).expect("ingest");
+        engine
+            .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+            .expect("the initial save records the factors");
+        engine
+            .ingest_from_kdbx(&reopen(&kdbx_path))
+            .expect("re-ingest from the saved file");
+        (engine, kdbx_path)
+    }
+
+    #[test]
+    fn other_factors_are_refused_unless_the_recorded_ones_vouch_for_them() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (engine, kdbx_path) = engine_recording_password(dir.path());
+        // The same vault under a different password than the record.
+        let other_key = CompositeKey::from_password(b"a-different-master");
+        let mut other = reopen(&kdbx_path);
+        other.rekey(&other_key).expect("change the password");
+
+        // No previous offered: refused.
+        let refused = |previous: Option<&CompositeKey>| {
+            let change = previous.map(|previous| KeyChange {
+                previous,
+                end_on: EndOn::Opened,
+            });
+            matches!(
+                engine.check_factors(&other, &other_key, change),
+                Err(EngineError::OtherKeyFactors),
+            )
+        };
+        assert!(refused(None));
+        // A previous that itself doesn't match the record: still refused.
+        let wrong_previous = CompositeKey::from_password(b"not-what-was-recorded");
+        assert!(refused(Some(&wrong_previous)));
+        assert!(
+            engine
+                .check_factors(
+                    &other,
+                    &other_key,
+                    Some(KeyChange {
+                        previous: &composite(),
+                        end_on: EndOn::Opened,
+                    }),
+                )
+                .expect("the recorded factors vouch for the file")
+                .key_changed,
+        );
+    }
+
+    /// Replacing the whole mirror is held to its record like a merge is.
+    #[test]
+    fn a_file_under_another_key_never_replaces_the_mirror() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut engine, _kdbx_path) = engine_recording_password(dir.path());
+        let other_key = CompositeKey::from_password(b"a-different-master");
+        let other = Kdbx::create_empty_v4_with_protector(&other_key, "other", Some(protector()))
+            .expect("create a vault under other factors");
+        assert!(matches!(
+            engine.ingest_from_kdbx(&other),
+            Err(EngineError::OtherKeyFactors),
+        ));
+        let titles: i64 = engine
+            .conn()
+            .query_row("SELECT count(*) FROM entry", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(titles, 1, "the seed entry is still there");
+    }
+
+    /// Another process changed the key while this one merged the file as it
+    /// was before: its record stands.
+    #[test]
+    fn a_merge_never_records_over_a_change_made_while_it_ran() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut engine, kdbx_path) = engine_recording_password(dir.path());
+        let mut before = reopen(&kdbx_path);
+        let merged = KeyFactorRecord::of(&before).expect("factors");
+        let new_key = CompositeKey::from_password(b"the vault's new password");
+        engine
+            .rekey_to_kdbx(&kdbx_path, &mut before, &new_key, None)
+            .expect("the change");
+
+        engine
+            .record_merged_key_factors(&merged, std::slice::from_ref(&merged))
+            .expect("nothing to record");
+        assert!(matches!(
+            engine.ensure_accepts(&merged),
+            Err(EngineError::OtherKeyFactors),
+        ));
+    }
+
+    #[test]
+    fn damaged_recorded_factors_are_never_read_as_none() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (engine, kdbx_path) = engine_recording_password(dir.path());
+        // Cut the recorded factors short: damage, which must not read as
+        // "nothing recorded" and so accept any password.
+        engine
+            .conn()
+            .execute(
+                "UPDATE setting SET value = ?1 WHERE key = 'kdbx_key_factors'",
+                rusqlite::params![vec![0u8; 5]],
+            )
+            .expect("corrupt the check-value row");
+        let handle = reopen(&kdbx_path);
+        assert!(
+            matches!(
+                engine.check_factors(&handle, &composite(), None),
+                Err(EngineError::MirrorNeedsRebuild),
+            ),
+            "a present-but-malformed check value must fail closed, not accept as-is",
+        );
     }
 }

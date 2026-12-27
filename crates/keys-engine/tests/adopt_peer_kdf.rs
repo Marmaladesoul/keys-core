@@ -307,7 +307,10 @@ fn an_adoption_refuses_a_kdf_the_vault_files_format_cannot_carry() {
     let local = unlock(&vault);
     engine.ingest_from_kdbx(&local).expect("ingest");
     engine
-        .record_kdbx_state_signature(keys_engine::VouchedFile::read(&vault).expect("read").1)
+        .record_ingested_kdbx_signature(
+            keys_engine::VouchedFile::read(&vault).expect("read").1,
+            &local,
+        )
         .expect("record signature");
 
     let mut copy = unlock(&vault);

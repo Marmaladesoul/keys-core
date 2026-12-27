@@ -2545,7 +2545,7 @@ dependencies = [
 [[package]]
 name = "keepass-core"
 version = "0.0.0"
-source = "git+https://github.com/Marmaladesoul/keepass-core?rev=1710ad67047a9c5c8fcaaf5e6f1a9f9f6dcc6a22#1710ad67047a9c5c8fcaaf5e6f1a9f9f6dcc6a22"
+source = "git+https://github.com/Marmaladesoul/keepass-core?rev=5ffe987d09f7873e736ab0e764b14f9534c02409#5ffe987d09f7873e736ab0e764b14f9534c02409"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.0",
@@ -2571,7 +2571,7 @@ dependencies = [
 [[package]]
 name = "keepass-merge"
 version = "0.0.0"
-source = "git+https://github.com/Marmaladesoul/keepass-core?rev=1710ad67047a9c5c8fcaaf5e6f1a9f9f6dcc6a22#1710ad67047a9c5c8fcaaf5e6f1a9f9f6dcc6a22"
+source = "git+https://github.com/Marmaladesoul/keepass-core?rev=5ffe987d09f7873e736ab0e764b14f9534c02409#5ffe987d09f7873e736ab0e764b14f9534c02409"
 dependencies = [
  "chrono",
  "keepass-core",
@@ -2644,6 +2644,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "url",

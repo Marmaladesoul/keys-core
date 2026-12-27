@@ -97,7 +97,10 @@ fn settled_engine() -> (Engine, uuid::Uuid, Kdbx<Unlocked>, tempfile::TempDir) {
     let mut engine = open_engine(&db_path);
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine
-        .record_kdbx_state_signature(keys_engine::VouchedFile::read(&kdbx_path).expect("read").1)
+        .record_ingested_kdbx_signature(
+            keys_engine::VouchedFile::read(&kdbx_path).expect("read").1,
+            &kdbx,
+        )
         .expect("record signature");
     (engine, root, kdbx, dir)
 }
@@ -176,8 +179,9 @@ fn unsaved_mutation_reads_back_dirty_after_reopen() {
         let mut engine = open_engine(&db_path);
         engine.ingest_from_kdbx(&kdbx).expect("ingest");
         engine
-            .record_kdbx_state_signature(
+            .record_ingested_kdbx_signature(
                 keys_engine::VouchedFile::read(&kdbx_path).expect("read").1,
+                &kdbx,
             )
             .expect("record signature");
         engine

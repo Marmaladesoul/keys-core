@@ -429,9 +429,20 @@ pub enum EngineError {
     /// adoption. The owed-save path reports the same outcome as
     /// [`crate::SaveOwedError::WrittenNotRecorded`].
     ///
-    /// Last in the enum so no earlier variant's wire index moves.
     #[error("the vault file was written, but recording the save did not complete")]
     SaveWrittenNotRecorded,
+
+    /// The file opened, but under key factors (password + keyfile) other
+    /// than the ones that last opened this vault: it's an older copy, from
+    /// before they were changed, or they were changed in another app. Nothing
+    /// was merged and nothing written.
+    ///
+    /// Contract: ask for the ones the vault had and call
+    /// [`crate::Engine::sync_after_key_change`].
+    ///
+    /// Last in the enum so no earlier variant's wire index moves.
+    #[error("this vault file opens under another password or keyfile than the vault last had")]
+    OtherKeyFactors,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -494,6 +505,10 @@ impl From<keys_engine::EngineError> for EngineError {
             // a re-key above all — knows the write took effect and must adopt
             // the new factors rather than treat it as a failure.
             E::SaveWrittenNotRecorded(_) => Self::SaveWrittenNotRecorded,
+            // An older copy that opens only under a superseded password/
+            // keyfile — kept typed so a client can say "this copy is out of
+            // date" rather than a bare internal error.
+            E::OtherKeyFactors => Self::OtherKeyFactors,
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on

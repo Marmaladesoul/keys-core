@@ -87,6 +87,7 @@ ingest-ancestor-settles.sh 2
 kdbx-text-domain.sh 4
 kdf-approval.sh 11
 keepass2-otp-fields.sh 5
+key-changed-in-another-app.sh 14
 keyfile-peer-sync.sh 1
 keyfile-vault.sh 9
 keysbackup.sh 6
@@ -102,6 +103,7 @@ move-within-bin.sh 2
 nil-root-stamped-identity.sh 6
 noop-save-no-history.sh 1
 offline-divergence.sh 1
+old-copy-old-password.sh 2
 older-file-under-conflict.sh 3
 other-app-settings-survive.sh 3
 pairing-adversarial.sh 0

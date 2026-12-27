@@ -54,7 +54,7 @@ use keys_ffi::{
     AttachmentChoiceFfi, AttachmentChoiceKindFfi, AttachmentEdits, ConflictPayloadFfi,
     ConflictSideFfi, CreatedEntry, DeleteEditChoiceEntryFfi, DeleteEditChoiceFfi, Engine,
     EngineEntryUpdate, EntryAttachmentChoiceFfi, EntryFieldChoiceFfi, EntryIconChoiceFfi,
-    EntrySave, FieldChoiceFfi, IconRef, KdfCeilingProfile, KdfSettings, LostConflicts,
+    EntrySave, FieldChoiceFfi, IconRef, KdfCeilingProfile, KdfSettings, KeyToKeep, LostConflicts,
     NewAttachment, NewCustomField, NewEntryFields, Page, ParkConflictsResultFfi, RecycleBinFilter,
     ResolutionFfi, SearchScope, SelfHealingOpen, SettledPartFfi, SidecarRebuildReason,
     SyncWithDiskFfi, VaultIdentityVerdict, create_vault as ffi_create_vault,
@@ -136,6 +136,15 @@ struct Cli {
     /// for a credential provider extension.
     #[arg(long = "kdf-ceiling", global = true, value_enum, default_value_t = CeilingArg::Standard)]
     kdf_ceiling: CeilingArg,
+}
+
+/// `sync-after-key-change --keep` values.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Keep {
+    /// What the vault had.
+    Previous,
+    /// What its file opens under.
+    File,
 }
 
 /// `--kdf-ceiling` values.
@@ -1203,14 +1212,35 @@ enum Command {
         #[arg(long)]
         new_keyfile: Option<PathBuf>,
     },
+    /// Take a vault file that opens under another password or keyfile than the
+    /// vault had (`Engine::sync_after_key_change`), as after a refusal with
+    /// `OtherKeyFactors`.
+    ///
+    /// `$KEYHOLE_PASSWORD` and `--keyfile` open the file, as for every verb.
+    /// What the vault had is read from `$KEYHOLE_PREVIOUS_PASSWORD` and
+    /// `--previous-keyfile`.
+    SyncAfterKeyChange {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// Environment variable holding the password the vault had.
+        #[arg(long, default_value = "KEYHOLE_PREVIOUS_PASSWORD")]
+        previous_password_env: String,
+        /// Path to the keyfile the vault had, if it had one.
+        #[arg(long)]
+        previous_keyfile: Option<PathBuf>,
+        /// Which the vault keeps: `previous`, what it had, or `file`, what
+        /// its file opens under.
+        #[arg(long, value_enum, default_value = "previous")]
+        keep: Keep,
+    },
     /// Write the vault's mirror to a NEW .kdbx at `new_path` — the recovery
     /// for a vault whose file is gone, so it opens the mirror alone and
     /// works with no file at `vault`. The new file is the same vault, keyed
     /// by the password (and `--keyfile`) given. A file already at `new_path`
     /// is refused.
     ///
-    /// The password is NOT checked: with no file there is nothing to check
-    /// it against. A client verifies it first (see `save_to_new_kdbx`).
+    /// With no file to open, the password and keyfile are checked against
+    /// those the mirror recorded (see `save_to_new_kdbx`).
     SaveAs {
         /// Path the vault's mirror belongs to; the file itself may be gone.
         vault: PathBuf,
@@ -3259,6 +3289,23 @@ async fn main() -> Result<()> {
             session.rekey(new_password, new_keyfile).await?;
             session.finish().await?;
         }
+        Command::SyncAfterKeyChange {
+            vault,
+            previous_password_env,
+            previous_keyfile,
+            keep,
+        } => {
+            let previous_password = read_password(&previous_password_env)?;
+            let previous_keyfile = previous_keyfile
+                .map(|p| std::fs::read(&p).with_context(|| format!("read keyfile {}", p.display())))
+                .transpose()?;
+            let session =
+                Session::open_mirror(&vault, &password, clock_ms, uuid_seed, keyfile.clone())
+                    .await?;
+            session
+                .sync_after_key_change(previous_password, previous_keyfile, keep)
+                .await?;
+        }
         Command::SaveAs {
             vault,
             new_path,
@@ -3627,6 +3674,33 @@ impl Session {
             .await
             .map_err(|e| anyhow::anyhow!("rekey_to_kdbx: {e:?}"))?;
         println!("re-keyed {} and saved to disk", self.vault_path.display());
+        Ok(())
+    }
+
+    /// Take a file whose key isn't the vault's, given both.
+    async fn sync_after_key_change(
+        &self,
+        previous_password: String,
+        previous_keyfile: Option<Vec<u8>>,
+        keep: Keep,
+    ) -> Result<()> {
+        self.engine
+            .sync_after_key_change(
+                self.vault_path.to_string_lossy().into_owned(),
+                self.password.clone(),
+                self.keyfile.clone(),
+                previous_password,
+                previous_keyfile,
+                match keep {
+                    Keep::Previous => KeyToKeep::Previous,
+                    Keep::File => KeyToKeep::FromFile,
+                },
+                None,
+                kdf::approved(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("sync_after_key_change: {e:?}"))?;
+        println!("synced {}", self.vault_path.display());
         Ok(())
     }
 

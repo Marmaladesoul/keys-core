@@ -1004,6 +1004,7 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     composite_key: &CompositeKey,
     _now: chrono::DateTime<chrono::Utc>,
     kdf: KdfPolicy<'_>,
+    change: Option<crate::save::KeyChange<'_>>,
 ) -> Result<DiskReconcile, EngineError> {
     // The disk file is one peer under Owner::File — the
     // file-watcher / Syncthing / external-client path. It is the vault's own
@@ -1014,16 +1015,29 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     let disk = parse_kdbx_header(bytes)?;
     kdf_cost::check_vault_header(&disk, recorded_kdf_cost(engine)?.as_ref(), kdf)?;
     let disk = unlock_kdbx(engine, disk, composite_key)?;
+    let admitted = engine.check_factors(&disk, composite_key, change)?;
     let ingested = ingest_kdbx_as_owner(engine, &disk, Owner::File)?;
     // This mirror now saves under this file's envelope, so its recorded
     // cipher / KDF cost follow the file — recorded only once the file has
     // decrypted and passed the replica gate inside the ingest.
     crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), disk.outer_header())?;
+    // So do its key factors, salt included: what a save into this envelope is
+    // held to. Unless the file is to be put back under the recorded ones.
+    let key_owed =
+        admitted.key_changed && change.is_some_and(|c| c.end_on == crate::save::EndOn::Recorded);
+    if !key_owed {
+        engine.record_merged_key_factors(
+            &crate::save::KeyFactorRecord::of(&disk)?,
+            &admitted.accepted,
+        )?;
+    }
     Ok(DiskReconcile {
         result: ingested.result,
         read,
         settled: ingested.settled,
         shortfall: ingested.shortfall,
+        key_changed: admitted.key_changed,
+        key_owed,
     })
 }
 
@@ -1221,6 +1235,9 @@ pub(crate) fn adopt_peer_kdf(
         crate::identity::file_identity(&template),
         &template.vault().meta.custom_data,
     )?;
+    let opened_by = crate::save::KeyFactorRecord::of(&template)?;
+    // Before the peer is merged, as nothing should come in with a refusal.
+    engine.ensure_accepts(&opened_by)?;
     // The peer must open before the vault pays for a re-key to its settings.
     let peer = unlock_kdbx(engine, peer, composite_key)?;
     template
@@ -1237,7 +1254,7 @@ pub(crate) fn adopt_peer_kdf(
     // file reading `Changed` (healed through the merge path, which honours KDF
     // approval), not marked merged and routed to the direct save path.
     let (written, seq_at_start) =
-        crate::save::save_adopting_kdf(engine, vault_path, &mut template, temp_dir)?;
+        crate::save::save_adopting_kdf(engine, vault_path, &mut template, &opened_by, temp_dir)?;
     // The adopted settings become the recorded ones, and the file just written
     // holds them, so settle the watermark past the fact rows — unless another
     // writer moved the mirror while the save ran, in which case the file lacks
@@ -1263,8 +1280,10 @@ pub(crate) fn adopt_peer_kdf(
     // approved cost) accepts a file already at that cost. Surface it typed so
     // the caller keeps the adopted file rather than treating the adoption as
     // failed.
-    engine
-        .settle_new_file(&written, template.outer_header(), seq_at_start)
+    crate::save::KeyFactorRecord::of(&template)
+        .and_then(|factors| {
+            engine.settle_new_file(&written, template.outer_header(), seq_at_start, &factors)
+        })
         .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;
     // Only now, so a failed save leaves this copy to be asked about again.
     if ingested.settled {
@@ -1347,6 +1366,11 @@ pub(crate) struct DiskReconcile {
     /// See [`OwnerIngest::settled`].
     pub(crate) settled: bool,
     pub(crate) shortfall: FileShortfall,
+    /// The file opened under other key factors than the mirror recorded.
+    pub(crate) key_changed: bool,
+    /// The vault keeps the recorded ones, so the file is owed a write under
+    /// them.
+    pub(crate) key_owed: bool,
 }
 
 /// What a reconcile found the vault file and the mirror to hold differently,

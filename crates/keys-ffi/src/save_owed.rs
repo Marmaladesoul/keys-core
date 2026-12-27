@@ -166,12 +166,20 @@ pub enum SaveOwedError {
     /// don't tell the user that nothing was saved, don't undo the edit, and
     /// keep the mirror, even where closing would delete it: a later call, once
     /// the fault has passed, records the write. Don't call again at once, as
-    /// each call may write the whole file more than once. Last in the enum so
-    /// no earlier variant's wire index moves.
+    /// each call may write the whole file more than once. Kept ahead of only
+    /// the variants appended after it, so no earlier variant's wire index
+    /// moves.
     #[error(
         "the vault file was written but the save could not be recorded; it will be with a later save"
     )]
     WrittenNotRecorded,
+
+    /// The file the save opened is not the one the mirror recorded as this
+    /// vault's: it opens under another password or keyfile. Nothing is
+    /// written. As [`crate::EngineError::OtherKeyFactors`]. Appended after
+    /// `WrittenNotRecorded` so no earlier variant's wire index moves.
+    #[error("this vault file opens under another password or keyfile than the vault last had")]
+    OtherKeyFactors,
 }
 
 /// A vault's key factors, held for as long as one call runs.
@@ -182,7 +190,14 @@ pub(crate) struct KeyFactors {
 }
 
 impl KeyFactors {
-    fn composite(&self) -> Result<CompositeKey, StepError> {
+    pub(crate) fn new(password: String, keyfile: Option<Vec<u8>>) -> Self {
+        Self {
+            password: SecretString::from(password),
+            keyfile: keyfile.map(Zeroizing::new),
+        }
+    }
+
+    pub(crate) fn composite(&self) -> Result<CompositeKey, StepError> {
         crate::keyfile::composite_for_engine(
             self.password.expose_secret().as_bytes(),
             self.keyfile.as_ref(),
@@ -259,6 +274,10 @@ impl From<StepError> for SaveOwedError {
             },
             E::MirrorNeedsRebuild => Self::MirrorNeedsRebuild,
             E::SaveWrittenNotRecorded(_) => Self::WrittenNotRecorded,
+            // The save refused a file opened under factors the mirror never
+            // recorded. Typed through, never flattened to `Internal` (which a
+            // save-owed step would then read as a written-not-recorded save).
+            E::OtherKeyFactors => Self::OtherKeyFactors,
             other => Self::Internal {
                 detail: other.to_string(),
             },
@@ -288,6 +307,7 @@ fn after_pending_record(error: StepError) -> SaveOwedError {
         | SaveOwedError::DifferentVault { .. }
         | SaveOwedError::DifferentKind { .. }
         | SaveOwedError::FileMissing
+        | SaveOwedError::OtherKeyFactors
         | SaveOwedError::AlreadyClosed) => answer,
         _ => SaveOwedError::WrittenNotRecorded,
     }
@@ -347,10 +367,7 @@ impl Engine {
         temp_dir: Option<String>,
         approved_kdf: Option<KdfSettings>,
     ) -> Result<SavedState, SaveOwedError> {
-        let factors = KeyFactors {
-            password: SecretString::from(password),
-            keyfile: keyfile.map(Zeroizing::new),
-        };
+        let factors = KeyFactors::new(password, keyfile);
         self.settle(kdbx_path, factors, temp_dir, approved_kdf, Then::KeepOpen)
             .await
     }
@@ -382,10 +399,7 @@ impl Engine {
         temp_dir: Option<String>,
         approved_kdf: Option<KdfSettings>,
     ) -> Result<SavedState, SaveOwedError> {
-        let factors = KeyFactors {
-            password: SecretString::from(password),
-            keyfile: keyfile.map(Zeroizing::new),
-        };
+        let factors = KeyFactors::new(password, keyfile);
         self.settle(kdbx_path, factors, temp_dir, approved_kdf, Then::Close)
             .await
     }
@@ -616,7 +630,7 @@ impl Engine {
 // engine's `test-hooks` feature) is compiled in; a shipped build carries
 // neither the counter nor this module.
 #[cfg(all(test, feature = "mirror-test-hooks"))]
-mod written_not_recorded_tests {
+pub(crate) mod written_not_recorded_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -632,14 +646,14 @@ mod written_not_recorded_tests {
         VaultDbKeyProvider, VaultDbKeyProviderError, VaultFieldProtector, VaultProtectorError,
     };
 
-    const PASSWORD: &str = "test-password";
+    pub(crate) const PASSWORD: &str = "test-password";
     /// The raw 32-byte SQLCipher key the engine applies for [`FixedKeys`], as
     /// `PRAGMA key = "x'4242…42'"` and nothing else (default SQLCipher config).
     const DB_KEY_BYTES: [u8; 32] = [0x42; 32];
     const SESSION_KEY_BYTES: [u8; 32] = [0x9c; 32];
 
     #[derive(Debug)]
-    struct FixedKeys;
+    pub(crate) struct FixedKeys;
 
     impl VaultDbKeyProvider for FixedKeys {
         fn acquire_db_key(&self) -> Result<Vec<u8>, VaultDbKeyProviderError> {
@@ -690,7 +704,7 @@ mod written_not_recorded_tests {
     /// A second keyed connection to the mirror at `path`, opened exactly as the
     /// engine keys its own: the raw db key as `PRAGMA key = "x'…'"`, nothing
     /// else. The precedent is `keys-engine`'s `settle_tests::keyed_conn`.
-    fn keyed_conn(path: &std::path::Path) -> rusqlite::Connection {
+    pub(crate) fn keyed_conn(path: &std::path::Path) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open(path).expect("open mirror conn");
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .expect("set busy timeout");
@@ -704,7 +718,7 @@ mod written_not_recorded_tests {
     /// Persistent (not TEMP) so the engine's own connection sees it. The
     /// durable KDBX write has already landed by the time this fires, so each
     /// firing models a write-that-didn't-record.
-    fn install_record_fault(conn: &rusqlite::Connection) {
+    pub(crate) fn install_record_fault(conn: &rusqlite::Connection) {
         conn.execute_batch(
             "CREATE TRIGGER fail_record BEFORE INSERT ON setting \
              WHEN NEW.key = 'kdbx_state_signature_mtime_ms' \
@@ -713,7 +727,7 @@ mod written_not_recorded_tests {
         .expect("install the record-fault trigger");
     }
 
-    fn drop_record_fault(conn: &rusqlite::Connection) {
+    pub(crate) fn drop_record_fault(conn: &rusqlite::Connection) {
         conn.execute_batch("DROP TRIGGER fail_record;")
             .expect("drop the record-fault trigger");
     }
@@ -721,7 +735,7 @@ mod written_not_recorded_tests {
     /// Whether the KDBX file at `path` opens under `password` — the honest
     /// "which factor does the on-disk file take now?" check, a fresh open of
     /// the bytes rather than anything the engine remembers.
-    fn opens_under(path: &str, password: &str) -> bool {
+    pub(crate) fn opens_under(path: &str, password: &str) -> bool {
         let Ok(opened) = Kdbx::open(path) else {
             return false;
         };
@@ -734,7 +748,7 @@ mod written_not_recorded_tests {
     }
 
     /// Field values for a throwaway entry, built-in icon, no custom fields.
-    fn new_entry(title: &str) -> NewEntryFields {
+    pub(crate) fn new_entry(title: &str) -> NewEntryFields {
         NewEntryFields {
             title: title.to_owned(),
             username: String::new(),
@@ -750,16 +764,16 @@ mod written_not_recorded_tests {
     /// A fresh vault file on disk plus an engine synced to it, returned with
     /// its runtime and the vault path. The temp dir is returned so the files
     /// outlive the test.
-    struct Synced {
+    pub(crate) struct Synced {
         _dir: tempfile::TempDir,
-        runtime: tokio::runtime::Runtime,
-        engine: Arc<Engine>,
-        db_path: PathBuf,
-        vault_path: String,
-        root: String,
+        pub(crate) runtime: tokio::runtime::Runtime,
+        pub(crate) engine: Arc<Engine>,
+        pub(crate) db_path: PathBuf,
+        pub(crate) vault_path: String,
+        pub(crate) root: String,
     }
 
-    fn synced() -> Synced {
+    pub(crate) fn synced() -> Synced {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("keys.db");
         let vault_path = dir.path().join("vault.kdbx");
@@ -803,7 +817,7 @@ mod written_not_recorded_tests {
     }
 
     /// Dirty the mirror so a write is owed: a create the file does not hold.
-    fn mutate(s: &Synced) {
+    pub(crate) fn mutate(s: &Synced) {
         s.engine
             .create_entry(s.root.clone(), new_entry("owed"))
             .expect("create an entry the file does not hold");
@@ -823,7 +837,7 @@ mod written_not_recorded_tests {
         ))
     }
 
-    const NEW_PASSWORD: &str = "test-password-rotated";
+    pub(crate) const NEW_PASSWORD: &str = "test-password-rotated";
 
     /// A re-key whose write lands but whose record then fails reaches the
     /// DIRECT verb's caller as the typed

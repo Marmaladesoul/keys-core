@@ -21,6 +21,8 @@ mod error;
 mod fleet;
 mod identity;
 mod kdf;
+#[cfg(all(test, feature = "mirror-test-hooks"))]
+mod key_factor_tests;
 mod keyfile;
 mod last_copy;
 mod merge;
@@ -72,8 +74,8 @@ pub use engine_types::{
     ConflictPayloadFfi, CreatedEntry, CustomFieldRef as EngineCustomFieldRef, EngineEntrySummary,
     EntryFull, EntrySave, EntryUpdate as EngineEntryUpdate, GroupDiscardFate, GroupDiscardPlan,
     GroupNode, GroupRestore, GroupRestorePlacement, GroupUpdate as EngineGroupUpdate,
-    HistoricCustomField, HistoricEntry, IconRef, KdbxStateSignatureFfi, MergeStats, NewAttachment,
-    NewCustomField, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
+    HistoricCustomField, HistoricEntry, IconRef, KdbxStateSignatureFfi, KeyToKeep, MergeStats,
+    NewAttachment, NewCustomField, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
     ParkedConflictsSummaryFfi, PermanentDelete, PersistenceStateFfi, Predicate, RecycleBinFilter,
     SaveOutcome, SearchScope, SmartFolder, StoredAttachment, Strength, StrengthBucket,
     SyncWithDiskFfi, TagUsageCount, VaultState,

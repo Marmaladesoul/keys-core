@@ -83,7 +83,12 @@ cp "$D" "$TMP/d-rekeyed.kdbx"
 KEYHOLE_NEW_PASSWORD="new-pw" "$KEYHOLE" rekey "$TMP/d-rekeyed.kdbx" >/dev/null || fail "$CASE: rekey"
 mv "$TMP/d-rekeyed.kdbx" "$D"
 expect_refused KeyRefused lock "$D" --edit "$EDIT"
+# The new password alone could as well be an old copy's: the one the vault had
+# is needed too.
 export KEYHOLE_PASSWORD="new-pw"
+expect_refused OtherKeyFactors lock "$D"
+KEYHOLE_PREVIOUS_PASSWORD="keyhole-scenario-pw" "$KEYHOLE" sync-after-key-change "$D" --keep file \
+    >/dev/null || fail "$CASE: both passwords weren't enough"
 expect_lands "$D"
 export KEYHOLE_PASSWORD="keyhole-scenario-pw"
 

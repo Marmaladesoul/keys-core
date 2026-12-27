@@ -1,5 +1,5 @@
 //! Integration tests for [`Engine::kdbx_state_signature`] +
-//! [`Engine::record_kdbx_state_signature`] — the post-ingest /
+//! [`Engine::record_ingested_kdbx_signature`] — the post-ingest /
 //! post-save signature used by Keys-Mac to skip re-ingest on unlock
 //! when `SQLite` already matches the on-disk KDBX.
 
@@ -89,7 +89,10 @@ fn record_after_ingest_matches_file_stat() {
 
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine
-        .record_kdbx_state_signature(keys_engine::VouchedFile::read(&kdbx_path).expect("read").1)
+        .record_ingested_kdbx_signature(
+            keys_engine::VouchedFile::read(&kdbx_path).expect("read").1,
+            &kdbx,
+        )
         .expect("record");
 
     let (mtime_ms, byte_count) = stat_as_signature(&kdbx_path);
@@ -137,8 +140,9 @@ fn signature_survives_engine_reopen() {
         let mut engine = open_engine(&db_path);
         engine.ingest_from_kdbx(&kdbx).expect("ingest");
         engine
-            .record_kdbx_state_signature(
+            .record_ingested_kdbx_signature(
                 keys_engine::VouchedFile::read(&kdbx_path).expect("read").1,
+                &kdbx,
             )
             .expect("record");
     }
