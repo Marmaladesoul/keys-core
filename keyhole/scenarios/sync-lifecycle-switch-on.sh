@@ -32,8 +32,8 @@
 #
 # Last, B loses its copy and what it kept of the vault with the account never
 # told (its user removed it while offline), and A re-keys the vault before B
-# is back. B must type the password again: the account shows it had the
-# vault, if at an earlier epoch.
+# is back. Once B has read that, it must type the password again: the account
+# shows it had the vault, if at an earlier epoch.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
@@ -123,11 +123,12 @@ stop a
 as a; serve a "$A" "$VA" --switch-on "$B"
 await a "^serve: switched on AlreadySealed$"
 await a "^fleet: switches off=0 here=unset$"
-# typed <password>: B, started with a password that isn't the vault's, takes
-# the vault up with the user typing this one.
+# typed <password> [sync-serve flags...]: B, started with a password that
+# isn't the vault's, takes the vault up with the user typing this one.
 typed() {
-    as b; TYPED="$1" KEYHOLE_PASSWORD="not the vault's password" \
-        serve b "$B" "$VB" --switched-on --typed-password-env TYPED
+    local password="$1"; shift
+    as b; TYPED="$password" KEYHOLE_PASSWORD="not the vault's password" \
+        serve b "$B" "$VB" --switched-on --typed-password-env TYPED "$@"
 }
 # refused_switch_on <reason>: B's run ends, refused, with no copy made.
 refused_switch_on() {
@@ -154,14 +155,15 @@ on_disk "$VB" "Made on B"
 echo "ok: B let the vault go, and switched on again it took a first copy with the seal that stood, once its password was typed"
 
 # ── B forgets the vault offline, the account never told; A re-keys it ───────
-rm -rf "$VB" "$VB.mirror" "$B/sync.doc" "$B/sync.fleet-vault" "$B/sync-state"
+rm -rf "$VB" "$VB.mirror" "$WORK/b.keyfile" "$B/sync.doc" "$B/sync.fleet-vault" "$B/sync-state"
 as a; serve a "$A" "$VA" --rekey-vault
 await a "^serve: re-keyed the vault members=2$"
 await a "^serve: took up re-key doc "
 await a "^fleet: indexed epoch=2 ready=1 released=0$"
-as b; serve b "$B" "$VB" --switched-on
+as b; serve b "$B" "$VB" --switched-on --switched-on-at-epoch 2
 refused_switch_on PasswordNeeded
-typed "$KEYHOLE_PASSWORD"
+typed "$KEYHOLE_PASSWORD" --switched-on-at-epoch 2
+await b "^serve: kept the switch-on's keyfile$"
 await b "^serve: took up switch-on doc "
 await b "^serve: first copy taken "
 await b "^serve: took part$"

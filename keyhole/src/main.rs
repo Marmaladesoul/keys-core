@@ -1980,6 +1980,10 @@ enum Command {
         /// when the user adds the vault back.
         #[arg(long, requires = "switched_on")]
         add_back: bool,
+        /// With `--switched-on`, take the vault up only once this device
+        /// reads it in the account at this epoch, as it does online a while.
+        #[arg(long, requires = "switched_on")]
+        switched_on_at_epoch: Option<u64>,
         /// Act as a client killed after `--join`, `--switched-on` or a
         /// re-key taken up put the vault on a document and before it kept
         /// the document: keep nothing and end the run. The next run finds
@@ -2386,6 +2390,7 @@ async fn main() -> Result<()> {
             switch_off,
             switched_on,
             add_back,
+            switched_on_at_epoch,
             unrecorded,
             also_reads,
             decline_kdf,
@@ -2466,6 +2471,7 @@ async fn main() -> Result<()> {
                 switch_on,
                 switch_off,
                 add_back,
+                switched_on_at_epoch,
                 recording: if unrecorded {
                     sync_serve::Recording::Lose
                 } else {
