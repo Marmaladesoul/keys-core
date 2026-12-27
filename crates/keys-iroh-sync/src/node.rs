@@ -35,8 +35,9 @@ use iroh_blobs::{
 };
 use iroh_docs::{
     ALPN as DOCS_ALPN, AuthorId, DocTicket, NamespaceId, PeerIdBytes,
+    actor::SyncHandle,
     api::Doc,
-    engine::{LiveEvent, Origin, ProtectCallbackHandler},
+    engine::{DefaultAuthorStorage, Engine, LiveEvent, Origin, ProtectCallbackHandler},
     net::{AbortReason, ConnectError},
     protocol::Docs,
 };
@@ -328,6 +329,8 @@ pub struct IrohNode {
     router: Router,
     blobs_store: FsStore,
     docs: Docs,
+    /// The doc store `docs` writes to, to commit it ([`Self::commit_docs`]).
+    doc_store: SyncHandle,
     /// `Mutex<HashMap<...>>` not `RwLock<...>` because the contention
     /// shape is "occasional writes from join/leave, never-hot reads"
     /// and Mutex generates substantially less code through uniffi.
@@ -2046,6 +2049,7 @@ impl IrohNode {
         let id = doc.id();
         let joined = JoinedDoc::watch(doc).await?;
         self.joined.lock().await.insert(id, joined);
+        self.commit_docs().await?;
         Ok(id)
     }
 
@@ -2173,6 +2177,8 @@ impl IrohNode {
             .context("store entry content")
             .map_err(SyncError::from)?
             .hash;
+        // The entry tells the doc's peers the content is here: it must be.
+        self.commit_blobs().await?;
         // iroh-docs stamps the write with the wall clock: a write refused
         // while an entry stamped at or after the moment it was asked for is
         // in the store was refused for that newer entry.
@@ -2207,8 +2213,66 @@ impl IrohNode {
         // still waiting when the watch ends goes with it: the doc's next
         // resume carries the write.
         let _ = redial.send(RedialCommand::Wrote(SystemTime::now()));
+        self.commit_docs().await?;
         Ok(hash.to_string())
     }
+
+    /// Commits the blob store's pending writes to disk. It holds them for up
+    /// to half a second to batch them, and a crash in that time loses them:
+    /// content a peer may already have been told is here.
+    async fn commit_blobs(&self) -> Result<()> {
+        self.blobs_store
+            .sync_db()
+            .await
+            .context("commit the blob store")
+            .map_err(SyncError::from)
+    }
+
+    /// Commits the doc store's pending writes to disk, as the blob store's
+    /// ([`Self::commit_blobs`]): a new doc, a joined one, a new entry. Done
+    /// before the caller is told, who may record the doc's id or tell
+    /// another device.
+    async fn commit_docs(&self) -> Result<()> {
+        self.doc_store
+            .flush_store()
+            .await
+            .context("commit the doc store")
+            .map_err(SyncError::from)
+    }
+}
+
+/// The doc store's database file and default author's file in `doc_dir`, as
+/// iroh-docs' own builder (`Docs::persistent`) names them, so a store it
+/// made opens unchanged.
+const DOC_STORE_DB_FILE: &str = "docs.redb";
+const DEFAULT_AUTHOR_FILE: &str = "default-author";
+
+/// Spawns the docs protocol on `doc_dir` as `Docs::persistent(doc_dir)`
+/// does, and gives back the handle of its store too: the builder keeps that
+/// to itself, and it is the only way to commit the store.
+async fn spawn_docs(
+    doc_dir: &std::path::Path,
+    protect: ProtectCallbackHandler,
+    endpoint: &Endpoint,
+    blobs: &FsStore,
+    gossip: &Gossip,
+) -> anyhow::Result<(Docs, SyncHandle)> {
+    let replica_store = iroh_docs::store::Store::persistent(doc_dir.join(DOC_STORE_DB_FILE))?;
+    let author_store = DefaultAuthorStorage::Persistent(doc_dir.join(DEFAULT_AUTHOR_FILE));
+    let blobs: iroh_blobs::api::Store = (**blobs).clone();
+    let downloader = blobs.downloader(endpoint);
+    let engine = Engine::spawn(
+        endpoint.clone(),
+        gossip.clone(),
+        replica_store,
+        blobs,
+        downloader,
+        author_store,
+        Some(protect),
+    )
+    .await?;
+    let doc_store = engine.sync.clone();
+    Ok((Docs::new(engine), doc_store))
 }
 
 /// Now, in microseconds since the Unix epoch, as iroh-docs stamps entries;
@@ -2280,6 +2344,7 @@ impl IrohNode {
                 {
                     tracing::warn!(doc = %id.fmt_short(), error = ?e, "closing the replaced doc handle");
                 }
+                self.commit_docs().await?;
                 Ok((id.to_string(), events))
             }
             Err(e) if held => {
@@ -2701,12 +2766,10 @@ impl IrohNode {
 
         let gossip = Gossip::builder().spawn(endpoint.clone());
 
-        let docs = Docs::persistent(doc_dir)
-            .protect_handler(protect_handler)
-            .spawn(endpoint.clone(), (*blobs_store).clone(), gossip.clone())
+        let docs = spawn_docs(&doc_dir, protect_handler, &endpoint, &blobs_store, &gossip)
             .await
             .context("spawn docs");
-        let docs = match docs {
+        let (docs, doc_store) = match docs {
             Ok(docs) => docs,
             Err(e) => {
                 if let Err(e) = blobs_store.shutdown().await {
@@ -2775,6 +2838,7 @@ impl IrohNode {
             router,
             blobs_store,
             docs,
+            doc_store,
             joined: Mutex::new(HashMap::new()),
             pairing,
             shutdown_cell: Arc::default(),

@@ -63,7 +63,9 @@ pub async fn write(dir: &Path, stop_after: StopAfter) -> Result<()> {
     if stop_after == StopAfter::Wrote {
         // Any content will do: each run has stores of its own.
         let value: Vec<u8> = doc.bytes().cycle().take(ENTRY_BYTES).collect();
-        let hash = node.set_entry(doc.clone(), ENTRY_KEY.to_vec(), value).await?;
+        let hash = node
+            .set_entry(doc.clone(), ENTRY_KEY.to_vec(), value)
+            .await?;
         println!("write: wrote doc={doc} hash={hash}");
     }
     tokio::time::sleep(WAIT_TO_BE_KILLED).await;
@@ -79,11 +81,19 @@ pub async fn check(dir: &Path, doc: &str, hash: Option<&str>) -> Result<()> {
     println!("check: doc open");
     if let Some(hash) = hash {
         let entries = node.list_entries(doc.to_owned()).await?;
-        match entries.iter().find(|e| e.key == ENTRY_KEY && e.hash_hex == hash) {
+        match entries
+            .iter()
+            .find(|e| e.key == ENTRY_KEY && e.hash_hex == hash)
+        {
             None => println!("check: entry missing"),
             Some(entry) => {
                 let content = node
-                    .fetch_blob_with_deadline(doc.to_owned(), hash.to_owned(), entry.size_bytes, OWN_STORE_WAIT)
+                    .fetch_blob_with_deadline(
+                        doc.to_owned(),
+                        hash.to_owned(),
+                        entry.size_bytes,
+                        OWN_STORE_WAIT,
+                    )
                     .await;
                 match content {
                     Ok(_) => println!("check: whole"),
