@@ -1074,6 +1074,23 @@ impl Fetching {
         Some(Charge { cost, rate, pool })
     }
 
+    /// Funds `entries` by writers it doesn't know as one turn, from their
+    /// allowance: all of them if it covers them all, else none. Funded,
+    /// their writers aren't charged again in this read.
+    pub(crate) fn fund_turn(&mut self, entries: &[Entry], limits: FetchLimits) -> bool {
+        let Some(allowances) = limits.allowances else {
+            return true;
+        };
+        let now = Instant::now();
+        let turn = entries.iter().map(|entry| cost(entry, limits)).sum();
+        let (budget, rate) = self.allowance(Pool::Others, allowances, now);
+        let funded = budget.take_some(rate, now, turn);
+        if funded {
+            self.exempt.extend(entries.iter().map(|entry| entry.author));
+        }
+        funded
+    }
+
     /// Whether `entry`'s writer can afford it, noting the writer if not.
     fn affords(&mut self, entry: &Entry, limits: FetchLimits, now: Instant) -> bool {
         let (Some(allowances), Some(pool)) = (limits.allowances, self.pool(entry.author)) else {

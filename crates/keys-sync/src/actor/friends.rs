@@ -774,7 +774,12 @@ impl<B: TransportBinder> Actor<B> {
         let rested = Instant::now() + outcome.listing * LISTING_REST_FACTOR;
         session.read_not_before = session.read_not_before.max(Some(rested));
         let (got_to, roll) = (outcome.got_to, outcome.roll);
-        match session.sweep.read(got_to, roll, outcome.incomplete, new) {
+        let again = if outcome.unfunded {
+            session.sweep.unfunded(roll)
+        } else {
+            session.sweep.read(got_to, roll, outcome.incomplete, new)
+        };
+        match again {
             ReadAgain::No => session.attempt = 0,
             ReadAgain::Next => session.read_retry_at = session.read_not_before,
             ReadAgain::Later => session.read_retry_at = Some(session.back_off(&tunables)),
