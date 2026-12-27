@@ -1499,3 +1499,30 @@ fn the_vaults_a_replacement_would_leave_out_name_who_holds_them() {
     old.push(holds_mine(&w.bob, true));
     assert_eq!(left_out(&old, &[SHARED], &kept), [mine(vec![])]);
 }
+
+/// Nothing the old identity key said of the account's People goes over: it
+/// could have been said by whoever has the lost device.
+#[test]
+fn a_replacement_carries_none_of_the_old_keys_word_on_people() {
+    const FRIEND: PersonId = [0x71; 16];
+    const RETIRED: PersonId = [0x72; 16];
+    let w = World::new();
+    let (friend, _) = AccountKeys::generate().expect("rng");
+    let mut old = w.before();
+    for record in [
+        FleetRecord::PersonPin(
+            PersonPin::sign(&w.account, &FRIEND, &friend.public_keys(), &w.bob.id(), 1)
+                .expect("usable keys"),
+        ),
+        FleetRecord::PersonRetired(PersonRetired::sign(&w.account, &RETIRED)),
+    ] {
+        old.push(w.old(&w.bob, &record));
+    }
+    assert_eq!(w.read_old(&old).view.people.people.len(), 1);
+    let replaced = w.account.replaced().expect("rng");
+    let plan = w.plan_lost(&old, &replaced).expect("plans");
+    assert!(!plan.new_doc.iter().any(|record| matches!(
+        record,
+        FleetRecord::PersonPin(_) | FleetRecord::PersonRetired(_)
+    )));
+}
