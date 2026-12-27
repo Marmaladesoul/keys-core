@@ -118,9 +118,9 @@ if [ -n "${KEYHOLE_PART:-}" ]; then
     # onto the part with the least time so far (the lowest-numbered on a
     # tie); this part's are kept.
     chosen="$(for s in "${scenarios[@]}"; do basename "$s"; done |
-        awk -v times="$PART_TIMES" -v default="$DEFAULT_PART_SECONDS" '
+        awk -v times="$PART_TIMES" -v fallback="$DEFAULT_PART_SECONDS" '
             BEGIN { while ((getline line < times) > 0) { split(line, f, " "); t[f[1]] = f[2] } }
-            { print (($0 in t) ? t[$0] : default), $0 }' |
+            { print (($0 in t) ? t[$0] : fallback), $0 }' |
         sort -k1,1nr -k2,2 |
         awk -v parts="$parts" -v part="$part" '
             {
@@ -128,7 +128,7 @@ if [ -n "${KEYHOLE_PART:-}" ]; then
                 for (p = 2; p <= parts; p++) if (load[p] < load[best]) best = p
                 load[best] += $1
                 if (best == part) print $2
-            }')"
+            }')" || { echo "couldn't work out the parts (above)"; exit 2; }
     picked=()
     for s in "${scenarios[@]}"; do
         grep -qxF "$(basename "$s")" <<<"$chosen" && picked+=("$s")
