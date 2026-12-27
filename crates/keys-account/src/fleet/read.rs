@@ -563,6 +563,10 @@ impl FleetVault {
 
     /// Each current device whose record for this device opens as
     /// [`Self::open_secrets`] says, with what it opens to.
+    ///
+    /// This device's own record, from when it last held the vault, comes
+    /// last: its ticket names only this device, so a join by it has no one to
+    /// dial and waits for another device to.
     pub fn opened_by_sealer<'a>(
         &'a self,
         devices: &'a [FleetDevice],
@@ -572,7 +576,12 @@ impl FleetVault {
     ) -> impl Iterator<Item = (DeviceId, OpenedSecrets)> + 'a {
         let binding = self.binding();
         let me_id = me.device_id();
-        self.sealed_for(devices, me_id)
+        let (mine, others): (Vec<_>, Vec<_>) = self
+            .sealed_for(devices, me_id)
+            .partition(|(sealer, _)| **sealer == me_id);
+        others
+            .into_iter()
+            .chain(mine)
             .filter_map(move |(sealer, secrets)| {
                 let ticket = secrets.open_ticket(me, sealer, &binding)?;
                 let access = self.access(&ticket, &write_access)?;
