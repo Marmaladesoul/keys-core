@@ -723,8 +723,8 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
         .expect("mine");
     assert_eq!((mine.epoch, mine.doc_id), (1, MINE_DOC));
     assert_eq!(mine.members, []);
-    // The removed device's enrolment is copied into the new document.
-    assert!(at_new.account_records.iter().any(|r| matches!(
+    // Of the removed device, only its tombstone is in the new document.
+    assert!(!at_new.account_records.iter().any(|r| matches!(
         r,
         FleetRecord::Enrolment(e) if e.device_id() == w.carol.id()
     )));
@@ -733,6 +733,52 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
             .refused
             .iter()
             .all(|r| r.reason == FleetRefused::Removed)
+    );
+}
+
+/// Each removal's new document has the remaining devices' enrolments and that
+/// removal's tombstone: nothing of a device an earlier one removed, so an
+/// account can remove devices for good.
+#[test]
+fn a_removal_carries_nothing_of_a_device_removed_before() {
+    let w = World::new();
+    let old: Vec<FleetEntry> = [&w.alice, &w.bob, &w.carol]
+        .into_iter()
+        .map(|device| FleetRecord::Enrolment(device.enrolment.clone()))
+        .chain([FleetRecord::Tombstone(Tombstone::sign(
+            &w.account,
+            &w.carol.id(),
+        ))])
+        .map(|record| w.old(&w.alice, &record))
+        .collect();
+    let view = w.read_old(&old).view;
+    assert!(view.is_removed(&w.carol.id()));
+    let second = plan_removal(
+        &view,
+        0,
+        &w.bob.id(),
+        &w.remover(),
+        &w.new_fleet(),
+        &[],
+        &[],
+        write_access,
+    )
+    .expect("plans");
+    let of_devices: Vec<(FleetKind, DeviceId)> = second
+        .new_doc
+        .iter()
+        .filter_map(|record| match record {
+            FleetRecord::Enrolment(e) => Some((FleetKind::Enrolment, e.device_id())),
+            FleetRecord::Tombstone(t) => Some((FleetKind::Tombstone, t.device_id())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        of_devices,
+        [
+            (FleetKind::Tombstone, w.bob.id()),
+            (FleetKind::Enrolment, w.alice.id()),
+        ]
     );
 }
 
@@ -911,6 +957,9 @@ fn a_device_carries_its_own_word_over_and_takes_its_part_once_unlocked() {
     assert_eq!(count(|r| matches!(r, FleetRecord::Holding(_))), 2);
     assert_eq!(count(|r| matches!(r, FleetRecord::VaultSecrets(_))), 0);
     new.extend(carried.iter().map(|r| w.new_doc(&w.bob, r)));
+    // His copy of the record naming the document is enough without Alice's,
+    // which she writes first.
+    assert_eq!(w.read_new(&new[1..]).view.epoch, Some(1));
     // Alice's word brings the secrets she had sealed him.
     let alices = carry_over(&at_old, &at_new, &w.alice.enrolment);
     new.extend(alices.iter().map(|r| w.new_doc(&w.alice, r)));
@@ -2589,7 +2638,7 @@ fn sealed_account_keys_count_only_from_a_current_device_and_not_for_a_removed_on
 mod lost_or_stolen_tests;
 
 #[test]
-fn a_removal_carries_a_removed_enrolment_on_a_current_devices_ids_harmlessly() {
+fn a_removal_leaves_behind_a_removed_enrolment_on_a_current_devices_ids() {
     let w = World::new();
     let (first, after, _) = w.bob_squatted();
     // A throwaway on Bob's endpoint and author, tombstoned: a reader that
@@ -2626,12 +2675,10 @@ fn a_removal_carries_a_removed_enrolment_on_a_current_devices_ids_harmlessly() {
         write_access,
     )
     .expect("plans");
-    // The removed enrolment goes over with its tombstone, as every
-    // enrolment does.
-    assert!(planned.new_doc.contains(&FleetRecord::Enrolment(spent)));
-    assert!(planned.new_doc.contains(&FleetRecord::Tombstone(tombstone)));
-    // Read with nothing kept, the new document has Bob current: a removed
-    // device's enrolment takes no part in clashes.
+    // The removed enrolment stays behind with its tombstone.
+    assert!(!planned.new_doc.contains(&FleetRecord::Enrolment(spent)));
+    assert!(!planned.new_doc.contains(&FleetRecord::Tombstone(tombstone)));
+    // Read with nothing kept, the new document has Bob current.
     let entries: Vec<FleetEntry> = planned
         .new_doc
         .iter()
