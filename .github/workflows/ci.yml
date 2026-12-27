@@ -3,7 +3,7 @@
 # keys-core depends on keepass-core and keepass-merge as git dependencies on
 # the public repo, so a plain checkout *builds* with no side-by-side checkout.
 # The vault integration tests, however, read KDBX fixtures from a keepass-core
-# checkout. The build+test job checks that repo out and points the tests at it
+# checkout. The "fmt, clippy, test, doc" job checks that repo out and points the tests at it
 # via KEYS_TEST_FIXTURES_DIR — the fixtures-path contract documented in
 # crates/keys-ffi/tests/common/mod.rs. (With the env var unset, the tests fall
 # back to a sibling keepass-core checkout, which is how a local side-by-side
@@ -132,7 +132,8 @@ jobs:
           name: keyhole
           path: target/debug/keyhole
           if-no-files-found: error
-          retention-days: 1
+          # Long enough to re-run failed jobs after a weekend.
+          retention-days: 7
 
   keyhole:
     name: keyhole (part ${{ matrix.part }})
@@ -172,7 +173,7 @@ jobs:
           name: keyhole-verdicts-${{ matrix.part }}
           path: ${{ runner.temp }}/keyhole-verdicts.txt
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   # The required check: passes only if every job above did, and the parts ran
   # every scenario once and each passed. A job that was cancelled or skipped

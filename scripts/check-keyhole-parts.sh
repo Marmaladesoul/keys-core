@@ -33,7 +33,7 @@ report() {
 status=0
 missing="$(comm -23 <(echo "$want") <(echo "$ran" | sort -u))"
 extra="$(comm -13 <(echo "$want") <(echo "$ran" | sort -u))"
-twice="$(echo "$ran" | uniq -d)"
+twice="$(sort <<<"$ran" | uniq -d)"
 failed="$(awk '$2 != "PASS" { print $1 }' <<<"$verdicts")"
 [ -z "$missing" ] || report "no part ran these scenarios:" "$missing"
 [ -z "$extra" ] || report "a part ran these, which aren't scenarios here:" "$extra"
