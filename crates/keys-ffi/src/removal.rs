@@ -618,9 +618,8 @@ impl FleetSuccession {
     /// stored before anything is written) under the recovery code the user
     /// typed, `recovery_code`, or, for a user without it (`None`), under the
     /// old identity key, keeping the devices `survivors` and removing
-    /// every other, run by this device (`me`) from this read, which must be fresh, at the fleet epoch it accepted,
-    /// `accepted_epoch` (the read may show a higher one: see below). The new
-    /// fleet document, its key, and the vaults re-keyed or written off are
+    /// every other, run by this device (`me`) from this read, which must be
+    /// fresh and of the document this device is at. The new fleet document, its key, and the vaults re-keyed or written off are
     /// as for [`Self::plan_removal`], every vault in
     /// [`Self::vaults_to_rekey_when_lost`] among them. `read` says whether
     /// the entries this read was made from were every entry of the document:
@@ -645,10 +644,8 @@ impl FleetSuccession {
     /// current. The handover tells the user so, and that entering the
     /// recovery code later, from a device still reading the old document,
     /// outranks either replacement there; a device that already followed the
-    /// lost device's is paired again. This plan runs from `accepted_epoch`
-    /// whatever epoch the read shows, since the old identity key can sign a
-    /// successor that sets it; so pass a read of the document this device is
-    /// at.
+    /// lost device's is paired again. A replacement starts the account's
+    /// fleet epochs again, at 1, whatever epoch the read shows.
     ///
     /// **With the recovery code, the replacement signs the backup
     /// generation it raises the account to**: one past that of the backup
@@ -691,7 +688,6 @@ impl FleetSuccession {
     #[allow(clippy::too_many_arguments)]
     pub fn plan_lost_or_stolen(
         &self,
-        accepted_epoch: u64,
         me: Arc<DeviceSyncKeys>,
         my_enrolment: Vec<u8>,
         account: Arc<PairingAccountKeys>,
@@ -725,7 +721,6 @@ impl FleetSuccession {
         let inputs = self.removal_inputs(&new_key, new_ticket, rekeyed, written_off)?;
         let plan = fleet::plan_lost_or_stolen(
             &self.view,
-            accepted_epoch,
             &Remover {
                 account: &account.inner,
                 enrolment: &my_enrolment,
@@ -823,8 +818,8 @@ impl FleetSuccession {
     ///
     /// # Errors
     /// [`AccountFfiError::FleetSuccessorNone`] if this read names none;
-    /// [`AccountFfiError::FleetSuccessorStale`] if its epoch isn't above
-    /// `accepted_epoch`; [`AccountFfiError::FleetSuccessorNotOpened`] if
+    /// [`AccountFfiError::FleetSuccessorStale`] if it doesn't replace the
+    /// account's keys and its epoch isn't above `accepted_epoch`; [`AccountFfiError::FleetSuccessorNotOpened`] if
     /// nothing a current device sealed opens for this device to the key and
     /// ticket the successor names: not yet (they arrive apart from the
     /// successor), or not for this device. That alone never means the

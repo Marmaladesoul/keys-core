@@ -15,7 +15,9 @@ use common::{
     Account, Device, FakeNet, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, fleet_key, lock,
     tunables, until,
 };
-use keys_account::fleet::{DeviceInfo, FleetRecord, FleetRefused, RemovalRefused, Tombstone};
+use keys_account::fleet::{
+    DeviceInfo, FleetRecord, FleetRefused, REPLACEMENT_EPOCH, RemovalRefused, Tombstone,
+};
 use keys_pairing::AccountKeys;
 use keys_pairing::FleetKey;
 use keys_sync::state_file::{Loaded, load, store};
@@ -2988,7 +2990,7 @@ async fn a_device_paired_after_a_move_makes_moves_the_others_follow() {
     let net = FakeNet::default();
     let fleet = paired_after_a_move(&net).await;
     let replacement = lost_or_stolen_once_read(&fleet, 3, &[0], &replaced(&fleet)).await;
-    assert_eq!(replacement.epoch, 2);
+    assert_eq!(replacement.epoch, REPLACEMENT_EPOCH);
     until("the first device to follow the replacement", || {
         waiting_move(&fleet.peers[0]).is_some_and(|m| same_move(&m, &replacement))
     })

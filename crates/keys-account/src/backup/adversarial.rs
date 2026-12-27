@@ -15,8 +15,6 @@ use crate::{DeviceEnrolment, EnrolmentRequest};
 /// it names: a replacement needs them to differ, and nothing reads them.
 const STAND_IN_FROM_DOC: [u8; DOC_ID_BYTES] = [1; DOC_ID_BYTES];
 const STAND_IN_TO_DOC: [u8; DOC_ID_BYTES] = [2; DOC_ID_BYTES];
-/// The stand-in fleet epoch: any after the account's first (epoch 0).
-const STAND_IN_EPOCH: u64 = 1;
 
 /// Why [`pad_record`] stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -205,7 +203,6 @@ fn stand_in_link(
         &current.recovery_public_key(),
         next,
         &STAND_IN_FROM_DOC,
-        STAND_IN_EPOCH,
         fleet_key,
         &STAND_IN_TO_DOC,
         &remover,

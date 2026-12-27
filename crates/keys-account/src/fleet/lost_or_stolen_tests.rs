@@ -58,7 +58,6 @@ impl World {
     ) -> Result<LostOrStolenPlan, RemovalRefused> {
         plan_lost_or_stolen(
             &self.read_old(old).view,
-            0,
             &self.remover(),
             &NewAccount {
                 keys: replaced,
@@ -104,12 +103,23 @@ impl World {
         (old, new)
     }
 
-    /// `me` follows the account from the old document `old`, to the new
-    /// identity key `replaced`.
+    /// `me`, which took no move up yet, follows the account from the old
+    /// document `old`, to the new identity key `replaced`.
     fn follow(&self, old: &[FleetEntry], me: &Device, replaced: &AccountKeys) -> Followed {
+        self.follow_past(0, old, me, replaced)
+    }
+
+    /// As [`Self::follow`], `me` having accepted fleet epoch `accepted`.
+    fn follow_past(
+        &self,
+        accepted: u64,
+        old: &[FleetEntry],
+        me: &Device,
+        replaced: &AccountKeys,
+    ) -> Followed {
         let view = self.read_old(old).view;
         let followed = view
-            .open_successor(0, me.keys.sync_keys(), write_access)
+            .open_successor(accepted, me.keys.sync_keys(), write_access)
             .expect("follows");
         assert_eq!((followed.epoch, followed.doc_id), (1, NEW_DOC));
         let recovery = self.account.recovery_public_key();
@@ -352,7 +362,6 @@ fn lost_or_stolen_completes_past_a_tombstoned_throwaway_on_a_survivors_ids() {
         assert_eq!(read.view.vaults.len(), 2);
         plan_lost_or_stolen(
             &read.view,
-            0,
             &w.remover(),
             &w.new_account(&replaced),
             &[w.bob.id()],
@@ -424,7 +433,6 @@ fn lost_or_stolen_seals_only_to_keys_the_survivor_signed() {
     assert_eq!(
         plan_lost_or_stolen(
             &w.read_old(&old).view,
-            0,
             &w.remover(),
             &w.new_account(&replaced),
             &[stranger_id],
@@ -468,7 +476,6 @@ fn a_replacement_the_recovery_key_didnt_sign_is_refused() {
         &stranger_recovery.public_key(),
         &forged_keys,
         &OLD_DOC,
-        1,
         &w.new_key,
         &NEW_DOC,
         &w.carol.enrolment,
@@ -511,7 +518,6 @@ fn lost_or_stolen_stopped_part_way_runs_again() {
     // document keeps one replacement.
     let carried = plan_lost_or_stolen(
         &w.read_old(&old).view,
-        0,
         &w.remover(),
         &NewAccount {
             keys: &replaced,
@@ -538,7 +544,6 @@ fn lost_or_stolen_stopped_part_way_runs_again() {
     assert_eq!(
         plan_lost_or_stolen(
             &w.read_old(&old).view,
-            0,
             &w.remover(),
             &w.new_account(&other),
             &[w.bob.id()],
@@ -563,7 +568,6 @@ fn lost_or_stolen_refuses_what_it_cant_stand_behind() {
         |new_account: &NewAccount<'_>, survivors: &[DeviceId], rekeyed: &[RekeyedVault<'_>]| {
             plan_lost_or_stolen(
                 &view,
-                0,
                 &w.remover(),
                 new_account,
                 survivors,
@@ -646,7 +650,6 @@ fn a_replacement_has_one_byte_form_and_its_remover_is_the_old_keys() {
             &w.account.recovery_public_key(),
             &replaced,
             &OLD_DOC,
-            1,
             &w.new_key,
             &NEW_DOC,
             remover,
@@ -704,7 +707,6 @@ fn the_longest_replacement_is_the_longest_statement_and_seals() {
             &w.account.recovery_public_key(),
             &replaced,
             &OLD_DOC,
-            1,
             &w.new_key,
             &NEW_DOC,
             &w.alice.enrolment,
@@ -813,22 +815,26 @@ fn the_recovery_code_outranks_an_old_key_replacement_a_thief_races() {
     let (mut old, _) = w.lost_with(w.before(), &replaced, None);
 
     // Carol, holding the old identity key too, races Alice's with one of
-    // her own at the top epoch, and hers is the one read.
+    // her own, trying fleet keys until its check is the higher, and hers is
+    // the one read.
+    let alices = w.read_old(&old).view.replacing.expect("replaced");
     let rogue_keys = w.account.replaced().expect("rng");
-    let rogue_key = FleetKey::generate().expect("rng");
-    let rogue = AccountReplacement::sign(
-        ReplacementSigner::AccountKey(&w.account),
-        &w.identity(),
-        &w.account.recovery_public_key(),
-        &rogue_keys,
-        &OLD_DOC,
-        u64::MAX,
-        &rogue_key,
-        &ROGUE_DOC,
-        &w.carol.enrolment,
-        [w.carol.id(), w.bob.id()],
-    )
-    .expect("signs");
+    let rogue = std::iter::repeat_with(|| {
+        AccountReplacement::sign(
+            ReplacementSigner::AccountKey(&w.account),
+            &w.identity(),
+            &w.account.recovery_public_key(),
+            &rogue_keys,
+            &OLD_DOC,
+            &FleetKey::generate().expect("rng"),
+            &ROGUE_DOC,
+            &w.carol.enrolment,
+            [w.carol.id(), w.bob.id()],
+        )
+        .expect("signs")
+    })
+    .find(|rogue| rogue.successor().check() > alices.successor().check())
+    .expect("a higher check");
     old.push(w.old(&w.carol, &FleetRecord::AccountReplacement(Box::new(rogue))));
     let raced = w.read_old(&old).view;
     let read = raced.replacing.as_ref().expect("replaced");
@@ -866,14 +872,89 @@ fn an_old_key_successor_raising_the_epoch_doesnt_stop_lost_or_stolen() {
     before.push(w.old(&w.carol, &FleetRecord::FleetSuccessor(poison)));
     assert_eq!(w.read_old(&before).view.epoch, Some(99));
 
-    // Lost or Stolen still runs from the epoch the device accepted, with the
-    // recovery code or without it, and the remaining devices follow.
+    // Lost or Stolen starts the epochs again, with the recovery code or
+    // without it, and the remaining devices follow.
     for recovery in [Some(&w.recovery), None] {
         let replaced = w.account.replaced().expect("rng");
         let (old, new) = w.lost_with(before.clone(), &replaced, recovery);
         let followed = w.follow(&old, &w.bob, &replaced);
         assert_moved(&w, new, &followed, &replaced);
     }
+}
+
+/// The old identity key can sign a move at the highest epoch there is,
+/// which a device follows as it does any: no move that key signs comes
+/// after it, and a replacement still does.
+#[test]
+fn a_replacement_is_followed_past_the_highest_epoch() {
+    let w = World::new();
+    for recovery in [Some(&w.recovery), None] {
+        let replaced = w.account.replaced().expect("rng");
+        let (old, new) = w.lost_with(w.before(), &replaced, recovery);
+        let followed = w.follow_past(u64::MAX, &old, &w.bob, &replaced);
+        assert_moved(&w, new, &followed, &replaced);
+    }
+}
+
+/// A replacement with any other epoch than [`REPLACEMENT_EPOCH`] is no
+/// fleet record, so none takes the count up again.
+#[test]
+fn a_replacement_at_another_epoch_is_refused() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let plan = w.plan_lost(&w.before(), &replaced).expect("plans");
+    let bytes = FleetRecord::AccountReplacement(Box::new(plan.replacement))
+        .encode()
+        .expect("encodes");
+    let at = |epoch| {
+        let successor =
+            FleetSuccessor::sign(&replaced, &OLD_DOC, epoch, &w.new_key, &NEW_DOC).expect("signs");
+        let successor = FleetRecord::FleetSuccessor(successor)
+            .encode()
+            .expect("encodes");
+        let mut with = bytes.clone();
+        let from = with.len() - successor.len();
+        with[from..].copy_from_slice(&successor);
+        FleetRecord::decode(FleetKind::AccountReplacement, &with, &w.identity())
+    };
+    assert!(at(REPLACEMENT_EPOCH).is_ok());
+    for epoch in [REPLACEMENT_EPOCH + 1, u64::MAX] {
+        assert_eq!(at(epoch).unwrap_err(), RecordError::Malformed);
+    }
+}
+
+/// A replacement counts only in the document it leaves: copied into the one
+/// it names, it is nothing there, so following one whatever its epoch never
+/// follows it twice.
+#[test]
+fn a_replacement_put_into_the_document_it_names_counts_for_nothing_there() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let old = w.before();
+    let plan = w.plan_lost(&old, &replaced).expect("plans");
+    let (old, mut new) = {
+        let mut old = old;
+        old.extend(plan.old_doc.iter().map(|r| w.old(&w.alice, r)));
+        let new: Vec<FleetEntry> = plan
+            .new_doc
+            .iter()
+            .map(|r| w.new_doc(&w.alice, r))
+            .collect();
+        (old, new)
+    };
+    let followed = w.follow(&old, &w.bob, &replaced);
+    let copied = FleetRecord::AccountReplacement(Box::new(plan.replacement));
+    new.push(w.new_doc(&w.bob, &copied));
+    let view = read_fleet(
+        &followed.new_anchor,
+        &followed.key,
+        &NEW_DOC,
+        Vec::new(),
+        new,
+    )
+    .view;
+    assert!(view.replacing.is_none());
+    assert!(view.successor.is_none());
 }
 
 #[test]
@@ -904,7 +985,6 @@ fn a_replacement_copying_parts_of_another_doesnt_evict_it() {
             &w.account.recovery_public_key(),
             keys,
             &OLD_DOC,
-            1,
             &w.new_key,
             &NEW_DOC,
             &w.carol.enrolment,
@@ -944,7 +1024,6 @@ fn a_vault_the_old_key_put_at_the_highest_epoch_is_written_off_not_rekeyed() {
         let plan = |rekeyed: &[RekeyedVault<'_>], written_off: &[VaultId]| {
             plan_lost_or_stolen(
                 &read,
-                0,
                 &w.remover(),
                 &NewAccount {
                     keys: &replaced,
@@ -983,12 +1062,9 @@ fn a_removal_is_told_when_lost_or_stolen_replaces_the_keys_from_its_document() {
         removal.raced(&read),
         Ok(Some(RemovalRaced::AccountReplaced))
     );
-    // The removal's own device has accepted that epoch already, so it can't
-    // follow: it pairs again.
-    assert!(matches!(
-        read.open_successor(1, w.alice.keys.sync_keys(), write_access),
-        Err(SuccessorRefused::Stale { .. })
-    ));
+    // The removal's own device, having accepted its epoch, can still follow
+    // from this document.
+    w.follow_past(removal.epoch, &old, &w.alice, &replaced);
 }
 
 #[test]
@@ -1001,7 +1077,6 @@ fn lost_or_stolen_seals_to_the_survivors_enrolment_read_first_not_a_squatter() {
     let read = w.read_old_after(&w.read_old_after(&first, &after), &after);
     let plan = plan_lost_or_stolen(
         &read.view,
-        0,
         &w.remover(),
         &w.new_account(&replaced),
         &[w.bob.id()],
@@ -1057,7 +1132,6 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
     let lost = |old: &[FleetEntry], written_off: &[VaultId]| {
         plan_lost_or_stolen(
             &w.read_old(old).view,
-            0,
             &w.remover(),
             &w.new_account(&replaced),
             &[w.bob.id()],
@@ -1143,7 +1217,6 @@ fn lost_or_stolen_lets_a_vault_only_removed_devices_name_drop_out_of_the_index()
     let lost = |old: &[FleetEntry]| {
         plan_lost_or_stolen(
             &w.read_old(old).view,
-            0,
             &w.remover(),
             &w.new_account(&replaced),
             &[w.bob.id()],
@@ -1199,7 +1272,6 @@ fn a_read_missing_entries_makes_every_vault_one_to_rekey_or_write_off() {
     let plan = |written_off: &[VaultId], read: ReadCompleteness| {
         plan_lost_or_stolen(
             &view,
-            0,
             &w.remover(),
             &w.new_account(&replaced),
             &[w.bob.id()],

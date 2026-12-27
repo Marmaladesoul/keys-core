@@ -34,8 +34,9 @@
 //! # Following
 //!
 //! A read of the fleet document that names a successor this device opens
-//! (sealed to it by a current device, above the epoch it accepted, to a key
-//! and document the account's check names) joins the new document, reads it
+//! (sealed to it by a current device, above the epoch it accepted unless it
+//! replaces the account's keys, to a key and document the account's check
+//! names) joins the new document, reads it
 //! until the removal's records are there, and writes this device's own word
 //! into it, locked or not: its name and kind, its holdings, the secrets it
 //! sealed and the passwords it wrote of the vaults that weren't re-keyed, and
@@ -879,7 +880,6 @@ fn plan_asked(
         Asked::LostOrStolen(request) => {
             let plan = plan_lost_or_stolen(
                 &old.view,
-                epoch_at(&old.view, *accepted_epoch),
                 &Remover {
                     account: &request.account,
                     enrolment: me,

@@ -145,11 +145,11 @@ echo "ok: the replacement survives a restart, and A's edit reaches B"
 keys_before="$(shasum <"$B/account.keys")"
 serve a "$A" "$VA"
 serve b "$B" "$VB" --lost-or-stolen --keep "$A"
-await b "^serve: lost or stolen epoch=2 with-code=false$"
-await b "^serve: took up the account keys epoch=2 from=kept$"
-await a "^serve: took up the account keys epoch=2 from=sealed$"
+await b "^serve: lost or stolen epoch=1 with-code=false$"
+await b "^serve: took up the account keys epoch=1 from=kept$"
+await a "^serve: took up the account keys epoch=1 from=sealed$"
 for who in a b; do
-    await "$who" "^serve: fleet epoch 2$"
+    await "$who" "^serve: fleet epoch 1$"
 done
 stop a
 stop b
@@ -158,7 +158,7 @@ same_new_keys "$keys_before"
 serve a "$A" "$VA"
 serve b "$B" "$VB"
 for who in a b; do
-    await "$who" "^serve: fleet epoch 2$"
+    await "$who" "^serve: fleet epoch 1$"
     await "$who" "^account: open devices=2 roster=2 problems=\[\]$"
 done
 stop a

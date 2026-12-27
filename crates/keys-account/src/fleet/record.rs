@@ -46,7 +46,7 @@ use super::password::{self, VaultPassword};
 use super::people::{
     self, IssuedInvite, PersonName, PersonPin, PersonRemoved, PersonRetired, ReceivedInvite,
 };
-use super::replacement::{self, AccountReplacement, SealedAccountKeys};
+use super::replacement::{self, AccountReplacement, REPLACEMENT_EPOCH, SealedAccountKeys};
 use super::secrets::{self, EpochBinding, EpochChecks, VaultSecrets};
 use super::successor::{self, FleetSuccessor, SuccessorSecrets};
 
@@ -986,9 +986,13 @@ impl FleetRecord {
             FleetKind::SealedAccountKeys => {
                 Self::SealedAccountKeys(Box::new(SealedAccountKeys::decode(&mut reader)?))
             }
-            FleetKind::AccountReplacement => Self::AccountReplacement(Box::new(
-                AccountReplacement::decode(&mut reader, identity)?,
-            )),
+            FleetKind::AccountReplacement => {
+                let replacement = AccountReplacement::decode(&mut reader, identity)?;
+                if replacement.successor().epoch() != REPLACEMENT_EPOCH {
+                    return Err(RecordError::Malformed);
+                }
+                Self::AccountReplacement(Box::new(replacement))
+            }
             FleetKind::SwitchIntent => Self::SwitchIntent(SwitchIntent::decode(&mut reader)?),
             FleetKind::PersonRemoved => {
                 Self::PersonRemoved(PersonRemoved::decode(&mut reader, identity)?)

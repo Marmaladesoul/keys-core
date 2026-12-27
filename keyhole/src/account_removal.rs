@@ -1016,7 +1016,6 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     let new_doc = me.node.create_doc().await?;
     let new_ticket = me.node.share_doc(new_doc.clone(), true).await?;
     let plan = match old_read.succession.plan_lost_or_stolen(
-        read_epoch(dir)?,
         me.sync_keys.clone(),
         read(dir, ENROLMENT_FILE)?,
         account,

@@ -232,7 +232,6 @@ pub(crate) fn replace_to(
         &old.recovery_public_key(),
         new,
         &[1; DOC_ID_BYTES],
-        1,
         &keys_pairing::FleetKey::generate().expect("rng"),
         &[2; DOC_ID_BYTES],
         &remover,
