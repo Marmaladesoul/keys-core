@@ -1937,7 +1937,9 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
         match service.switched_on().await {
             Ok(vaults) if !vaults.is_empty() => {
                 println!("serve: switched on here {}", vaults.len());
-                break vaults[0].clone();
+                // The one the device knew the vault by before, if it's there.
+                let known = named(&serve.device)?.filter(|known| vaults.contains(known));
+                break known.unwrap_or_else(|| vaults[0].clone());
             }
             Ok(_) if tokio::time::Instant::now() < deadline => {}
             Ok(_) => bail!("no vault was switched on for this device"),
