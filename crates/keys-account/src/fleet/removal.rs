@@ -20,10 +20,11 @@
 //!    tombstone, last, so a removal stopped part way can be written again.
 //!    Nothing else is written to the old document from then on: the removed
 //!    device reads it.
-//! 4. **The new document starts with the account's own records** (every
-//!    enrolment, the removed devices' among them,
-//!    every tombstone, every vault's epoch, the People's pins and
-//!    retirements, and the successor that names it), the re-keyed vaults'
+//! 4. **The new document starts with the account's own records** (the
+//!    remaining devices' enrolments, this removal's tombstone, every vault's
+//!    epoch, the People's pins and retirements, and the successor that names
+//!    it; nothing of a device an earlier removal removed, so what an account
+//!    keeps doesn't grow with its removals), the re-keyed vaults'
 //!    new epochs and secrets, for each vault not re-keyed the devices that
 //!    may hold it ([`super::carried`]), and what any device may set (the
 //!    devices' names, the vaults' looks, which devices should sync which
@@ -445,8 +446,10 @@ pub fn plan_removal(
     old_doc.push(FleetRecord::Tombstone(tombstone.clone()));
 
     // The new document: the successor that names it, the account's own
-    // records (all but older successors, and the epochs being replaced),
-    // the tombstone, the re-keyed vaults, then what any device may set.
+    // records (all but older successors, the epochs being replaced, and
+    // what is of a device no longer here), the tombstone, which a device
+    // that follows copies into the old document if it isn't there yet, the
+    // re-keyed vaults, then what any device may set.
     let mut new_doc = vec![
         FleetRecord::FleetSuccessor(successor.clone()),
         FleetRecord::Tombstone(tombstone),
@@ -455,7 +458,13 @@ pub fn plan_removal(
         old.account_records
             .iter()
             .filter(|record| match record {
-                FleetRecord::FleetSuccessor(_) | FleetRecord::AccountReplacement(_) => false,
+                FleetRecord::FleetSuccessor(_)
+                | FleetRecord::AccountReplacement(_)
+                | FleetRecord::Tombstone(_) => false,
+                FleetRecord::Enrolment(enrolment) => {
+                    let device = enrolment.device_id();
+                    remains(&device) && !old.is_removed(&device)
+                }
                 FleetRecord::CarriedMembers(carried) => {
                     !replaced(&carried.vault_id()) && ahead_of_index(old, carried)
                 }
@@ -1057,7 +1066,9 @@ pub(super) fn ahead_of_index(old: &FleetView, carried: &CarriedMembers) -> bool 
 /// the old one (`old`, its last read there) and the new one (`new`): what it
 /// says about itself, what it holds, the secrets it sealed each current
 /// member and the password it wrote of a vault the new one keeps at the same
-/// epoch and document, and the invites it issued or opened. None of it needs
+/// epoch and document, and the invites it issued or opened; and, not its own
+/// word, the account's record naming the new document, so that it doesn't rest
+/// on the device that made the move alone. None of it needs
 /// the app unlocked: a device that holds a vault but hasn't sealed itself its
 /// secrets there takes its part once it is ([`super::plan_take_part`]).
 #[must_use]
@@ -1116,6 +1127,16 @@ pub fn carry_over(old: &FleetView, new: &FleetView, me: &DeviceEnrolment) -> Vec
         }
     }
     records.retain(&newer);
+    records.extend(
+        new.account_records
+            .iter()
+            .find(|record| {
+                matches!(record, FleetRecord::FleetSuccessor(successor)
+                    if Some(successor.epoch()) == new.epoch
+                        && Some(successor.previous()) == new.previous)
+            })
+            .cloned(),
+    );
     // What it says about itself goes last: once that is in the new
     // document, the rest of its word, written before it, is too.
     if let Some(info) = old

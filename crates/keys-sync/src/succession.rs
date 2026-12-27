@@ -820,9 +820,8 @@ async fn plan<T: Transport>(
 /// move that filled the cap exactly would overflow it then, and no device
 /// would read the account in full again. With its part taken in every vault, the
 /// device that writes the most in an account of 16 devices and 50 vaults leaves
-/// about 70 entries free, and past removals come out of those too: a move
-/// carries on each removed device's enrolment and tombstone, two entries, as
-/// its own. So an account with many past removals can run out.
+/// about 70 entries free. Past removals take none of them: a move carries
+/// nothing of a device an earlier one removed.
 pub(crate) const MOVE_HEADROOM_ENTRIES: usize = keys_account::fleet::MAX_ACCOUNT_VAULTS;
 
 /// Refuses what this device would write to a move's new document if it

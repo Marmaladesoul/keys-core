@@ -126,8 +126,8 @@ remove_carol() {
 }
 
 # moved_on <who>: the last output is <who>'s read of the new document.
-# Carol's enrolment is there, copied by Dave as every enrolment is, and
-# refused, as Carol is removed. `mine`'s carried members name Alice and Bob.
+# Of Carol, only the tombstone is there: Dave copied nothing else of hers.
+# `mine`'s carried members name Alice and Bob.
 moved_on() {
     local who="$1"
     expect "$who: fleet epoch=1 successor=none"
@@ -135,7 +135,7 @@ moved_on() {
     expect "$who: vault shared epoch=2 members=alice,bob,dave"
     expect "$who: vault mine carried=alice,bob"
     expect "$who: vault bobs carried=bob"
-    expect "$who: refused author=dave reason=removed"
+    refute_re "^$who: refused author=dave"
     refute_re "^$who: device carol"
     refute_re "^$who: vault shared carried="
 }
@@ -182,8 +182,6 @@ for who in alice bob; do
     followed "$who"
     expect "$who: opened shared ticket=yes keyfile-key=yes password=yes"
     expect_re "^$who: vault mine epoch=1 members=(alice|bob|alice,bob)?$"
-    [ "$(grep -c 'refused author=dave' <<<"$OUT")" = 1 ] \
-        || { echo "FAIL: $who refused more of Dave's than Carol's enrolment:"; echo "$OUT"; exit 1; }
 done
 
 carol_removed honest
@@ -256,15 +254,16 @@ copied="$(awk '/^carol: copied [0-9]+ entries/ { print $3 }' <<<"$OUT")"
 [ "${copied:-0}" -gt 0 ] || { echo "FAIL: Carol copied nothing:"; echo "$OUT"; exit 1; }
 
 # Dave, a remaining device, refuses all of Carol's writes to the new
-# document: her own, and what she copied from the old one, which isn't sealed
-# for this one. The account stays where it moved to.
+# document: her own, as nothing there gives a key for her any more, and what
+# she copied from the old one, which isn't sealed for this one. The account
+# stays where it moved to.
 out locked-leaked dave
-expect "dave: refused author=carol reason=removed"
+expect "dave: refused author=carol reason=unknown-signer"
 expect "dave: refused author=carol reason=not-sealed"
 moved_on dave
 run account-removal-read "$ROOM/dave" --forget-kept
 moved_on reopened
-expect "reopened: refused author=carol reason=removed"
+expect "reopened: refused author=carol reason=unknown-signer"
 
 # Unlocked: Bob opens shared's new keyfile key and its password. The secrets
 # he carried over for bobs, and Alice for mine, open for him still.
