@@ -2021,7 +2021,8 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
 }
 
 /// Whether this device reads `fleet_vault` in the account at `epoch`, if one
-/// was asked for.
+/// was asked for. A vault's epoch only rises, so what the core reads next
+/// is at that epoch or above.
 fn at_epoch(service: &SyncService, fleet_vault: &[u8], epoch: Option<u64>) -> bool {
     let Some(epoch) = epoch else {
         return true;
