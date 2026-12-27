@@ -62,8 +62,8 @@ use std::time::Duration;
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
     CodeAuthority, DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord, FleetView,
-    FollowedSuccessor, MovedFrom, NewAccount, NewFleet, ReadCompleteness, RekeyedVault,
-    RemovalRefused, Remover, ReplacedBy, ReplacementAuthority, VaultId as FleetVaultId, carry_over,
+    FollowedSuccessor, LeftOutVault, MovedFrom, NewAccount, NewFleet, RekeyedVault, RemovalRefused,
+    Remover, ReplacedBy, ReplacementAuthority, VaultId as FleetVaultId, carry_over,
     plan_lost_or_stolen, plan_removal,
 };
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
@@ -191,10 +191,8 @@ impl ByCode {
 /// replacement, the recovery key from the code the user typed with the
 /// generation it raises (`None` for a user without it), this device's own
 /// enrolment as it stored it when it paired (a user-present act, so the app
-/// is unlocked), and the vaults it re-keys or writes off. Every other vault
-/// this device keeps as a device that follows the move does: once the move
-/// is named,
-/// [`crate::SyncService::take_part`] seals it again to this device there.
+/// is unlocked), and the vaults it re-keys. Every other vault is left out of
+/// the account's new document.
 pub struct LostOrStolen {
     pub survivors: Vec<FleetDeviceId>,
     pub account: Arc<AccountKeys>,
@@ -204,13 +202,9 @@ pub struct LostOrStolen {
     pub new_account: Arc<AccountKeys>,
     pub recovery: Option<ByCode>,
     pub my_enrolment: DeviceEnrolment,
-    /// Every vault a removed device may hold and every vault this device
-    /// holds, that isn't written off
-    /// (`FleetSuccession::vaults_to_rekey_when_lost`).
+    /// Every vault this device holds and can open. One the old document
+    /// doesn't let it re-key is left out like one it doesn't hold.
     pub rekeyed: Vec<RekeyedVaultInput>,
-    /// Vaults no remaining device may hold, which leave the account: the
-    /// user's confirmation of each by name.
-    pub written_off: Vec<FleetVaultId>,
 }
 
 impl fmt::Debug for LostOrStolen {
@@ -219,7 +213,6 @@ impl fmt::Debug for LostOrStolen {
             .field("survivors", &self.survivors.len())
             .field("recovery", &self.recovery.is_some())
             .field("rekeyed", &self.rekeyed.len())
-            .field("written_off", &self.written_off.len())
             .finish_non_exhaustive()
     }
 }
@@ -277,11 +270,7 @@ impl RemovalSet<'_> {
     /// device, which neither a missed entry nor the old identity key can
     /// change: every other entry may go unfetched or unlisted, the lost
     /// device's, any device the old identity key enrolled, and any writer
-    /// no enrolment names. What it missed may be which vaults the removed
-    /// devices hold (one removed device's seals to another, which that
-    /// other couldn't overwrite), so a plan from such a read re-keys or
-    /// writes off every indexed vault
-    /// (`keys_account::fleet::ReadCompleteness::MissedEntries`). A
+    /// no enrolment names. A
     /// survivor the read shows removed (the old identity key tombstoned it)
     /// isn't waited for: nothing it signs counts in the read.
     ///
@@ -422,7 +411,7 @@ impl Asked {
     fn written_off(&self) -> &[FleetVaultId] {
         match self {
             Self::Remove(request) => &request.written_off,
-            Self::LostOrStolen(request) => &request.written_off,
+            Self::LostOrStolen(_) => &[],
         }
     }
 
@@ -637,11 +626,9 @@ pub(crate) struct Removing {
     /// it under Lost or Stolen.
     pub(crate) me: DeviceEnrolment,
     pub(crate) request: Asked,
-    /// Where this device holds each re-keyed vault, in `request`'s order:
-    /// what it proves each move from.
+    /// Where this device holds each vault it re-keys: what it proves each
+    /// move from. Under Lost or Stolen, those of `request`'s it holds.
     pub(crate) rekey_from: Vec<RekeyFrom>,
-    /// Whether that read listed and fetched every entry.
-    pub(crate) read: ReadCompleteness,
     /// What has to stand still for it to finish, for a removal.
     pub(crate) planned_from: Option<PlannedFrom>,
 }
@@ -704,6 +691,7 @@ impl PlannedFrom {
 /// move, with the document's secret, to the vault's other holders there, and
 /// its password goes with the vault.
 pub(crate) struct RekeyFrom {
+    pub(crate) vault_id: FleetVaultId,
     pub(crate) access: WriteAccess,
     pub(crate) factors: HeldFactors,
 }
@@ -714,6 +702,8 @@ struct MovePlan {
     epoch: u64,
     old_doc: Vec<AccountRecord>,
     new_doc: Vec<AccountRecord>,
+    /// The vaults it leaves out, under Lost or Stolen.
+    left_out: Vec<LeftOutVault>,
 }
 
 /// A move planned: the new fleet document, the plan, the new key and the
@@ -739,7 +729,17 @@ async fn plan<T: Transport>(
     } = removing;
     let timeout = ctx.tunables.transport_call_timeout;
     let new_doc = within(timeout, ctx.transport.create_doc()).await?;
-    let mut vault_docs = Vec::with_capacity(request.rekeyed().len());
+    let rekeying: Vec<(&RekeyedVaultInput, &RekeyFrom)> = rekey_from
+        .iter()
+        .filter_map(|from| {
+            let vault = request
+                .rekeyed()
+                .iter()
+                .find(|vault| vault.vault_id == from.vault_id)?;
+            Some((vault, from))
+        })
+        .collect();
+    let mut vault_docs = Vec::with_capacity(rekeying.len());
     let planned = async {
         let ticket = Zeroizing::new(
             within(timeout, ctx.transport.share_ticket(new_doc))
@@ -749,31 +749,28 @@ async fn plan<T: Transport>(
         // Never the old key, which the removed device holds: it is made
         // here, fresh.
         let new_key = FleetKey::generate().map_err(|_| VerbError::Unsealable)?;
-        let mut tickets = Vec::with_capacity(request.rekeyed().len());
-        for _ in request.rekeyed() {
+        let mut tickets = Vec::with_capacity(rekeying.len());
+        for _ in &rekeying {
             let doc = within(timeout, ctx.transport.create_doc()).await?;
             vault_docs.push(doc);
             let ticket = within(timeout, ctx.transport.share_ticket(doc)).await?;
             tickets.push(Zeroizing::new(ticket.into_bytes()));
         }
-        let factors = request
-            .rekeyed()
+        let factors = rekeying
             .iter()
-            .map(|vault| {
+            .map(|(vault, _)| {
                 Ok(VaultFactors {
                     keyfile_key: vault.keyfile_key.clone(),
                     password_key: PasswordKey::mint().map_err(|_| VerbError::Unsealable)?,
                 })
             })
             .collect::<Result<Vec<_>, VerbError>>()?;
-        let rekeyed: Vec<RekeyedVault<'_>> = request
-            .rekeyed()
+        let rekeyed: Vec<RekeyedVault<'_>> = rekeying
             .iter()
             .zip(&factors)
             .zip(&vault_docs)
             .zip(&tickets)
-            .zip(rekey_from)
-            .map(|((((vault, factors), doc), ticket), from)| RekeyedVault {
+            .map(|((((vault, from), factors), doc), ticket)| RekeyedVault {
                 vault_id: vault.vault_id,
                 doc_id: doc.0,
                 ticket,
@@ -798,15 +795,25 @@ async fn plan<T: Transport>(
     }
     .await;
     match planned {
-        Ok((plan, key)) => Ok(Planned {
-            doc: new_doc,
-            plan,
-            key,
-            vault_docs,
-        }),
+        Ok((plan, key)) => {
+            // One made for a vault the plan leaves out is named nowhere.
+            let left_out = |vault_id| plan.left_out.iter().any(|v| v.vault_id == vault_id);
+            let (unused, vault_docs): (Vec<_>, Vec<_>) = rekeying
+                .iter()
+                .map(|(vault, _)| vault.vault_id)
+                .zip(vault_docs)
+                .partition(|(vault_id, _)| left_out(*vault_id));
+            drop_docs(ctx, unused.into_iter().map(|(_, doc)| doc)).await;
+            Ok(Planned {
+                doc: new_doc,
+                plan,
+                key,
+                vault_docs: vault_docs.into_iter().map(|(_, doc)| doc).collect(),
+            })
+        }
         Err(error) => {
             // Nobody has their tickets: they can go.
-            drop_all(ctx, new_doc, &vault_docs).await;
+            drop_docs(ctx, std::iter::once(new_doc).chain(vault_docs)).await;
             Err(error)
         }
     }
@@ -852,7 +859,6 @@ fn plan_asked(
         accepted_epoch,
         me,
         request,
-        read,
         ..
     } = removing;
     Ok(match request {
@@ -874,6 +880,7 @@ fn plan_asked(
                 epoch: plan.epoch,
                 old_doc: plan.old_doc,
                 new_doc: plan.new_doc,
+                left_out: Vec::new(),
             }
         }
         Asked::LostOrStolen(request) => {
@@ -890,25 +897,23 @@ fn plan_asked(
                 &request.survivors,
                 new_fleet,
                 rekeyed,
-                &request.written_off,
-                *read,
                 write_access,
             )?;
             MovePlan {
                 epoch: plan.epoch,
                 old_doc: plan.old_doc,
                 new_doc: plan.new_doc,
+                left_out: plan.left_out,
             }
         }
     })
 }
 
-/// Drops a removal's new fleet document and its re-keyed vaults' new
-/// documents, which nobody else holds the tickets of.
-async fn drop_all<T: Transport>(ctx: &Ctx<T>, doc: DocId, vault_docs: &[DocId]) {
+/// Drops new documents a move made, which nobody else holds the tickets of.
+async fn drop_docs<T: Transport>(ctx: &Ctx<T>, docs: impl Iterator<Item = DocId>) {
     let timeout = ctx.tunables.transport_call_timeout;
-    for doc in std::iter::once(&doc).chain(vault_docs) {
-        let _ = within(timeout, ctx.transport.drop_doc(*doc)).await;
+    for doc in docs {
+        let _ = within(timeout, ctx.transport.drop_doc(doc)).await;
     }
 }
 
@@ -924,7 +929,7 @@ pub(crate) async fn write_new_doc<T: Transport>(
     let (doc, vault_docs) = (planned.doc, planned.vault_docs.clone());
     let written = fill_new_doc(ctx, removing, planned).await;
     if written.is_err() {
-        drop_all(ctx, doc, &vault_docs).await;
+        drop_docs(ctx, std::iter::once(doc).chain(vault_docs)).await;
     }
     written
 }

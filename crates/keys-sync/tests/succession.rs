@@ -161,7 +161,6 @@ impl Fleet {
                 recovery: with_recovery.then(|| common::by_code(self.account.recovery_secret())),
                 my_enrolment: self.devices[by].enrolment.clone(),
                 rekeyed: Vec::new(),
-                written_off: Vec::new(),
             })
             .await
     }
@@ -1186,7 +1185,6 @@ async fn lost_or_stolen_under_another_devices_enrolment_is_refused() {
             recovery: Some(common::by_code(fleet.account.recovery_secret())),
             my_enrolment: fleet.devices[1].enrolment.clone(),
             rekeyed: Vec::new(),
-            written_off: Vec::new(),
         })
         .await;
     assert!(matches!(
@@ -1391,7 +1389,6 @@ async fn lost_or_stolen_keeping_a_tombstoned_survivor_runs_past_a_flood() {
                 recovery: Some(common::by_code(fleet.account.recovery_secret())),
                 my_enrolment: fleet.devices[0].enrolment.clone(),
                 rekeyed: Vec::new(),
-                written_off: Vec::new(),
             })
             .await;
         match asked {
@@ -1403,68 +1400,6 @@ async fn lost_or_stolen_keeping_a_tombstoned_survivor_runs_past_a_flood() {
             result => break result.expect("replaced"),
         }
     };
-    assert_eq!(moved.epoch, 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lost_or_stolen_from_a_read_missing_entries_rekeys_every_vault() {
-    let net = FakeNet::default();
-    let fleet = Fleet::of(&net, 3).await;
-    // A vault in the account's index that no device holds.
-    let vault: keys_account::fleet::VaultId = std::array::from_fn(|_| 7);
-    fleet.peers[0]
-        .service
-        .write_fleet(FleetRecord::VaultEpoch(fleet.account.vault_epoch(
-            vault,
-            DocId([8; 32]),
-            1,
-        )))
-        .await
-        .expect("indexed");
-    until("the vault to be indexed", || {
-        fleet.peers[0]
-            .service
-            .account_status()
-            .read
-            .is_some_and(|r| r.view.vaults.iter().any(|v| v.vault_id == vault))
-    })
-    .await;
-    write_unserved(&net, &fleet, 2).await;
-    read_incomplete(&fleet.peers[0]).await;
-    let new_account = replaced(&fleet);
-    // The missed entries may say a removed device holds it.
-    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
-    let refused = loop {
-        match fleet.lost_or_stolen(0, &[1], &new_account, true).await {
-            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
-                if tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(SETTLE).await;
-            }
-            result => break result.expect_err("refused"),
-        }
-    };
-    assert!(
-        matches!(
-            &refused,
-            RemoveDeviceError::Refused(RemovalRefused::VaultsNotRekeyed(vaults)) if vaults == &[vault]
-        ),
-        "{refused:?}"
-    );
-    // Written off by name, nobody remaining holding it, it goes ahead.
-    let moved = fleet.peers[0]
-        .service
-        .lost_or_stolen(LostOrStolen {
-            survivors: vec![fleet.devices[1].fleet_id()],
-            account: fleet.account.keys(),
-            new_account: Arc::clone(&new_account),
-            recovery: Some(common::by_code(fleet.account.recovery_secret())),
-            my_enrolment: fleet.devices[0].enrolment.clone(),
-            rekeyed: Vec::new(),
-            written_off: vec![vault],
-        })
-        .await
-        .expect("replaced");
     assert_eq!(moved.epoch, 1);
 }
 
@@ -1757,7 +1692,6 @@ async fn lost_or_stolen_under_account_keys_already_replaced_is_refused() {
                 recovery: with_recovery.then(|| common::by_code(fleet.account.recovery_secret())),
                 my_enrolment: fleet.devices[1].enrolment.clone(),
                 rekeyed: Vec::new(),
-                written_off: Vec::new(),
             })
             .await;
         assert!(matches!(
@@ -2041,7 +1975,6 @@ async fn lost_or_stolen_keeping_a_device_whose_enrolment_it_never_read_is_refuse
             recovery: Some(common::by_code(fleet.account.recovery_secret())),
             my_enrolment: fleet.devices[0].enrolment.clone(),
             rekeyed: Vec::new(),
-            written_off: Vec::new(),
         })
         .await;
     assert!(

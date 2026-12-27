@@ -2024,15 +2024,14 @@ async fn a_member_offline_until_the_old_document_is_let_go_takes_up_the_rekey() 
 }
 
 /// Lost or Stolen run by `by` on the pair's account, keeping `survivors`,
-/// re-keying `rekeyed` (each with its members) under the new keyfile key and
-/// writing off `written_off`, with the recovery code.
+/// re-keying `rekeyed` (each with its members) under the new keyfile key,
+/// with the recovery code.
 fn lost_or_stolen(
     p: &Pair,
     by: &Peer,
     survivors: Vec<FleetDeviceId>,
     new_account: &Arc<keys_pairing::AccountKeys>,
     rekeyed: Vec<(FleetVaultId, Vec<FleetDeviceId>)>,
-    written_off: Vec<FleetVaultId>,
 ) -> LostOrStolen {
     LostOrStolen {
         survivors,
@@ -2048,7 +2047,6 @@ fn lost_or_stolen(
                 members,
             })
             .collect(),
-        written_off,
     }
 }
 
@@ -2077,7 +2075,6 @@ async fn lost_or_stolen_rekeys_a_vault_the_runner_and_a_survivor_take_up() {
             vec![b_id],
             &new_account,
             vec![(fv, vec![a_id, b_id])],
-            vec![],
         ))
     })
     .await
@@ -2327,12 +2324,15 @@ async fn taking_part_waits_for_a_round_asking_the_key_provider() {
     );
 }
 
+/// Lost or Stolen run from a device that doesn't hold a vault finishes, and
+/// leaves the vault out: the device that holds it stops publishing to the
+/// document the lost device reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lost_or_stolen_is_run_from_a_survivor_that_holds_a_vault_the_runner_doesnt() {
+async fn lost_or_stolen_leaves_out_a_vault_the_runner_doesnt_hold() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
-    let (_old_doc, fv) = indexed_on_both(&p, &v).await;
+    let (old_doc, fv) = indexed_on_both(&p, &v).await;
     // A is the lost device, B the survivor holding the vault with it, and C
     // a survivor that holds no vault.
     let (dc, c) = third_device(&net, &p).await;
@@ -2342,68 +2342,34 @@ async fn lost_or_stolen_is_run_from_a_survivor_that_holds_a_vault_the_runner_doe
         indexed(&c, fv).is_some_and(|vault| vault.holders().len() == 2)
     })
     .await;
-    // From C the vault can't be re-keyed (C can't prove the move), written
-    // off (B may hold it) or left out.
-    let rekeying = once_read(|| {
+    // Asked to re-key it all the same: it has nothing to prove the move from.
+    let moved = once_read(|| {
         c.service.lost_or_stolen(lost_or_stolen(
             &p,
             &c,
             vec![b_id],
             &new_account,
             vec![(fv, vec![c_id, b_id])],
-            vec![],
-        ))
-    })
-    .await;
-    assert!(matches!(
-        rekeying,
-        Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fv
-    ));
-    let writing_off = once_read(|| {
-        c.service.lost_or_stolen(lost_or_stolen(
-            &p,
-            &c,
-            vec![b_id],
-            &new_account,
-            vec![],
-            vec![fv],
-        ))
-    })
-    .await;
-    assert!(matches!(
-        writing_off,
-        Err(RemoveDeviceError::Refused(RemovalRefused::AnotherDeviceMayHold(id))) if id == fv
-    ));
-    let neither = once_read(|| {
-        c.service.lost_or_stolen(lost_or_stolen(
-            &p,
-            &c,
-            vec![b_id],
-            &new_account,
-            vec![],
-            vec![],
-        ))
-    })
-    .await;
-    assert!(matches!(
-        neither,
-        Err(RemoveDeviceError::Refused(
-            RemovalRefused::VaultsNotRekeyed(_)
-        ))
-    ));
-    // B, which holds it, runs it instead.
-    once_read(|| {
-        p.b.service.lost_or_stolen(lost_or_stolen(
-            &p,
-            &p.b,
-            vec![c_id],
-            &new_account,
-            vec![(fv, vec![b_id])],
-            vec![],
         ))
     })
     .await
-    .expect("replaced from b");
+    .expect("replaced from c");
+    until("b to follow", || {
+        p.b.service.account_status().moved.is_some()
+    })
+    .await;
+    p.b.service
+        .set_account(Some(named_after(&p, &moved)))
+        .await
+        .expect("named");
+    until("the vault not indexed", || {
+        p.b.status(&v).publish == PublishStatus::NotIndexed
+    })
+    .await;
+    let engine_b = p.b.unlock(&v).await;
+    engine_b.save(b"after the replacement");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.offers(old_doc, p.db.author, b"after the replacement"));
 }
 
 /// c, a third device, which never synced `fv`, moves it with the old
@@ -2426,10 +2392,8 @@ async fn moved_where_nobody_syncs(
 }
 
 /// Lost or Stolen after the old identity key alone moved a vault to a
-/// document nobody syncs it on: written off, the survivors would go on
-/// publishing where the lost device reads, so that is refused; re-keyed,
-/// the move is proven from the document they still sync it on, and each
-/// takes it up.
+/// document nobody syncs it on: the move is proven from the document the
+/// survivors still sync it on, and each takes it up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_or_stolen_rekeys_a_vault_the_old_key_moved_where_nobody_syncs_it() {
     let net = FakeNet::default();
@@ -2439,21 +2403,6 @@ async fn lost_or_stolen_rekeys_a_vault_the_old_key_moved_where_nobody_syncs_it()
     let _lost = moved_where_nobody_syncs(&net, &p, fv).await;
     let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
     let (a_id, b_id) = (p.da.fleet_id(), p.db.fleet_id());
-    let written_off = once_read(|| {
-        p.a.service.lost_or_stolen(lost_or_stolen(
-            &p,
-            &p.a,
-            vec![b_id],
-            &new_account,
-            vec![],
-            vec![fv],
-        ))
-    })
-    .await;
-    assert!(matches!(
-        written_off,
-        Err(RemoveDeviceError::Refused(RemovalRefused::AnotherDeviceMayHold(id))) if id == fv
-    ));
     let moved = once_read(|| {
         p.a.service.lost_or_stolen(lost_or_stolen(
             &p,
@@ -2461,7 +2410,6 @@ async fn lost_or_stolen_rekeys_a_vault_the_old_key_moved_where_nobody_syncs_it()
             vec![b_id],
             &new_account,
             vec![(fv, vec![a_id, b_id])],
-            vec![],
         ))
     })
     .await
@@ -2517,7 +2465,6 @@ async fn lost_or_stolen_by_a_tombstoned_device_proves_from_the_document_it_syncs
             vec![a_id, b_id],
             &new_account,
             vec![(fv, vec![a_id, b_id])],
-            vec![],
         ))
     })
     .await
@@ -2683,12 +2630,13 @@ async fn a_removal_proves_from_the_document_the_remover_holds_a_vault_on() {
     assert_eq!(indexed(&p.b, fv).expect("indexed").epoch, 3);
 }
 
-/// A vault the old identity key alone moved past any re-key can only be
-/// written off. Once the survivors name the move, whose fleet doesn't index
+/// A vault the old identity key alone moved past any re-key is left out,
+/// though the device running it re-keyed it, and the document made for it
+/// goes. Once the survivors name the move, whose fleet doesn't index
 /// the vault, each reports it not indexed: it publishes nothing more to the
 /// document the lost device reads, and shares no ticket to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_written_off_vault_publishes_nothing_more_to_its_document() {
+async fn a_left_out_vault_publishes_nothing_more_to_its_document() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
@@ -2715,12 +2663,11 @@ async fn a_written_off_vault_publishes_nothing_more_to_its_document() {
             &p.a,
             vec![p.db.fleet_id()],
             &new_account,
-            vec![],
-            vec![fv],
+            vec![(fv, vec![p.da.fleet_id(), p.db.fleet_id()])],
         ))
     })
     .await
-    .expect("written off");
+    .expect("replaced");
     until("b to follow", || {
         p.b.service.account_status().moved.is_some()
     })
@@ -2753,8 +2700,8 @@ async fn a_written_off_vault_publishes_nothing_more_to_its_document() {
         Err(IndexVaultError::NotHandedOut)
     );
     let engine_a = p.a.unlock(&v).await;
-    engine_a.save(b"after the write-off");
+    engine_a.save(b"after the replacement");
     tokio::time::sleep(SETTLE).await;
-    assert!(!net.offers(old_doc, p.da.author, b"after the write-off"));
+    assert!(!net.offers(old_doc, p.da.author, b"after the replacement"));
     assert_eq!(p.a.status(&v).publish, PublishStatus::NotIndexed);
 }

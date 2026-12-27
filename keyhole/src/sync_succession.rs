@@ -252,8 +252,33 @@ pub struct LostOrStolenArgs {
     /// The devices kept, but left out of that re-key: each its directory, or
     /// a file holding its id.
     pub leave_out: Vec<PathBuf>,
-    /// The file holding the account's id of another vault to write off.
-    pub write_off_vault: Option<PathBuf>,
+}
+
+/// Says which vaults Lost or Stolen would leave out, as a client does before
+/// it starts, and how many of the devices that stay hold each.
+fn print_left_out(
+    service: &SyncService,
+    dir: &Path,
+    rekeyed: Option<&Vec<u8>>,
+    survivors: &[Vec<u8>],
+) -> Result<()> {
+    let fleet = service
+        .account_status()
+        .read
+        .context("no read of the fleet")?;
+    let left_out = fleet.succession.vaults_left_out(
+        DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?,
+        rekeyed.into_iter().cloned().collect(),
+        survivors.to_vec(),
+    )?;
+    for vault in left_out {
+        println!(
+            "serve: would leave out {} held-by={}",
+            hex(&vault.vault_id),
+            vault.held_by.len()
+        );
+    }
+    Ok(())
 }
 
 /// Runs Lost or Stolen once the service's read lists this device and every
@@ -264,7 +289,6 @@ pub async fn lost_or_stolen(
     dir: &Path,
     args: &LostOrStolenArgs,
     rekeyed: Option<Vec<u8>>,
-    written_off: Vec<Vec<u8>>,
 ) -> Result<()> {
     let survivors = device_ids_at(&args.keep)?;
     let left_out = device_ids_at(&args.leave_out)?;
@@ -272,6 +296,7 @@ pub async fn lost_or_stolen(
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let listed: Vec<Vec<u8>> = survivors.iter().cloned().chain([me]).collect();
     wait_until_listed(service, &listed, deadline).await?;
+    print_left_out(service, dir, rekeyed.as_ref(), &survivors)?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let new_account = if dir.join(NEW_ACCOUNT_FILE).exists() {
         PairingAccountKeys::from_stored(read(dir, NEW_ACCOUNT_FILE)?)?
@@ -308,7 +333,6 @@ pub async fn lost_or_stolen(
                 backup_key.clone(),
                 my_enrolment.clone(),
                 rekeyed_vaults(rekeyed.as_ref(), &keyfile, &members),
-                written_off.clone(),
             )
             .await
         {

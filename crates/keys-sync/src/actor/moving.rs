@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use keys_account::fleet::{FleetRead, ReadCompleteness, RemovalRefused};
+use keys_account::fleet::{FleetRead, RemovalRefused, VaultId as FleetVaultId};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
@@ -234,8 +234,7 @@ impl<B: TransportBinder> Actor<B> {
         })
     }
 
-    /// Where this device holds each vault `request` re-keys, in the
-    /// request's order: the document it syncs the vault on, which its move
+    /// Where this device holds each vault `request` re-keys: the document it syncs the vault on, which its move
     /// proof is made from, and the client's vault there, whose keyfile key
     /// proves the move. The one `old` indexes the vault at, where this
     /// device syncs it there; otherwise the one `old` shows this device
@@ -250,43 +249,59 @@ impl<B: TransportBinder> Actor<B> {
     /// nowhere is one it doesn't hold, and so is one it syncs on several
     /// documents, none the read indexes it at or shows it holding it on: it
     /// can't tell which it holds ([`RemovalRefused::NotHeldByRemover`]).
+    /// A removal is refused for one it doesn't hold; Lost or Stolen, which
+    /// nothing the read says may stop, leaves that vault out.
     fn rekey_sources(
         &self,
         old: &FleetRead,
         request: &Asked,
     ) -> Result<Vec<RekeySource>, RemovalRefused> {
-        let me = self.enrolled().map(|(_, device)| device.device_id());
-        request
+        let sources = request
             .rekeyed()
             .iter()
-            .map(|rekeyed| {
-                let indexed = old
-                    .view
-                    .vaults
-                    .iter()
-                    .find(|vault| vault.vault_id == rekeyed.vault_id)
-                    .ok_or(RemovalRefused::UnknownVault(rekeyed.vault_id))?;
-                let synced = self.docs_syncing_fleet_vault(rekeyed.vault_id);
-                let held_on = indexed
-                    .holdings
-                    .iter()
-                    .find(|(holder, _)| Some(*holder) == me)
-                    .map(|(_, holding)| DocId(holding.doc_id));
-                let doc = [Some(DocId(indexed.doc_id)), held_on]
-                    .into_iter()
-                    .flatten()
-                    .find(|doc| synced.contains(doc))
-                    .or(match synced.as_slice() {
-                        [only] => Some(*only),
-                        _ => None,
-                    })
-                    .ok_or(RemovalRefused::NotHeldByRemover(rekeyed.vault_id))?;
-                let vault = self
-                    .vault_syncing(rekeyed.vault_id, doc)
-                    .ok_or(RemovalRefused::NotHeldByRemover(rekeyed.vault_id))?;
-                Ok(RekeySource { doc, vault })
+            .map(|rekeyed| self.rekey_source(old, rekeyed.vault_id));
+        match request {
+            Asked::Remove(_) => sources.collect(),
+            Asked::LostOrStolen(_) => Ok(sources.filter_map(Result::ok).collect()),
+        }
+    }
+
+    /// [`Self::rekey_sources`] for one vault.
+    fn rekey_source(
+        &self,
+        old: &FleetRead,
+        vault_id: FleetVaultId,
+    ) -> Result<RekeySource, RemovalRefused> {
+        let me = self.enrolled().map(|(_, device)| device.device_id());
+        let indexed = old
+            .view
+            .vaults
+            .iter()
+            .find(|vault| vault.vault_id == vault_id)
+            .ok_or(RemovalRefused::UnknownVault(vault_id))?;
+        let synced = self.docs_syncing_fleet_vault(vault_id);
+        let held_on = indexed
+            .holdings
+            .iter()
+            .find(|(holder, _)| Some(*holder) == me)
+            .map(|(_, holding)| DocId(holding.doc_id));
+        let doc = [Some(DocId(indexed.doc_id)), held_on]
+            .into_iter()
+            .flatten()
+            .find(|doc| synced.contains(doc))
+            .or(match synced.as_slice() {
+                [only] => Some(*only),
+                _ => None,
             })
-            .collect()
+            .ok_or(RemovalRefused::NotHeldByRemover(vault_id))?;
+        let vault = self
+            .vault_syncing(vault_id, doc)
+            .ok_or(RemovalRefused::NotHeldByRemover(vault_id))?;
+        Ok(RekeySource {
+            vault_id,
+            doc,
+            vault,
+        })
     }
 
     /// Finishes a move whose new document was `written` (asked again after
@@ -396,11 +411,6 @@ impl<B: TransportBinder> Actor<B> {
         let (doc, listing) = (account.config.doc, Arc::clone(&account.listing));
         let mut planned_from = PlannedFrom::of(request.removal_set(), &old, doc, listing);
         account.moving = Moving::Removing { token, doc: None };
-        let read = if account.missed_nothing() {
-            ReadCompleteness::Whole
-        } else {
-            ReadCompleteness::MissedEntries
-        };
         let old_config = account.config.clone();
         self.account_version += 1;
         let keys = self.keyfile_keys();
@@ -424,7 +434,6 @@ impl<B: TransportBinder> Actor<B> {
                     me,
                     request,
                     rekey_from,
-                    read,
                     planned_from,
                 };
                 succession::write_new_doc(&ctx, removing).await
@@ -1088,6 +1097,7 @@ impl<B: TransportBinder> Actor<B> {
 /// Where this device holds a vault a move re-keys: the document, and the
 /// client's vault synced there.
 pub(super) struct RekeySource {
+    vault_id: FleetVaultId,
     doc: DocId,
     vault: VaultId,
 }
@@ -1109,7 +1119,11 @@ async fn rekeyed_from<T: Transport>(
             .await?
             .ok_or(VerbError::KeyfileRequired)?;
         let (_, access) = doc_ticket(timeout, &*ctx.transport, source.doc).await?;
-        from.push(RekeyFrom { access, factors });
+        from.push(RekeyFrom {
+            vault_id: source.vault_id,
+            access,
+            factors,
+        });
     }
     Ok(from)
 }

@@ -16,11 +16,13 @@
 //!    reinstates it; without it, a removed device can't be chosen, and the
 //!    device running it must itself be current. Every other device is
 //!    removed, the lost one among them.
-//! 2. **Every vault a removed device may hold, and every vault the device
-//!    running it holds, is re-keyed** under the new identity key, or (if no
-//!    remaining device may hold it) written off, as Remove Device does.
-//!    Re-keying every vault the device running it holds puts the vault's
-//!    epoch above anything the old identity key signed for it.
+//! 2. **Every vault the device running it can re-key is re-keyed** under the
+//!    new identity key, above any epoch the old one signed. Every other
+//!    vault is left out of the new document and named in the plan
+//!    ([`LostOrStolenPlan::left_out`]): nothing in the old document can stop
+//!    the replacement, and none of a vault the lost device may still read
+//!    goes over. It stops syncing on each device as that device follows, its
+//!    file stays where it is, and the user adds it to the account again.
 //! 3. **The old document gets**, for each remaining device, the new fleet
 //!    key and ticket sealed to it, then the recovery-signed replacement
 //!    ([`AccountReplacement`]) naming the remaining devices, last, so a
@@ -33,10 +35,9 @@
 //! 4. **The new document is the new identity key's**: the successor that
 //!    names it, the remaining devices' enrolments and nothing of any other
 //!    device, none of the People's pins, retirements, removals or links (the
-//!    user verifies them again), the vaults' epochs and carried members
-//!    signed again, the re-keyed vaults, the vaults' remaining
-//!    holders, the new account keys sealed to each remaining device
-//!    ([`SealedAccountKeys`]), and what any device may set.
+//!    user verifies them again), the re-keyed vaults, the new account keys
+//!    sealed to each remaining device ([`SealedAccountKeys`]), and what any
+//!    device may set.
 //!
 //! Each remaining device follows to the new document, carries over its own
 //! word there ([`super::removal::carry_over`]), and takes up the new account
@@ -44,10 +45,7 @@
 //!
 //! What it can't do: reach a device that already followed a successor the
 //! old identity key signed (the thief chose who got that document's key; it
-//! pairs again), or tell a forged vault epoch, carried members or pin the
-//! old identity key signed from an honest one for a vault the device
-//! running it doesn't hold (those are signed again as read); see the
-//! crate's known security limitations.
+//! pairs again); see the crate's known security limitations.
 
 use std::collections::BTreeSet;
 
@@ -56,8 +54,7 @@ use keys_pairing::AccountKeys;
 use super::read::FleetView;
 use super::record::{DeviceId, FleetRecord, VaultId};
 use super::removal::{
-    Counted, NewFleet, ReadCompleteness, RekeyedVault, RemovalRefused, Remover, ahead_of_index,
-    carry_members, check_new_document, check_vaults, rekey, settable,
+    Counted, NewFleet, RekeyedVault, RemovalRefused, Remover, check_new_document, rekey, settable,
 };
 use super::replacement::{
     AccountReplacement, CodeAuthority, REPLACEMENT_EPOCH, ReplacementAuthority, ReplacementSigner,
@@ -91,6 +88,8 @@ pub struct LostOrStolenPlan {
     pub replacement: AccountReplacement,
     pub old_doc: Vec<FleetRecord>,
     pub new_doc: Vec<FleetRecord>,
+    /// The vaults the new document leaves out, for the user to add again.
+    pub left_out: Vec<LeftOutVault>,
 }
 
 /// What replacing the account's keys writes, run by the device `by` (its
@@ -98,21 +97,11 @@ pub struct LostOrStolenPlan {
 /// read by `by`), with the new keys `new_account`, the devices the user
 /// chose to remain `survivors` (`by` remains whether named or not), the new
 /// fleet document `new_fleet` and the vaults re-keyed for it, `rekeyed`.
-/// `read` says whether `old` listed and fetched every entry: when it
-/// missed any, every indexed vault must be re-keyed or written off, since
-/// the missing entries may be the evidence of which vaults a removed device
-/// holds (another removed device's seals to it, which it couldn't have
-/// overwritten). A vault a remaining device holds still can't be written
-/// off, so one only another survivor holds waits until `by` holds it and
-/// can re-key it. What counts as a remaining device holding a vault is only
-/// what the remaining devices signed themselves (a seal one made, a holding
-/// of its own), and only what they wrote names a vault the index doesn't
-/// have: the carried members the old account identity key signs and what
-/// the removed devices sealed or named are whoever has them's to forge, so
-/// they would otherwise let it make up vaults that can't be written off, or
-/// names the user must write off one by one. So a vault a survivor holds
-/// with nothing of its own or another survivor's to show for it (only
-/// carried members) can be written off, and is then not re-keyed.
+/// Every other vault of `old`'s is left out, as is one of `rekeyed` that
+/// `old` doesn't let `by` re-key: one it doesn't index, one it says is at an
+/// epoch `by` can't prove the move from, or one whose epoch can't go higher.
+/// The old identity key can bring any of those about, so none stops the
+/// replacement ([`LostOrStolenPlan::left_out`]).
 /// `write_access` reads a ticket: what it gives, if it is a write ticket.
 ///
 /// The plan is the same for the same inputs but for fresh envelopes, and
@@ -128,14 +117,9 @@ pub struct LostOrStolenPlan {
 /// under it, a survivor isn't enrolled in `old` (or its enrolment clashes
 /// with another), without the recovery key the remover or a survivor isn't
 /// current, the account's keys have been replaced from it already by an
-/// authority as high, a vault's epoch can't go higher, a vault a removed device may hold or
-/// one `by` holds is neither re-keyed nor written off, a re-keyed vault or
-/// member isn't the account's or remaining, a vault to write off may be
-/// held by a remaining device, the read names a vault without its epoch
-/// record, a new document is the old one or a ticket isn't its document's,
-/// there are more survivors than a replacement can name, or sealing fails.
-///
-/// `written_off`: as for [`super::removal::plan_removal`].
+/// authority as high, a vault is given twice or a member isn't remaining, a
+/// new document is the old one or a ticket isn't its document's, there are
+/// more survivors than a replacement can name, or sealing fails.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_lost_or_stolen(
     old: &FleetView,
@@ -144,8 +128,6 @@ pub fn plan_lost_or_stolen(
     survivors: &[DeviceId],
     new_fleet: &NewFleet<'_>,
     rekeyed: &[RekeyedVault<'_>],
-    written_off: &[VaultId],
-    read: ReadCompleteness,
     write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<LostOrStolenPlan, RemovalRefused> {
     let old_identity = by.account.identity_public_key();
@@ -154,49 +136,10 @@ pub fn plan_lost_or_stolen(
     }
     let recovery = by.account.recovery_public_key();
     let signer = signer(old, by, new_account, survivors, new_fleet)?;
-    let by_id = by.enrolment.device_id();
     check_new_document(old, new_fleet, &write_access)?;
 
     let remaining = remaining(old, by.enrolment, survivors)?;
     let survivor_ids: BTreeSet<DeviceId> = remaining.iter().map(|e| e.device_id()).collect();
-    let remains = |device: &DeviceId| survivor_ids.contains(device);
-    let removed: BTreeSet<DeviceId> = old
-        .devices
-        .iter()
-        .map(|d| d.enrolment.device_id())
-        .filter(|device| !remains(device))
-        .collect();
-    // Once a replacement is in the document (this one's own, from a run that
-    // stopped part way, or one this outranks), the read no longer has what
-    // the devices it leaves out hold, as if it had missed their entries.
-    let read = if old.replacing.is_some() {
-        ReadCompleteness::MissedEntries
-    } else {
-        read
-    };
-    let (rekeyed_ids, written_off) = check_vaults(
-        old,
-        &removed,
-        rekeyed,
-        written_off,
-        read,
-        Counted::OnlyRemaining(&survivor_ids),
-    )?;
-    // Which vaults this device holds is the caller's to say, not the
-    // read's: the old identity key can make the read show it holding
-    // nothing (a tombstone of it, or a vault epoch of its own above the one
-    // it holds).
-    let replaced =
-        |vault_id: &VaultId| rekeyed_ids.contains(vault_id) || written_off.contains(vault_id);
-    let not_rekeyed: Vec<VaultId> = old
-        .vaults
-        .iter()
-        .filter(|v| v.may_hold(&by_id) && !replaced(&v.vault_id))
-        .map(|v| v.vault_id)
-        .collect();
-    if !not_rekeyed.is_empty() {
-        return Err(RemovalRefused::VaultsNotRekeyed(not_rekeyed));
-    }
 
     let replacement = AccountReplacement::sign(
         signer,
@@ -232,7 +175,7 @@ pub fn plan_lost_or_stolen(
         replacement.clone(),
     )));
 
-    let new_doc = new_document(
+    let (new_doc, rekeyed) = new_document(
         old,
         by,
         new_account.keys,
@@ -240,8 +183,6 @@ pub fn plan_lost_or_stolen(
         &successor,
         &new_fleet.doc_id,
         rekeyed,
-        &replaced,
-        &written_off,
         &write_access,
     )?;
     Ok(LostOrStolenPlan {
@@ -249,6 +190,7 @@ pub fn plan_lost_or_stolen(
         replacement,
         old_doc,
         new_doc,
+        left_out: vaults_left_out(old, &rekeyed, &survivor_ids),
     })
 }
 
@@ -263,36 +205,49 @@ pub struct LeftOutVault {
     pub held_by: Vec<DeviceId>,
 }
 
-/// The vaults of `old` a replacement would leave out, in ascending order of
-/// id, if it re-keyed `rekeyed` and kept `survivors`: for a client to show
-/// before it starts, while the user can still run it from another device.
+/// The vaults of `old` a replacement leaves out, in ascending order of id,
+/// if it re-keys `rekeyed` and keeps the devices `kept` (the one running it
+/// among them): for a client to show before it starts, while the user can
+/// still run it from another device.
 ///
 /// Whoever holds the old identity key can index vaults of its own, which are
 /// listed with nobody holding them: only what a remaining device signed
-/// itself counts in [`LeftOutVault::held_by`].
+/// itself counts in [`LeftOutVault::held_by`]. A vault the document names
+/// without its epoch record is listed only where a remaining device did.
 #[must_use]
 pub fn vaults_left_out(
     old: &FleetView,
     rekeyed: &BTreeSet<VaultId>,
-    survivors: &[DeviceId],
+    kept: &BTreeSet<DeviceId>,
 ) -> Vec<LeftOutVault> {
-    let mut left_out: Vec<LeftOutVault> = old
-        .vaults
-        .iter()
-        .filter(|vault| !rekeyed.contains(&vault.vault_id))
-        .map(|vault| {
-            let mut held_by: Vec<DeviceId> = vault
+    let held_by = |devices: &mut dyn Iterator<Item = DeviceId>| -> Vec<DeviceId> {
+        devices
+            .filter(|device| kept.contains(device))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let indexed = old.vaults.iter().map(|vault| LeftOutVault {
+        vault_id: vault.vault_id,
+        held_by: held_by(
+            &mut vault
                 .holdings
                 .iter()
-                .filter(|(device, holding)| survivors.contains(device) && holding.has_secrets)
-                .map(|(device, _)| *device)
-                .collect();
-            held_by.sort_unstable();
-            LeftOutVault {
-                vault_id: vault.vault_id,
-                held_by,
-            }
+                .filter(|(_, holding)| holding.has_secrets)
+                .map(|(device, _)| *device),
+        ),
+    });
+    let unindexed = old
+        .unindexed
+        .iter()
+        .map(|vault| LeftOutVault {
+            vault_id: vault.vault_id,
+            held_by: held_by(&mut vault.written_by.iter().copied()),
         })
+        .filter(|vault| !vault.held_by.is_empty());
+    let mut left_out: Vec<LeftOutVault> = indexed
+        .filter(|vault| !rekeyed.contains(&vault.vault_id))
+        .chain(unindexed)
         .collect();
     left_out.sort_unstable_by_key(|vault| vault.vault_id);
     left_out
@@ -360,12 +315,11 @@ fn signer<'a>(
     Ok(signer)
 }
 
-/// The new document's records: the successor `successor` that names it,
-/// the enrolment of each of `remaining`, the account's other records, all
-/// signed again by `new_keys` (but the epochs being replaced, and carried members the
-/// remaining holders replace), the re-keyed vaults, the remaining holders,
-/// the new account keys sealed to each of `remaining`, then what any
-/// device may set.
+/// The new document's records, all of them the new account's or this
+/// device's: the successor `successor` that names it, the enrolment of each
+/// of `remaining`, the vaults of `rekeyed` that `old` lets this device
+/// re-key, the new account keys sealed to each of `remaining`, then what any
+/// device may set. With them, the vaults re-keyed.
 #[allow(clippy::too_many_arguments)]
 fn new_document(
     old: &FleetView,
@@ -375,65 +329,53 @@ fn new_document(
     successor: &FleetSuccessor,
     new_doc_id: &[u8; DOC_ID_BYTES],
     rekeyed: &[RekeyedVault<'_>],
-    replaced: &impl Fn(&VaultId) -> bool,
-    written_off: &BTreeSet<VaultId>,
     write_access: &impl Fn(&[u8]) -> Option<WriteAccess>,
-) -> Result<Vec<FleetRecord>, RemovalRefused> {
-    let survivor_ids: BTreeSet<DeviceId> = remaining.iter().map(|e| e.device_id()).collect();
-    let remains = |device: &DeviceId| survivor_ids.contains(device);
+) -> Result<(Vec<FleetRecord>, BTreeSet<VaultId>), RemovalRefused> {
     let mut new_doc = vec![FleetRecord::FleetSuccessor(successor.clone())];
-    // Nothing of a device that doesn't remain, whoever enrolled it: under
-    // the new identity key it was never one of the account's.
-    let account_records = remaining
-        .iter()
-        .map(|enrolment| FleetRecord::Enrolment((*enrolment).clone()))
-        .chain(
-            old.account_records
-                .iter()
-                .filter(|record| match record {
-                    FleetRecord::Enrolment(_)
-                    | FleetRecord::Tombstone(_)
-                    | FleetRecord::FleetSuccessor(_)
-                    | FleetRecord::AccountReplacement(_)
-                    // The old identity key's word on who the account's
-                    // People are is whoever has the lost device's to give.
-                    | FleetRecord::PersonPin(_)
-                    | FleetRecord::PersonRetired(_)
-                    | FleetRecord::PersonRemoved(_)
-                    | FleetRecord::FriendshipLink(_) => false,
-                    FleetRecord::CarriedMembers(carried) => {
-                        !replaced(&carried.vault_id()) && ahead_of_index(old, carried)
-                    }
-                    FleetRecord::VaultEpoch(epoch) => !replaced(&epoch.vault_id()),
-                    _ => true,
-                })
-                .cloned(),
-        );
-    for record in account_records {
-        new_doc.extend(record.signed_again(new_keys)?);
+    for enrolment in remaining {
+        new_doc.extend(FleetRecord::Enrolment((*enrolment).clone()).signed_again(new_keys)?);
     }
+    let mut rekeyed_ids = BTreeSet::new();
     for vault in rekeyed {
-        new_doc.extend(rekey(
+        if rekeyed_ids.contains(&vault.vault_id) {
+            return Err(RemovalRefused::GivenTwice(vault.vault_id));
+        }
+        match rekey(
             old,
             new_keys,
             by,
             remaining,
             vault,
-            Counted::OnlyRemaining(&survivor_ids),
+            Counted::OnlyRemaining,
             write_access,
-        )?);
-    }
-    for vault in old.vaults.iter().filter(|v| !replaced(&v.vault_id)) {
-        new_doc.extend(carry_members(new_keys, vault, remains)?);
+        ) {
+            Ok(records) => {
+                new_doc.extend(records);
+                rekeyed_ids.insert(vault.vault_id);
+            }
+            // What the old document says of the vault stops this device
+            // re-keying it, and the old identity key can make it say so:
+            // the vault is left out, and the replacement goes ahead.
+            Err(
+                RemovalRefused::UnknownVault(_)
+                | RemovalRefused::NotHeldByRemover(_)
+                | RemovalRefused::MoveUnproven(_)
+                | RemovalRefused::VaultEpochExhausted(_),
+            ) => {}
+            Err(refused) => return Err(refused),
+        }
     }
     for member in remaining {
         new_doc.push(FleetRecord::SealedAccountKeys(Box::new(
             SealedAccountKeys::seal(new_doc_id, new_keys, &by.enrolment.device_id(), member)?,
         )));
     }
+    let remains = |device: &DeviceId| remaining.iter().any(|e| e.device_id() == *device);
     // A removed device's word isn't taken, even where it is the latest.
-    new_doc.extend(settable(old, remains, remains, written_off));
-    Ok(new_doc)
+    new_doc.extend(settable(old, remains, remains, |vault_id| {
+        rekeyed_ids.contains(vault_id)
+    }));
+    Ok((new_doc, rekeyed_ids))
 }
 
 /// The remaining devices' enrolments: `by`'s, then each survivor's from

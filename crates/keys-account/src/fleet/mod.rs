@@ -83,8 +83,8 @@ pub use record::{
 };
 pub use rekey::{VaultRekeyRefused, plan_vault_rekey};
 pub use removal::{
-    NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault, RemovalPlan, RemovalRaced,
-    RemovalRefused, Remover, carry_over, plan_removal,
+    NewFleet, NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover,
+    carry_over, plan_removal,
 };
 pub use replacement::{
     AccountReplacement, CodeAuthority, MAX_SURVIVORS, REPLACEMENT_EPOCH, ReplacedBy,

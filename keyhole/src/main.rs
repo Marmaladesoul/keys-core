@@ -1797,8 +1797,8 @@ enum Command {
         /// Follow without the vault key, as a locked device does.
         #[arg(long)]
         locked: bool,
-        /// A vault the removal writes off, by name: the new document no
-        /// longer has it.
+        /// A vault the removal writes off, or Lost or Stolen leaves out, by
+        /// name: the new document no longer has it.
         #[arg(long = "written-off")]
         written_off: Vec<String>,
     },
@@ -1982,10 +1982,9 @@ enum Command {
         /// by its id kept here.
         #[arg(long, requires = "remove_device", conflicts_with = "rekey")]
         write_off: bool,
-        /// With `--remove-device` or `--lost-or-stolen`: write off the vault
-        /// whose id in the account this file holds, which this device need
-        /// not have.
-        #[arg(long, requires = "moving")]
+        /// With `--remove-device`: write off the vault whose id in the
+        /// account this file holds, which this device need not have.
+        #[arg(long, requires = "remove_device")]
         write_off_vault: Option<PathBuf>,
         /// With `--remove-device`: also write off the first N vaults
         /// `--fill-vaults` made up, which no device holds.
@@ -2511,7 +2510,7 @@ async fn main() -> Result<()> {
                     rekey,
                     leave_out: leave_out.clone(),
                     write_off,
-                    write_off_vault: write_off_vault.clone(),
+                    write_off_vault,
                     write_off_filled,
                 }),
                 lost_or_stolen: lost_or_stolen.then_some(sync_succession::LostOrStolenArgs {
@@ -2519,7 +2518,6 @@ async fn main() -> Result<()> {
                     recovery_code,
                     rekey,
                     leave_out: leave_out.clone(),
-                    write_off_vault,
                 }),
                 rekey_vault: rekey_vault.then_some(sync_succession::RekeyVaultArgs { leave_out }),
                 unjoined,
