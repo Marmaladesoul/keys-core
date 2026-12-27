@@ -32,6 +32,7 @@ mod account_removal;
 mod account_vault_secrets;
 mod adapters;
 mod backup;
+mod durability;
 mod kdf;
 mod pairing;
 mod pairing_frames;
@@ -1631,6 +1632,22 @@ enum Command {
         #[arg(long)]
         without_backup_key: bool,
     },
+    /// Make a document on a node kept in `dir` and write one entry to it,
+    /// then wait, after the line `--stop-after` names, to be killed.
+    DurableWrite {
+        dir: PathBuf,
+        #[arg(long, value_enum)]
+        stop_after: durability::StopAfter,
+    },
+    /// Say whether a node kept in `dir` holds the document `--doc`, and the
+    /// entry `durable-write` wrote with `--hash`, content and all.
+    DurableCheck {
+        dir: PathBuf,
+        #[arg(long)]
+        doc: String,
+        #[arg(long)]
+        hash: Option<String>,
+    },
     /// Adversarial: write `--count` entries into the fleet document as the
     /// stopped device kept in `dir`, keeping their content where the device
     /// never serves it, and print the device's document author.
@@ -2250,6 +2267,12 @@ async fn main() -> Result<()> {
             without_backup_key,
         } => {
             return account_pair::fleet_create(dir, name, *without_backup_key).await;
+        }
+        Command::DurableWrite { dir, stop_after } => {
+            return durability::write(dir, *stop_after).await;
+        }
+        Command::DurableCheck { dir, doc, hash } => {
+            return durability::check(dir, doc, hash.as_deref()).await;
         }
         Command::AccountFleetWriteUnserved { dir, count } => {
             return account_pair::fleet_write_unserved(dir, *count).await;
@@ -3345,6 +3368,8 @@ async fn main() -> Result<()> {
         | Command::AccountPeople { .. }
         | Command::AccountFriends { .. }
         | Command::AccountFleetCreate { .. }
+        | Command::DurableWrite { .. }
+        | Command::DurableCheck { .. }
         | Command::AccountFleetWriteUnserved { .. }
         | Command::AccountFleetKeepReplacing { .. }
         | Command::AccountPairTrusted { .. }
