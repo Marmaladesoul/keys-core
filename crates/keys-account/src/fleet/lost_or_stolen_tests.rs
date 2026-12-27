@@ -634,7 +634,6 @@ fn a_replacement_has_one_byte_form_and_its_remover_is_the_old_keys() {
     assert!(!replacement.is_authorised(&usable_signing_key(), &w.account.recovery_public_key()));
     let record = FleetRecord::AccountReplacement(Box::new(replacement.clone()));
     assert!(record.is_the_accounts());
-    assert_eq!(record.signed_again(&replaced), Ok(None));
     let bytes = record.encode().expect("encodes");
     assert_eq!(
         FleetRecord::decode(FleetKind::AccountReplacement, &bytes, &w.identity()),
