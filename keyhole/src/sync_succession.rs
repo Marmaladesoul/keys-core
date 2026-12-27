@@ -177,19 +177,18 @@ pub async fn rekey_vault(
     wait_until_listed(service, &listed, deadline).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
-    if args.put_back
-        && !crate::backup::stored(dir)?
-            .is_some_and(|key| key.replaced_by_code(Arc::clone(&account)))
-    {
-        println!("serve: the account's replacement wasn't confirmed with the recovery code");
-        return Ok(());
-    }
+    let backup_key = crate::backup::stored(dir)?;
     let members = listed_but(service, &left_out);
     loop {
         let (vault, account) = (vault_id.to_owned(), Arc::clone(&account));
         let (chosen, my_key) = (members.clone(), Arc::clone(&my_key));
         let (done, asked) = if args.put_back {
-            let asked = service.put_back_vault(vault, account, chosen, my_key).await;
+            let backup_key = backup_key
+                .clone()
+                .context("this device has no backup key")?;
+            let asked = service
+                .put_back_vault(vault, account, chosen, my_key, backup_key)
+                .await;
             ("put back", asked)
         } else {
             let asked = service.rekey_vault(vault, account, chosen, my_key).await;

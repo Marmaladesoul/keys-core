@@ -30,6 +30,7 @@ stop c
 stop b
 never b "^activity: Published( |$)"
 lacks b "Made on C once lost"
+never_reached_c
 echo "ok: neither B nor C takes the other's changes on the old document"
 
 # ── one yes, on A, with B away ──────────────────────────────────────────────

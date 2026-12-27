@@ -97,6 +97,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use keys_account::DeviceCode;
+use keys_account::backup::BackupKeyRecord;
 use keys_account::fleet::{DeviceId as FleetDeviceId, EpochChecks, FleetVault, VaultRekeyRefused};
 use keys_pairing::{AccountKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
@@ -121,12 +122,14 @@ pub struct RekeyVault {
 /// Where a vault being re-keyed on its own stands in the account. The client
 /// says which it means, so a change of members never puts a vault back that
 /// the account left out meanwhile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RekeyedVaultIs {
     /// Indexed, on the document this device syncs it on.
     Indexed,
-    /// In no index: Lost or Stolen left it out, or a removal wrote it off.
-    LeftOut,
+    /// In no index. It is put back only where the account's backup key, as
+    /// this device keeps it, shows that the recovery code signed the last
+    /// replacement of the account's keys.
+    LeftOut { backup_key: Box<BackupKeyRecord> },
 }
 
 impl fmt::Debug for RekeyVault {
@@ -134,7 +137,7 @@ impl fmt::Debug for RekeyVault {
         f.debug_struct("RekeyVault")
             .field("vault", &self.vault)
             .field("members", &self.members.len())
-            .field("vault_is", &self.vault_is)
+            .field("left_out", &(self.vault_is != RekeyedVaultIs::Indexed))
             .finish_non_exhaustive()
     }
 }

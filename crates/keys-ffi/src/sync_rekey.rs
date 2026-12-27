@@ -123,6 +123,7 @@ use keys_sync as ks;
 use zeroize::Zeroizing;
 
 use crate::account::DeviceVaultKey;
+use crate::backup::BackupKey;
 use crate::pairing::PairingAccountKeys;
 use crate::sync_service::{SyncSealedFactors, SyncService, SyncVerbError, doc_id, vault_id};
 use crate::sync_succession::{device_ids, fleet_device_id, synced_keyfile_key};
@@ -144,6 +145,13 @@ pub enum SyncRekeyVaultRefused {
     /// ([`SyncService::put_back_vault`]): another device put it back first,
     /// or this one did after all. Take its re-key up.
     AlreadyIndexed,
+    /// Putting a vault back: the backup key doesn't show that the recovery
+    /// code signed the last replacement of the account's keys
+    /// ([`crate::BackupKey::replaced_by_code`]).
+    NotReplacedByCode,
+    /// Putting a vault back: the account has the most vaults it may
+    /// ([`SyncService::room_for_vault`]).
+    AccountFull,
     /// The keyfile the vault opens with here isn't the one the account
     /// committed to for it, or it opens without one.
     KeyfileDiffers,
@@ -192,6 +200,8 @@ impl From<ks::RekeyVaultError> for SyncVerbError {
             V::NotCurrent => R::NotCurrent,
             V::NotIndexedHere => R::NotIndexedHere,
             V::AlreadyIndexed => R::AlreadyIndexed,
+            V::NotReplacedByCode => R::NotReplacedByCode,
+            V::Full(_) => R::AccountFull,
             V::KeyfileDiffers => R::KeyfileDiffers,
             V::PasswordDiffers => R::PasswordDiffers,
             V::Seal(SealSecretsError::PasswordTooLong) => R::PasswordTooLong,
@@ -412,20 +422,25 @@ impl SyncService {
         Ok(self.inner.rekey_vault(request).await?)
     }
 
-    /// Puts the vault `vault_id` back into the account, for `members`: one
-    /// this device still holds and the account doesn't index
-    /// ([`crate::SyncPublishStatus::NotIndexed`]), as Lost or Stolen left it
-    /// out. It keeps the id the list names it by, and moves to a new document
-    /// under a new keyfile, as [`Self::rekey_vault`] moves one the account
-    /// indexes; everything said there holds here. This device and every
-    /// member that held it before then find it moved on and take it up as any
-    /// re-key, with no question, and their changes merge.
+    /// Puts the vault `vault_id` back into the account, for `members`: one this
+    /// device still holds and the account doesn't index
+    /// ([`crate::SyncPublishStatus::NotIndexed`]). It keeps the id the list
+    /// names it by, and moves to a new document under a new keyfile, as
+    /// [`Self::rekey_vault`] moves one the account indexes; everything said
+    /// there holds here. This device and every member that held it on the same
+    /// document then find it moved on and take it up as any re-key, and their
+    /// changes merge. One that hadn't taken up an earlier re-key of the vault
+    /// is still on the document before, and can't check this move
+    /// ([`SyncRekeyRefused::MoveUnproven`]): it takes it up on the user's word,
+    /// with the other device's code ([`Self::rekey_offer`]).
     ///
-    /// Ask the user first, on one device: "Sync it again?". Offer it only
-    /// where the recovery code signed the replacement that left the vault out
-    /// ([`crate::BackupKey::replaced_by_code`]); otherwise suggest running
-    /// Lost or Stolen with the code. Nothing records a "no": the vault goes
-    /// on saying it isn't indexed, so go on offering it there.
+    /// `backup_key` is the account's, as this device keeps it. It must show
+    /// that the recovery code signed the last replacement of the account's
+    /// keys, or nothing is put back. Ask it first
+    /// ([`crate::BackupKey::replaced_by_code`]), then the user, on one device:
+    /// "Sync it again?". Where it says no, or this device has none, suggest
+    /// running Lost or Stolen with the code instead. Nothing records a "no":
+    /// the vault goes on saying it isn't indexed, so go on offering it there.
     ///
     /// Said yes to on two devices before either heard of the other, the
     /// account keeps one. The device that made the other is refused it
@@ -436,15 +451,20 @@ impl SyncService {
     ///
     /// # Errors
     /// As for [`Self::rekey_vault`], with
-    /// [`SyncRekeyVaultRefused::AlreadyIndexed`] if the account indexes it.
+    /// [`SyncRekeyVaultRefused::AlreadyIndexed`] if the account indexes it,
+    /// [`SyncRekeyVaultRefused::NotReplacedByCode`] and
+    /// [`SyncRekeyVaultRefused::AccountFull`].
     pub async fn put_back_vault(
         &self,
         vault_id: String,
         account: Arc<PairingAccountKeys>,
         members: Vec<Vec<u8>>,
         my_key: Arc<DeviceVaultKey>,
+        backup_key: Arc<BackupKey>,
     ) -> Result<(), SyncVerbError> {
-        let place = ks::RekeyedVaultIs::LeftOut;
+        let place = ks::RekeyedVaultIs::LeftOut {
+            backup_key: Box::new(backup_key.inner().clone()),
+        };
         let request = rekey_request(vault_id, &account, &members, &my_key, place)?;
         Ok(self.inner.rekey_vault(request).await?)
     }

@@ -1077,13 +1077,16 @@ impl<B: TransportBinder> SyncService<B> {
     /// vault the account doesn't index back into it, under the id the list
     /// names it by, moved from the document this device still syncs it on
     /// ([`crate::PublishStatus::NotIndexed`]). A member that holds it there
-    /// takes it up as any re-key. Refused `AlreadyIndexed` once another
+    /// takes it up as any re-key; one still on a document the vault left
+    /// earlier takes it up on the user's word ([`Self::rekey_offer`]). Refused
+    /// `NotReplacedByCode` unless the backup key given shows that the recovery
+    /// code signed the last replacement of the account's keys
+    /// ([`keys_account::backup::BackupKeyRecord::replaced_by_code`]), and
+    /// `Full` where the account has the most vaults it may. Refused
+    /// `AlreadyIndexed` once another
     /// device's has reached this one, which is then taken up; of two made
     /// before that, the account keeps one, and the device that made the other
-    /// takes it up on the user's word ([`Self::rekey_offer`]). Ask the user
-    /// first, and only where the recovery code signed the replacement of the
-    /// account's keys that left it out
-    /// ([`keys_account::backup::BackupKeyRecord::replaced_by_code`]).
+    /// takes it up on the user's word. Ask the user first.
     ///
     /// Asked again after a failure, for the same members or others, it
     /// re-keys the vault if the first ask hadn't moved it, and is refused

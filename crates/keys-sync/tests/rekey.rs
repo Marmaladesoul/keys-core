@@ -20,6 +20,7 @@ use common::{
     enrol, lock, made_doc, pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::DeviceCode;
+use keys_account::backup::BackupKeyRecord;
 use keys_account::fleet::{
     DeviceId as FleetDeviceId, EpochBinding, FleetRecord, HeldSecrets, IndexRefused,
     RemovalRefused, SealSecretsError, Tombstone, VaultId as FleetVaultId, VaultMember,
@@ -2371,6 +2372,81 @@ async fn lost_or_stolen_leaves_out_a_vault_the_runner_doesnt_hold() {
     engine_b.save(b"after the replacement");
     tokio::time::sleep(SETTLE).await;
     assert!(!net.offers(old_doc, p.db.author, b"after the replacement"));
+}
+
+/// A vault Lost or Stolen left out goes back into the account, and the other
+/// device that holds it takes it up, only where the recovery code signed the
+/// replacement: where the old identity key did, it is refused, and the vault
+/// stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_left_out_is_put_back_only_past_a_replacement_the_code_signed() {
+    for with_code in [true, false] {
+        let net = FakeNet::default();
+        let p = pair(&net, tunables()).await;
+        let v = vault("v");
+        let (old_doc, fv) = indexed_on_both(&p, &v).await;
+        third_device(&net, &p).await;
+        let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
+        let (a_id, b_id) = (p.da.fleet_id(), p.db.fleet_id());
+        let moved = once_read(|| {
+            let mut run = lost_or_stolen(&p, &p.a, vec![b_id], &new_account, Vec::new());
+            run.recovery = run.recovery.filter(|_| with_code);
+            p.a.service.lost_or_stolen(run)
+        })
+        .await
+        .expect("replaced");
+        until("b to follow", || {
+            p.b.service.account_status().moved.is_some()
+        })
+        .await;
+        let backup_key = carried_past(&p, &p.b);
+        for peer in [&p.a, &p.b] {
+            peer.service
+                .set_account(Some(named_after(&p, &moved)))
+                .await
+                .expect("named");
+            until("the vault not indexed", || {
+                peer.status(&v).publish == PublishStatus::NotIndexed
+            })
+            .await;
+        }
+        let put_back = once_read(|| {
+            p.b.service.rekey_vault(RekeyVault {
+                vault: v.clone(),
+                account: Arc::clone(&new_account),
+                vault_key: p.b.device.vault_key(),
+                members: vec![a_id, b_id],
+                vault_is: RekeyedVaultIs::LeftOut {
+                    backup_key: Box::new(backup_key.clone()),
+                },
+            })
+        })
+        .await;
+        if with_code {
+            assert_eq!(put_back, Ok(()));
+            let by_b = takes_up_from(&p.b, &v, fv, old_doc, KEYFILE_KEY).await;
+            let by_a = takes_up_from(&p.a, &v, fv, old_doc, KEYFILE_KEY).await;
+            assert_eq!(by_a, by_b);
+        } else {
+            assert_eq!(put_back, Err(VaultRekeyRefused::NotReplacedByCode.into()));
+            tokio::time::sleep(SETTLE).await;
+            for peer in [&p.a, &p.b] {
+                assert_eq!(peer.status(&v).publish, PublishStatus::NotIndexed);
+            }
+        }
+    }
+}
+
+/// The account's backup key, set up before the replacement of its keys that
+/// `peer` reads, carried past it.
+fn carried_past(p: &Pair, peer: &Peer) -> BackupKeyRecord {
+    let account = p.account.keys();
+    let read = peer.service.account_status().read.expect("read");
+    let replacement = read.view.replacing.as_ref().expect("a replacement");
+    BackupKeyRecord::set_up(&p.account.recovery_secret(), &account, None)
+        .expect("set up")
+        .carried_past(replacement, &account.recovery_public_key())
+        .expect("carried")
 }
 
 /// c, a third device, which never synced `fv`, moves it with the old
