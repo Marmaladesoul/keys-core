@@ -1271,9 +1271,10 @@ pub(crate) fn ingest_peer(
         //   * an InSync entry still picks up snapshots the peer grew (e.g. the
         //     loser a peer's conflict resolution recorded) — the live values
         //     match, so only the fold can carry them;
-        //   * a deletion ("scrub this old version") or quota trim travels as a
-        //     tombstone and prunes the record here — a bare delete without one
-        //     is resurrected by design.
+        //   * a deletion ("scrub this old version") travels as a tombstone and
+        //     prunes the record here — a bare delete without one is resurrected
+        //     by design. A quota trim travels as one too, but prunes nothing:
+        //     it only says the entry went through that version.
         //
         // A HELD conflict is the exception: local has NOT incorporated the
         // peer's version, and classify finds the ancestor by content in each
@@ -2765,9 +2766,7 @@ pub(crate) fn keep_in_history(
     held_binaries: &[Binary],
 ) -> Result<Entry, EngineError> {
     let mut entry = with_history_of(entry, binaries, held, held_binaries)?;
-    let mut held = held.clone();
-    drop_unreadable_tombstones(&mut held);
-    held.history.clear();
+    let mut held = keepass_merge::as_old_version(held);
     if !knows_version(&entry, binaries, &identify(&held, held_binaries)?)? {
         rebind_attachments(&mut held, held_binaries, binaries)?;
         entry.history.push(held);
@@ -3192,11 +3191,7 @@ fn live_snapshot_unless_recorded(
             .history
             .iter()
             .any(|h| same_content((h, other_binaries), (losing, losing_binaries)));
-    (!recorded).then(|| {
-        let mut snapshot = losing.clone();
-        snapshot.history.clear();
-        snapshot
-    })
+    (!recorded).then(|| keepass_merge::as_old_version(losing))
 }
 
 /// Are `a` and `b` the same *version* in what a history record's identity
@@ -3307,8 +3302,7 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 /// Known limitation (eventually-consistent): a peer copy this mirror has
 /// fully merged is skipped while its bytes are unchanged (the peer-head memo,
 /// `peer_applied_head`), so this fold never re-runs on it. A version that copy
-/// offered and the trim dropped stays dropped
-/// in a warm mirror even once there is room for it (the caps rise, or a
+/// offered and the trim dropped stays dropped in a warm mirror even once there is room for it (the caps rise, or a
 /// history record deleted here makes room under them), while a mirror rebuilt
 /// from the vault file has no memo, re-merges that copy, and takes the version
 /// back. The two agree again once the peer's bytes change and the warm mirror
@@ -3333,20 +3327,21 @@ fn fold_entry_history_into_mirror(
     // Trim the union to the converged caps (the same budget rule the save
     // path applies), noting each version dropped, whoever held it: the merged
     // entry went through it.
-    let dropped =
-        keepass_merge::drain_history_over_budget(&mut merged.history, ctx.max_items, ctx.max_size);
-    for record in &dropped {
-        let kind = TombstoneKind::Trimmed;
-        keepass_merge::add_history_tombstone(&mut merged, record, pool, kind, ctx.now)
-            .map_err(|e| EngineError::Serialise(format!("add_history_tombstone: {e}")))?;
-    }
+    let trimmed = keepass_merge::prune_history_with_tombstones(
+        &mut merged,
+        ctx.max_items,
+        ctx.max_size,
+        pool,
+        ctx.now,
+    )
+    .map_err(|e| EngineError::Serialise(format!("prune_history_with_tombstones: {e}")))?;
     // `fold_entry_history` compares the record sequence, so a record added,
     // pruned, collapsed as a duplicate, or moved all read as changed. The
     // length check keeps a collapsed duplicate counted here whatever the fold
     // reports. A union whose additions the trim dropped again, leaving the
     // history and tombstone list just as the mirror held them, is no change
     // (a copy that is merely behind offers exactly that).
-    let changed = folded || !dropped.is_empty() || merged.history.len() != base.history.len();
+    let changed = folded || trimmed > 0 || merged.history.len() != base.history.len();
     let unchanged = tombstone_slot_value(&merged) == tombstone_slot_value(base)
         && histories_identical((&merged, pool), (base, base_binaries));
     if !changed || unchanged {
@@ -5424,6 +5419,29 @@ mod ingest_peer_tests {
             None,
         ));
         e
+    }
+
+    #[test]
+    fn an_old_version_ingest_makes_carries_no_tombstone_list() {
+        let id = Uuid::new_v4();
+        let mut replaced = snap(id, "replaced", "pw-1", 100);
+        let gone = snap(id, "gone", "pw-0", 50);
+        let kind = keepass_merge::TombstoneKind::Trimmed;
+        keepass_merge::add_history_tombstone(&mut replaced, &gone, &[], kind, chrono::Utc::now())
+            .expect("note a version");
+        let live = snap(id, "live", "pw-2", 200);
+        let has_list = |e: &Entry| super::tombstone_slot_value(e).is_some();
+        assert!(has_list(&replaced));
+
+        let kept = super::keep_in_history(&live, &mut Vec::new(), &replaced, &[])
+            .expect("keep in history");
+        assert_eq!(kept.history.len(), 1);
+        assert!(has_list(&kept), "the live entry takes the list");
+        assert!(!has_list(&kept.history[0]));
+
+        let snapshot = super::live_snapshot_unless_recorded((&replaced, &[]), (&live, &[]))
+            .expect("not recorded");
+        assert!(!has_list(&snapshot));
     }
 
     fn tombstone_slot(conn: &Connection, uuid: Uuid) -> Option<String> {

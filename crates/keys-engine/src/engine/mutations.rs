@@ -1175,11 +1175,8 @@ impl Engine {
     /// union), where keepass-core's own restore takes the snapshot's
     /// flags as they are. The snapshot itself stays in history as it was.
     ///
-    /// If the resulting history list exceeds the vault's
-    /// `meta.history_max_items` budget, the oldest snapshots are
-    /// dropped inline (matching the item-budget pass of
-    /// `keepass_core::truncate_history`). The `history_max_size` byte
-    /// budget is left to the next save round-trip through keepass-core.
+    /// The history is then trimmed to the vault's limits, on count and on
+    /// size, as after any edit.
     ///
     /// Emits [`ChangeEvent::EntriesUpdated`] for `entry_uuid`.
     ///
