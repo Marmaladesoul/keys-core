@@ -22,7 +22,7 @@ use keys_sync::state_file::{
 };
 use keys_sync::{
     AuthorId, DocId, FriendshipPhase, FriendshipProblem, FriendshipRefused, FriendshipStatus,
-    Tended, Tunables, VerbError,
+    NodeId, Tended, Tunables, VerbError,
 };
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
@@ -1134,8 +1134,13 @@ async fn a_fetch_begun_on_a_lost_node_takes_down_no_other() {
         safety_tick: Duration::from_secs(60),
         ..tunables()
     };
-    let f = befriended(&net, tuned).await;
-    let bob = &f.bob.peer;
+    let f = befriended(&net, tunables()).await;
+    let bob = &retuned(&f.bob.peer, &f.bob.account, &f.bob.key, f.bob.fleet, tuned).await;
+    until("Bob to read Alice", || {
+        friendship(bob, ALICE).is_some_and(|f| f.read.is_some())
+    })
+    .await;
+    let bound = bob.binds.load(Ordering::SeqCst);
     let alice = [f.alice.da.author, f.alice.db.author];
     for author in alice {
         net.stall_fetches_by(author);
@@ -1147,7 +1152,7 @@ async fn a_fetch_begun_on_a_lost_node_takes_down_no_other() {
     })
     .await;
     net.lose(bob.node().expect("bound"));
-    until("a rebind", || bob.binds.load(Ordering::SeqCst) == 2).await;
+    until("a rebind", || bob.binds.load(Ordering::SeqCst) == bound + 1).await;
     for author in alice {
         net.unstall_fetches_by(author);
     }
@@ -1156,9 +1161,33 @@ async fn a_fetch_begun_on_a_lost_node_takes_down_no_other() {
     reads(bob, ALICE, 2, "Alice").await;
     assert_eq!(
         bob.binds.load(Ordering::SeqCst),
-        2,
+        bound + 1,
         "the next node was lost too"
     );
+}
+
+/// `peer` relaunched with `tuned`, once befriending is done: tunables that
+/// leave a miss to wait make a slow befriending wait too.
+async fn retuned(
+    peer: &Peer,
+    account: &Account,
+    key: &Arc<FleetKey>,
+    fleet: DocId,
+    tuned: Tunables,
+) -> Peer {
+    peer.service.shutdown().await;
+    let again = peer.relaunch_tuned(tuned);
+    again
+        .service
+        .set_desired(Vec::new())
+        .await
+        .expect("desired");
+    again
+        .service
+        .set_account(Some(config(account, key, fleet)))
+        .await
+        .expect("account");
+    again
 }
 
 /// Strangers who leave part of every fetch behind, so it costs in full, and
@@ -1260,10 +1289,22 @@ fn strangers_wait_long() -> Tunables {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_missed_while_strangers_wait_is_tried_again_soon() {
     let net = FakeNet::default();
-    let f = befriended(&net, strangers_wait_long()).await;
+    let f = befriended(&net, tunables()).await;
+    let alice = &retuned(
+        &f.alice.a,
+        &f.alice.account,
+        &f.alice.key,
+        f.alice.fleet,
+        strangers_wait_long(),
+    )
+    .await;
+    until("Alice to read Bob", || {
+        friendship(alice, BOB).is_some_and(|f| f.read.is_some())
+    })
+    .await;
     net.crowd(DocId(f.place.doc_id), 0, STRANGERS_PAST_ALLOWANCE);
     until("the strangers to wait", || {
-        friendship(&f.alice.a, BOB)
+        friendship(alice, BOB)
             .is_some_and(|f| f.problems.contains(&FriendshipProblem::TooManyEntries))
     })
     .await;
@@ -1271,12 +1312,11 @@ async fn an_entry_missed_while_strangers_wait_is_tried_again_soon() {
     net.stall_fetches_by(bobs);
     tend(&f.bob.peer, &f.bob.account, "Robert").await;
     until("Alice's read to miss Bob's entry", || {
-        friendship(&f.alice.a, BOB)
-            .is_some_and(|f| f.problems.contains(&FriendshipProblem::Incomplete))
+        friendship(alice, BOB).is_some_and(|f| f.problems.contains(&FriendshipProblem::Incomplete))
     })
     .await;
     net.unstall_fetches_by(bobs);
-    reads(&f.alice.a, BOB, 1, "Robert").await;
+    reads(alice, BOB, 1, "Robert").await;
 }
 
 /// An ended friendship's document isn't taken for held while strangers'
@@ -1284,26 +1324,34 @@ async fn an_entry_missed_while_strangers_wait_is_tried_again_soon() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ended_friendship_with_strangers_waiting_is_tried_again() {
     let net = FakeNet::default();
-    let f = befriended(&net, strangers_wait_long()).await;
+    let f = befriended(&net, tunables()).await;
+    let alice = &retuned(
+        &f.alice.a,
+        &f.alice.account,
+        &f.alice.key,
+        f.alice.fleet,
+        strangers_wait_long(),
+    )
+    .await;
+    until("Alice to read Bob", || {
+        friendship(alice, BOB).is_some_and(|f| f.read.is_some())
+    })
+    .await;
     net.crowd(DocId(f.place.doc_id), 0, STRANGERS_PAST_ALLOWANCE);
     until("the strangers to wait", || {
-        friendship(&f.alice.a, BOB)
+        friendship(alice, BOB)
             .is_some_and(|f| f.problems.contains(&FriendshipProblem::TooManyEntries))
     })
     .await;
-    asked(|| {
-        f.alice
-            .a
-            .service
-            .end_friendship(BOB, f.alice.account.keys())
-    })
-    .await
-    .expect("ended");
+    asked(|| alice.service.end_friendship(BOB, f.alice.account.keys()))
+        .await
+        .expect("ended");
+    let node = NodeId(f.alice.da.enrolment.endpoint_id());
     let doc = DocId(f.place.doc_id);
     tokio::time::sleep(AFTER_THE_END).await;
-    let before = net.key_lists(doc);
+    let before = net.key_lists(node, doc);
     tokio::time::sleep(SERVING_WATCHED).await;
-    assert!(net.key_lists(doc) > before, "never tried again");
+    assert!(net.key_lists(node, doc) > before, "never tried again");
 }
 
 /// Long enough after a friendship ends for its first serving pass.
