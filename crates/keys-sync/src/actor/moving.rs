@@ -659,12 +659,11 @@ impl<B: TransportBinder> Actor<B> {
         else {
             return;
         };
-        let Ok(followed) =
-            read.view
-                .open_successor(succession::epoch_floor(accepted), &ctx.device, |ticket| {
-                    ctx.transport.write_access(ticket)
-                })
-        else {
+        let Ok(followed) = read.view.open_successor(
+            succession::epoch_at(&read.view, accepted),
+            &ctx.device,
+            |ticket| ctx.transport.write_access(ticket),
+        ) else {
             return;
         };
         // Never to a document the core already holds as the account's, the
