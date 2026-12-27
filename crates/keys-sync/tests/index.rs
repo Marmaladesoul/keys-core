@@ -722,9 +722,17 @@ async fn a_claim_from_before_the_file_was_replaced_is_taken_back() {
         p.b.status(&v).merged_copies == Some(vec![(p.da.id(), copy)])
     })
     .await;
-    once_read(|| p.b.service.take_part(take_part_request(&p)))
+    let taken = once_read(|| p.b.service.take_part(take_part_request(&p)))
         .await
         .expect("takes part");
+    // Both answers write b's holding; a vault left out has none written, and
+    // nothing below asks again.
+    let holding_written = taken.indexed.iter().any(|indexed| indexed.vault == v)
+        || taken.not_switched_on.contains(&v);
+    assert!(
+        holding_written,
+        "b wrote no holding of the vault: {taken:?}"
+    );
     until("a to read that b holds its copy", || {
         claimed_of_a(&p, fleet_vault) == Some(vec![copy.0])
     })
