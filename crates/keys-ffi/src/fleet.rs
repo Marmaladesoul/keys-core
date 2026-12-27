@@ -746,8 +746,14 @@ pub struct FleetRefusalRecord {
 pub struct FleetReadResult {
     /// Current devices, ascending by device id.
     pub devices: Vec<FleetDeviceRecord>,
-    /// Removed devices' ids.
+    /// Removed devices' ids. Never offer to keep one from here:
+    /// [`Self::can_bring_back_with_code`] lists those that can be.
     pub removed: Vec<Vec<u8>>,
+    /// The removed devices Lost or Stolen can keep, with the recovery code
+    /// only ([`crate::SyncService::lost_or_stolen`]), ascending. Any other
+    /// removed device pairs again. The lost device can be one of them, and
+    /// this device too.
+    pub can_bring_back_with_code: Vec<Vec<u8>>,
     /// Vaults with an epoch, ascending by vault id.
     pub vaults: Vec<FleetVaultRecord>,
     pub settings: Vec<FleetSettingRecord>,
@@ -891,6 +897,11 @@ impl FleetReadResult {
                 .collect(),
             removed: view
                 .removed
+                .iter()
+                .map(|id| id.as_bytes().to_vec())
+                .collect(),
+            can_bring_back_with_code: view
+                .can_bring_back_with_code()
                 .iter()
                 .map(|id| id.as_bytes().to_vec())
                 .collect(),

@@ -744,6 +744,29 @@ fn without_the_recovery_code_the_old_identity_key_replaces_the_keys() {
     assert_moved(&w, new, &followed, &replaced);
 }
 
+/// A removed device can be brought back while the document still enrols it,
+/// and not once the account has moved on without it, though it is still
+/// listed as removed there.
+#[test]
+fn a_removed_device_can_be_brought_back_only_where_it_is_still_enrolled() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    assert_eq!(w.read_old(&w.before()).view.can_bring_back_with_code(), []);
+
+    let mut bob_gone = w.before();
+    let tombstone = Tombstone::sign(&w.account, &w.bob.id());
+    bob_gone.push(w.old(&w.carol, &FleetRecord::Tombstone(tombstone)));
+    let view = w.read_old(&bob_gone).view;
+    assert_eq!(view.can_bring_back_with_code(), [w.bob.id()]);
+    // The plan keeps Bob.
+    w.plan_lost(&bob_gone, &replaced).expect("plans");
+
+    let (_, new, _) = w.removed();
+    let view = w.read_new(&new).view;
+    assert_eq!(view.removed, [w.carol.id()]);
+    assert_eq!(view.can_bring_back_with_code(), []);
+}
+
 #[test]
 fn an_old_key_replacement_reinstates_nobody() {
     let w = World::new();
