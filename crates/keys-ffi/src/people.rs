@@ -3,7 +3,8 @@
 //!
 //! **A Person's id** comes from [`new_person_id`] when an invite is issued
 //! or opened, before anything is verified; trying again after a cancel is a
-//! new Person.
+//! new Person. Once verified they have another, made from their keys, which
+//! [`PairingAccountKeys::sign_person_pin`] gives.
 //!
 //! **Writing.** Seal each record with [`crate::DeviceSyncKeys::seal_fleet_record`]
 //! as for any fleet record:
@@ -15,7 +16,12 @@
 //!   [`crate::FleetRecordInput::ReceivedInvite`] before knocking, and again
 //!   with what the knock was told;
 //! - verified: [`PairingAccountKeys::sign_person_pin`] from the verified
-//!   session, written as [`crate::FleetRecordInput::PersonPin`];
+//!   session, then the name they were invited under (the one the user saw
+//!   as they verified, in case another device has cancelled since), as
+//!   [`crate::FleetRecordInput::PersonName`] for the id it gives, unless they
+//!   have one, then the pin, as [`crate::FleetRecordInput::PersonPin`];
+//! - to be verified again ([`FleetPersonState::VerifyAgain`]): a new invite,
+//!   and the same;
 //! - cancelled, declined, or ended on the dead end:
 //!   [`PairingAccountKeys::sign_person_retired`], written as
 //!   [`crate::FleetRecordInput::PersonRetired`];
@@ -35,17 +41,14 @@ use std::sync::Arc;
 
 use keys_account::fleet::{DeviceId, FleetPerson, FleetRecord};
 use keys_account::fleet::{
-    InviteKnock, IssuedInvite, PERSON_ID_BYTES, PeopleIndex, PersonId, PersonPin, PersonRetired,
-    PersonState, ReceivedInvite,
+    InviteKnock, IssuedInvite, NotThatPerson, PeopleIndex, PersonId, PersonPin, PersonRetired,
+    PersonState, ReceivedInvite, Verified,
 };
 use keys_pairing as kp;
 use keys_pairing::invite::{INVITE_ID_BYTES, InviteRecord};
 
-use crate::account::{AccountFfiError, id32, key32};
+use crate::account::{AccountFfiError, DeviceSyncKeys, id32, key32};
 use crate::pairing::{PairingAccountKeys, PairingAccountPublicKeys, PairingSession};
-
-// A Person id is a UUID's bytes.
-const _: () = assert!(PERSON_ID_BYTES == size_of::<uuid::Bytes>());
 
 pub(crate) fn person_id(bytes: &[u8]) -> Result<PersonId, AccountFfiError> {
     bytes
@@ -59,19 +62,25 @@ fn invite_id(bytes: &[u8]) -> Result<[u8; INVITE_ID_BYTES], AccountFfiError> {
         .map_err(|_| AccountFfiError::InvalidInviteIdLength)
 }
 
-/// A fresh Person id: a random (version 4) UUID's 16 bytes, so 122
-/// random bits.
+/// A fresh Person id: 32 random bytes.
+///
+/// # Errors
+/// [`AccountFfiError::Random`].
 #[uniffi::export]
-#[must_use]
-pub fn new_person_id() -> Vec<u8> {
-    uuid::Uuid::new_v4().as_bytes().to_vec()
+pub fn new_person_id() -> Result<Vec<u8>, AccountFfiError> {
+    let id: PersonId = kp::random_id().map_err(|_| AccountFfiError::Random)?;
+    Ok(id.to_vec())
 }
 
 #[uniffi::export]
 impl PairingAccountKeys {
-    /// The account's pin of the Person `person_id` at the keys `session`
-    /// verified, by the device `verified_by` at `verified_at`
-    /// (microseconds since the Unix epoch). Seal it as
+    /// The account's pin of the Person whose keys `session` verified, by this
+    /// device (`device`) at `verified_at` (microseconds since the Unix
+    /// epoch), from the invite `invited_as`, which it settles. `people` is the
+    /// latest read's: someone it has verified before stays the same Person.
+    /// Give `again`, their id, where the user is verifying someone they know:
+    /// other keys than that Person's are refused, and the user can then
+    /// remove them and verify a new Person. Seal it as
     /// [`crate::FleetRecordInput::PersonPin`]. Only a verified Person
     /// pairing's keys can be pinned, and only once both sides have the
     /// pairing: on the displaying side, once the typing side's first frame
@@ -81,31 +90,44 @@ impl PairingAccountKeys {
     /// # Errors
     /// [`AccountFfiError::NotAPersonPairing`] if `session` is a device
     /// pairing; [`AccountFfiError::PairingNotConfirmed`] if the other side
-    /// hasn't confirmed it; [`AccountFfiError::InvalidPersonIdLength`];
-    /// [`AccountFfiError::InvalidKeyLength`]; or
+    /// hasn't confirmed it; [`AccountFfiError::NotThatPerson`] if the keys
+    /// aren't those of `again`; [`AccountFfiError::InvalidPersonIdLength`];
+    /// [`AccountFfiError::Random`]; or
     /// [`AccountFfiError::FleetRecordInvalid`] if the session's keys are
     /// this account's own.
     pub fn sign_person_pin(
         &self,
-        person_id: Vec<u8>,
+        device: Arc<DeviceSyncKeys>,
+        people: Arc<FleetPeople>,
+        invited_as: Vec<u8>,
+        again: Option<Vec<u8>>,
         session: Arc<PairingSession>,
-        verified_by: Vec<u8>,
         verified_at: u64,
-    ) -> Result<Vec<u8>, AccountFfiError> {
+    ) -> Result<SignedPersonPin, AccountFfiError> {
         let keys = session
             .verified_peer_account()
             .ok_or(AccountFfiError::NotAPersonPairing)?;
         if !session.peer_confirmed() {
             return Err(AccountFfiError::PairingNotConfirmed);
         }
-        let pin = PersonPin::sign(
-            &self.inner,
-            &self::person_id(&person_id)?,
-            &keys,
-            &id32(&verified_by)?,
-            verified_at,
-        )?;
-        Ok(FleetRecord::PersonPin(pin).encode()?)
+        let again = again.as_deref().map(self::person_id).transpose()?;
+        let known = (people.inner.salt_for(&keys, again.as_ref()))
+            .map_err(|NotThatPerson| AccountFfiError::NotThatPerson)?;
+        let salt = match known {
+            Some(salt) => *salt,
+            None => kp::random_id().map_err(|_| AccountFfiError::Random)?,
+        };
+        let verified = Verified {
+            keys,
+            salt,
+            invited_as: self::person_id(&invited_as)?,
+            at: verified_at,
+        };
+        let pin = PersonPin::sign(&self.inner, &device.inner, verified)?;
+        Ok(SignedPersonPin {
+            person_id: pin.person_id().to_vec(),
+            pin: FleetRecord::PersonPin(pin).encode()?,
+        })
     }
 
     /// The account's retirement of the Person `person_id`, never verified:
@@ -119,6 +141,15 @@ impl PairingAccountKeys {
         let retired = PersonRetired::sign(&self.inner, &self::person_id(&person_id)?);
         Ok(FleetRecord::PersonRetired(retired).encode()?)
     }
+}
+
+/// A pin to write, and whose it is.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct SignedPersonPin {
+    /// The Person's id from now on, made from their keys.
+    pub person_id: Vec<u8>,
+    /// For [`crate::FleetRecordInput::PersonPin`].
+    pub pin: Vec<u8>,
 }
 
 /// What a received invite's knock was told.
@@ -245,7 +276,7 @@ fn link(invite: &kp::Invite) -> String {
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct FleetPersonPin {
     pub keys: PairingAccountPublicKeys,
-    /// The device that verified them. Informational.
+    /// The device that verified them.
     pub verified_by: Vec<u8>,
     /// Microseconds since the Unix epoch, that device's clock.
     pub verified_at: u64,
@@ -289,8 +320,13 @@ pub struct FleetReceivedInvite {
 /// Where a connection with a Person stands.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
 pub enum FleetPersonState {
-    /// Verified.
+    /// Verified, by a device in the account.
     Connected { pin: FleetPersonPin },
+    /// Verified before, only by devices no longer in the account. Nothing is
+    /// shared with them until a device verifies them again, by a new invite
+    /// ([`PairingAccountKeys::sign_person_pin`]). `pin` is what they were
+    /// verified as.
+    VerifyAgain { pin: FleetPersonPin },
     /// Invited, and an invite opened: any device can call and verify.
     AwaitingVerification { invites: Vec<FleetIssuedInvite> },
     /// Invited, nothing opened yet.
@@ -345,14 +381,14 @@ fn person_record(person: &FleetPerson) -> FleetPersonRecord {
             .map(|(device, issued)| issued_record(device, issued))
             .collect()
     };
+    let pinned = |pin: &PersonPin| FleetPersonPin {
+        keys: pin.keys().into(),
+        verified_by: pin.verified_by().as_bytes().to_vec(),
+        verified_at: pin.verified_at(),
+    };
     let state = match &person.state {
-        PersonState::Connected(pin) => FleetPersonState::Connected {
-            pin: FleetPersonPin {
-                keys: pin.keys().into(),
-                verified_by: pin.verified_by().as_bytes().to_vec(),
-                verified_at: pin.verified_at(),
-            },
-        },
+        PersonState::Connected(pin) => FleetPersonState::Connected { pin: pinned(pin) },
+        PersonState::VerifyAgain(pin) => FleetPersonState::VerifyAgain { pin: pinned(pin) },
         PersonState::AwaitingVerification(invites) => FleetPersonState::AwaitingVerification {
             invites: issued(invites),
         },

@@ -34,10 +34,14 @@
 //!    own, and only the recovery code then outranks that.
 //! 4. **The new document is the new identity key's**: the successor that
 //!    names it, the remaining devices' enrolments and nothing of any other
-//!    device, none of the People's pins, retirements, removals or links (the
-//!    user verifies them again), the re-keyed vaults, the new account keys
-//!    sealed to each remaining device ([`SealedAccountKeys`]), and what any
-//!    device may set.
+//!    device, the re-keyed vaults, the new account keys sealed to each
+//!    remaining device ([`SealedAccountKeys`]), the People a remaining
+//!    device verified, by its own signature, and its links to their
+//!    friendships, and what any device may set. Everyone else the account had
+//!    verified is left out ([`people_left_out`]), to be verified again. No
+//!    retirement goes over. The removal of somebody a remaining device had
+//!    verified does, signed again; the old identity key can sign any number,
+//!    so no more than an account has room for ([`MAX_PEOPLE_ENTRIES`]).
 //!
 //! Each remaining device follows to the new document, carries over its own
 //! word there ([`super::removal::carry_over`]), and takes up the new account
@@ -50,12 +54,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use keys_pairing::AccountKeys;
+use keys_pairing::keys::RECOVERY_PUBLIC_KEY_BYTES;
 
-use super::read::FleetView;
+use super::limits::MAX_PEOPLE_ENTRIES;
+use super::people::PersonId;
+use super::read::{FleetView, PersonState};
 use super::record::{DeviceId, FleetRecord, RecordError, VaultId};
 use super::removal::{
     Counted, NewFleet, RekeyedVault, RemovalRefused, Remover, can_rekey, check_new_document, rekey,
-    settable,
+    removals_kept, settable,
 };
 use super::replacement::{
     AccountReplacement, CodeAuthority, REPLACEMENT_EPOCH, ReplacementAuthority, ReplacementSigner,
@@ -92,6 +99,8 @@ pub struct LostOrStolenPlan {
     /// The vaults the new document leaves out, for the user to put back
     /// ([`super::plan_vault_put_back`]).
     pub left_out: Vec<LeftOutVault>,
+    /// The People the new document leaves out ([`people_left_out`]).
+    pub people_left_out: Vec<PersonId>,
 }
 
 /// What replacing the account's keys writes, run by the device `by` (its
@@ -213,7 +222,100 @@ pub fn plan_lost_or_stolen(
         old_doc,
         new_doc,
         left_out: vaults_left_out(old, &asked, &survivor_ids),
+        people_left_out: people_left_out(old, &recovery, &survivor_ids),
     })
+}
+
+/// The People of `old` with a pin that a replacement which keeps the devices
+/// `kept` leaves out, in ascending order of id: nobody kept has verified
+/// them. For a client to name before it starts. `recovery` is the account's
+/// recovery key.
+#[must_use]
+pub fn people_left_out(
+    old: &FleetView,
+    recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
+    kept: &BTreeSet<DeviceId>,
+) -> Vec<PersonId> {
+    let verified = verified_by_kept(old, recovery, kept);
+    old.people
+        .people
+        .iter()
+        .filter(|person| {
+            matches!(
+                person.state,
+                PersonState::Connected(_) | PersonState::VerifyAgain(_)
+            )
+        })
+        .map(|person| person.person_id)
+        .filter(|person| !verified.contains(person))
+        .collect()
+}
+
+/// The People of `old` one of the devices `kept` verified: by its own
+/// signature, whether or not `old` has it as a current device. (Of one it
+/// hasn't, only where no current device has verified them too: a read keeps no
+/// other pin beside one that counts.)
+fn verified_by_kept(
+    old: &FleetView,
+    recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
+    kept: &BTreeSet<DeviceId>,
+) -> BTreeSet<PersonId> {
+    kept_words(old, kept)
+        .filter_map(|(record, device)| match record {
+            FleetRecord::PersonPin(pin) if pin.is_word_of(device, recovery) => {
+                Some(pin.person_id())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pins and links of `old` that name one of the devices `kept`, each
+/// with that device's enrolment there.
+fn kept_words<'a>(
+    old: &'a FleetView,
+    kept: &'a BTreeSet<DeviceId>,
+) -> impl Iterator<Item = (&'a FleetRecord, &'a DeviceEnrolment)> {
+    old.account_records.iter().filter_map(|record| {
+        let maker = match record {
+            FleetRecord::PersonPin(pin) => pin.verified_by(),
+            FleetRecord::FriendshipLink(link) => link.linked_by(),
+            _ => return None,
+        };
+        let enrolment = old.enrolled.iter().find(|e| e.device_id() == maker)?;
+        kept.contains(&maker).then_some((record, enrolment))
+    })
+}
+
+/// The pins of `old` that a device of `kept` made, and its links to the
+/// friendships of the People those are of, each signed again by the
+/// account's new keys `new_keys`.
+fn kept_people(
+    old: &FleetView,
+    new_keys: &AccountKeys,
+    kept: &BTreeSet<DeviceId>,
+) -> Result<Vec<FleetRecord>, RecordError> {
+    let recovery = new_keys.recovery_public_key();
+    let verified = verified_by_kept(old, &recovery, kept);
+    kept_words(old, kept)
+        .filter_map(|(record, device)| match record {
+            FleetRecord::PersonPin(pin) if pin.is_word_of(device, &recovery) => Some(
+                pin.clone()
+                    .signed_again(new_keys)
+                    .map(FleetRecord::PersonPin),
+            ),
+            FleetRecord::FriendshipLink(link)
+                if verified.contains(&link.person_id()) && link.is_word_of(device, &recovery) =>
+            {
+                Some(
+                    link.clone()
+                        .signed_again(new_keys)
+                        .map(FleetRecord::FriendshipLink),
+                )
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// A vault a replacement of the account's keys leaves out of the new
@@ -346,7 +448,8 @@ fn signer<'a>(
 /// The new document's records, all of them the new account's or this
 /// device's: the successor `successor` that names it, the enrolment of each
 /// of `remaining`, the vaults of `rekeyed`, the new account keys sealed to
-/// each of `remaining`, then what any device may set.
+/// each of `remaining`, the People those devices verified, then what any
+/// device may set.
 #[allow(clippy::too_many_arguments)]
 fn new_document(
     old: &FleetView,
@@ -382,10 +485,21 @@ fn new_document(
         )));
     }
     let remains = |device: &DeviceId| remaining.iter().any(|e| e.device_id() == *device);
+    let kept: BTreeSet<DeviceId> = remaining.iter().map(|e| e.device_id()).collect();
+    let people = kept_people(old, new_keys, &kept)?;
+    let room = MAX_PEOPLE_ENTRIES.saturating_sub(people.len());
+    new_doc.extend(people);
+    let removals = removals_kept(old, new_keys, remaining);
+    new_doc.extend(removals.into_iter().take(room));
+    let left_out = people_left_out(old, &new_keys.recovery_public_key(), &kept);
     // A removed device's word isn't taken, even where it is the latest.
-    new_doc.extend(settable(old, remains, remains, |vault_id| {
-        rekeyed.iter().any(|vault| vault.vault_id == *vault_id)
-    }));
+    new_doc.extend(settable(
+        old,
+        remains,
+        remains,
+        |vault_id| rekeyed.iter().any(|vault| vault.vault_id == *vault_id),
+        |person| old.people.person(person).is_some() && !left_out.contains(person),
+    ));
     Ok(new_doc)
 }
 

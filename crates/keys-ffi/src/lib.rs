@@ -119,7 +119,7 @@ pub use pairing::{
 };
 pub use people::{
     FleetInviteBookRecord, FleetInviteKnock, FleetIssuedInvite, FleetPeople, FleetPersonPin,
-    FleetPersonRecord, FleetPersonState, FleetReceivedInvite, new_person_id,
+    FleetPersonRecord, FleetPersonState, FleetReceivedInvite, SignedPersonPin, new_person_id,
 };
 pub use protector::{VaultFieldProtector, VaultProtectorError};
 pub use removal::{

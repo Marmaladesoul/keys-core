@@ -423,11 +423,17 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::MoveInFlight`] (the account is moving to a new fleet
     /// document, or the document read names a successor: write once the move
     /// is named; a removed device gets this until it forgets the account),
-    /// or the transport's. Of a write that lands in a document the account
+    /// [`VerbError::AccountFull`] with [`AccountFull::People`] (the invite of
+    /// someone new, past the most the account may hold: ask first,
+    /// [`AccountStatus::room_for_person`]), [`VerbError::FleetUnread`] (such
+    /// an invite before the account's first read: ask again), or the
+    /// transport's. Of a write that lands in a document the account
     /// has left (before any read showed the move), following the move
     /// carries over a holding, an invite or what this device is, where newer
-    /// than its copy in the new document; any other kind reaches the new
-    /// document only if the device that moved the account had read it.
+    /// than its copy in the new document, and its pins,
+    /// links and ends of People, where the new document lacks them; any other
+    /// kind reaches the new document only if the device that moved the
+    /// account had read it.
     pub async fn write_fleet(&self, record: FleetRecord) -> Result<(), VerbError> {
         self.ask(|reply| Input::WriteFleet {
             record: Box::new(record),
@@ -450,7 +456,8 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// [`VerbError::Friendship`]; [`VerbError::FleetUnread`] until this
-    /// device has read the Person's pin back (ask again shortly); or as
+    /// device has read the Person's pin back, and the friendship they had
+    /// here, if they are verified again (ask again shortly); or as
     /// [`Self::write_fleet`].
     pub async fn start_friendship(
         &self,
@@ -487,8 +494,9 @@ impl<B: TransportBinder> SyncService<B> {
         .map(|_| ())
     }
 
-    /// Writes, for every friendship, what the account owes it: its devices,
-    /// where they have changed ([`crate::FriendshipStatus::owed`]), and
+    /// Writes, for every friendship, what the account owes it: a link by this
+    /// device, where no current device's is left, its devices, where they
+    /// have changed ([`crate::FriendshipStatus::owed`] says of both), and
     /// `name`, the name its person goes by, where the friend has another.
     /// Ask whenever the client unlocks, and when a friendship becomes owed
     /// or the name changes while it is. (The observer hears of the first as
@@ -512,7 +520,7 @@ impl<B: TransportBinder> SyncService<B> {
         .await
     }
 
-    /// Removes the verified `person`, for good, and ends the account's
+    /// Removes `person`, verified or to be verified again, for good, and ends the account's
     /// friendship with them. Every device of the account stops reading
     /// their document, and serves it for a while so that they learn of the
     /// end.

@@ -29,6 +29,7 @@
 //!
 //! Output is one `who: what` line per event, for scenarios to grep.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,9 +38,9 @@ use keys_ffi::keys_iroh_sync::{
     DownloadPolicy, PairingInviteRecord, PairingKnockAnswer, PairingParsedLink, pairing_parse_link,
 };
 use keys_ffi::{
-    DeviceSyncKeys, FleetInviteKnock, FleetKey, FleetPersonRecord, FleetPersonState,
-    FleetReadResult, FleetRecordInput, PairingAccountKeys, PairingDeviceKeys,
-    generate_pairing_account, new_person_id,
+    AccountFfiError, DeviceSyncKeys, FleetInviteKnock, FleetKey, FleetPersonRecord,
+    FleetPersonState, FleetReadResult, FleetRecordInput, PairingAccountKeys, PairingDeviceKeys,
+    PairingSession, SignedPersonPin, generate_pairing_account, new_person_id,
 };
 
 use crate::account_net::{Fleet, FleetState, Names, Written, unhex, wait_for_all};
@@ -83,18 +84,19 @@ pub enum PeopleCase {
 
 /// Who each id in output belongs to.
 #[derive(Default)]
-struct Who(Vec<(&'static str, Vec<u8>)>);
+struct Who(RefCell<Vec<(&'static str, Vec<u8>)>>);
 
 impl Who {
-    fn add(&mut self, name: &'static str, id: Vec<u8>) {
-        self.0.push((name, id));
+    fn add(&self, name: &'static str, id: Vec<u8>) {
+        self.0.borrow_mut().push((name, id));
     }
 
-    fn name(&self, id: &[u8]) -> String {
+    fn name(&self, id: &[u8]) -> &'static str {
         self.0
+            .borrow()
             .iter()
             .find(|(_, known)| known == id)
-            .map_or_else(|| "unknown".to_owned(), |(name, _)| (*name).to_owned())
+            .map_or("unknown", |(name, _)| *name)
     }
 }
 
@@ -208,7 +210,7 @@ impl Member {
                 record
                     .opened_by
                     .as_deref()
-                    .map_or_else(|| "nobody".to_owned(), |opener| world.who.name(opener))
+                    .map_or("nobody", |opener| world.who.name(opener))
             );
         }
         Ok(read)
@@ -325,28 +327,64 @@ impl Member {
         world: &World,
         display: (&Party, &Arc<PairingAccountKeys>, Option<Vec<u8>>),
         person: &[u8],
-    ) -> Result<Written> {
+    ) -> Result<Vec<Written>> {
         let paired = verify_person(display, (&self.party, &world.account), 0, None)
             .await?
             .context("the verification didn't complete")?;
-        self.pin(world, person, &paired.type_session).await
+        // The name the user reads as they verify: it goes over even if another
+        // device cancels the invite meanwhile.
+        self.pin(world, person, Some(NAME_FOR_BOB), &paired.type_session)
+            .await
     }
 
+    /// The account's pin of whoever `session` verified, invited as
+    /// `person`, made from what this device reads now.
+    async fn sign_pin(
+        &self,
+        world: &World,
+        person: &[u8],
+        session: &Arc<PairingSession>,
+    ) -> Result<SignedPersonPin> {
+        let node = &self.party.node;
+        let read = self
+            .fleet
+            .read(node, self.name(), &world.fleet, &world.names)
+            .await?;
+        Ok(world.account.sign_person_pin(
+            Arc::clone(&self.sync_keys),
+            read.people,
+            person.to_vec(),
+            None,
+            Arc::clone(session),
+            now_micros()?,
+        )?)
+    }
+
+    /// Pins whoever `session` verified, invited as `person`: first the name
+    /// they were invited under (`called`), for the id their keys give, then
+    /// the pin.
     async fn pin(
         &self,
         world: &World,
         person: &[u8],
-        session: &Arc<keys_ffi::PairingSession>,
-    ) -> Result<Written> {
-        let pin = world.account.sign_person_pin(
-            person.to_vec(),
-            Arc::clone(session),
-            self.device_id(),
-            now_micros()?,
-        )?;
-        println!("{}: pins person={}", self.name(), world.who.name(person));
-        self.write(&world.fleet, FleetRecordInput::PersonPin { pin })
-            .await
+        called: Option<&str>,
+        session: &Arc<PairingSession>,
+    ) -> Result<Vec<Written>> {
+        let signed = self.sign_pin(world, person, session).await?;
+        let name = world.who.name(person);
+        world.who.add(name, signed.person_id.clone());
+        println!("{}: pins person={name}", self.name());
+        let mut written = Vec::new();
+        if let Some(called) = called {
+            let named = FleetRecordInput::PersonName {
+                person_id: signed.person_id,
+                name: called.to_owned(),
+            };
+            written.push(self.write(&world.fleet, named).await?);
+        }
+        let pin = FleetRecordInput::PersonPin { pin: signed.pin };
+        written.push(self.write(&world.fleet, pin).await?);
+        Ok(written)
     }
 
     async fn retire(&self, world: &World, person: &[u8]) -> Result<Written> {
@@ -410,8 +448,13 @@ fn print_people(who_reads: &str, read: &FleetReadResult, who: &Who) {
         let p = who.name(&person.person_id);
         let name = person.name.as_deref().unwrap_or("-");
         match &person.state {
-            FleetPersonState::Connected { pin } => {
-                println!("{who_reads}: person {p} name={name} state=connected");
+            FleetPersonState::Connected { pin } | FleetPersonState::VerifyAgain { pin } => {
+                let state = if matches!(person.state, FleetPersonState::Connected { .. }) {
+                    "connected"
+                } else {
+                    "verify-again"
+                };
+                println!("{who_reads}: person {p} name={name} state={state}");
                 println!(
                     "{who_reads}: pin person={p} identity={} verified-by={}",
                     who.name(&pin.keys.identity),
@@ -440,7 +483,7 @@ fn print_people(who_reads: &str, read: &FleetReadResult, who: &Who) {
                         invite
                             .opened_by
                             .as_deref()
-                            .map_or_else(|| "nobody".to_owned(), |opener| who.name(opener)),
+                            .map_or("nobody", |opener| who.name(opener)),
                         yes(link_ok)
                     );
                 }
@@ -507,12 +550,12 @@ pub async fn run(case: PeopleCase) -> Result<()> {
     let phone = Member::start("alice-phone").await?;
     let bob = Party::start("bob").await?;
     let mallory = Party::start("mallory").await?;
-    let person_bob = new_person_id();
+    let person_bob = new_person_id()?;
     // Alice's Person for Bob when it is Bob who invites: minted as she
     // opens his invite.
-    let person_inviting = new_person_id();
+    let person_inviting = new_person_id()?;
 
-    let mut who = Who::default();
+    let who = Who::default();
     for member in [&mac, &phone] {
         who.add(member.name(), member.device_id());
         who.add(member.name(), member.author.clone());
@@ -649,10 +692,12 @@ pub async fn run(case: PeopleCase) -> Result<()> {
         )
         .await?
         .context("the other account's verification")?;
-        let pin = other.sign_person_pin(
+        let signed = other.sign_person_pin(
+            Arc::clone(&phone.sync_keys),
+            Arc::clone(&read.people),
             person_bob.clone(),
+            None,
             Arc::clone(&paired.type_session),
-            phone.device_id(),
             now_micros()?,
         )?;
         let sealed = phone.sync_keys.seal_fleet_record(
@@ -660,7 +705,7 @@ pub async fn run(case: PeopleCase) -> Result<()> {
             other.public_keys().identity,
             unhex(&fleet.doc)?,
             crate::account_net::sequence(phone.fleet.last_sequence.get())?,
-            FleetRecordInput::PersonPin { pin },
+            FleetRecordInput::PersonPin { pin: signed.pin },
         )?;
         forged.push(
             crate::account_net::write_raw(
@@ -679,7 +724,7 @@ pub async fn run(case: PeopleCase) -> Result<()> {
                 .write(
                     fleet,
                     FleetRecordInput::IssuedInvite {
-                        person_id: new_person_id(),
+                        person_id: new_person_id()?,
                         link: issued[0].link.clone(),
                         opened_by: None,
                     },
@@ -703,7 +748,7 @@ pub async fn run(case: PeopleCase) -> Result<()> {
             )
             .await?;
         mac.wait_for(fleet, &[retired]).await?;
-        phone.wait_for(fleet, &[pinned]).await?;
+        phone.wait_for(fleet, &pinned).await?;
         let read = mac.read(&world).await?;
         mac.retire_spent(&read)?;
         phone.read(&world).await?;
@@ -759,7 +804,7 @@ pub async fn run(case: PeopleCase) -> Result<()> {
             &person_bob,
         )
         .await?;
-    mac.wait_for(&world.fleet, &[pinned]).await?;
+    mac.wait_for(&world.fleet, &pinned).await?;
     let read = mac.read(&world).await?;
     mac.retire_spent(&read)?;
     bob_knocks(&bob, &invite.link).await?;
@@ -827,15 +872,13 @@ async fn inbound(
     )
     .await?
     .context("the verification didn't complete")?;
-    match world.account.sign_person_pin(
-        person.to_vec(),
-        Arc::clone(&unconfirmed.display_session),
-        phone.device_id(),
-        now_micros()?,
-    ) {
+    let refused = phone
+        .sign_pin(world, person, &unconfirmed.display_session)
+        .await;
+    match refused {
         Err(error) => println!(
             "alice-phone: pin refused reason={}",
-            kebab(&format!("{error:?}"))
+            kebab(&format!("{:?}", error.downcast::<AccountFfiError>()?))
         ),
         Ok(_) => bail!("a pin was made before the other side confirmed the pairing"),
     }
@@ -849,8 +892,10 @@ async fn inbound(
     )
     .await?
     .context("the verification didn't complete")?;
-    let pinned = phone.pin(world, person, &paired.display_session).await?;
-    mac.wait_for(fleet, &[pinned]).await?;
+    let pinned = phone
+        .pin(world, person, None, &paired.display_session)
+        .await?;
+    mac.wait_for(fleet, &pinned).await?;
     mac.read(world).await?;
     phone.read(world).await?;
     Ok(())

@@ -613,6 +613,31 @@ impl FleetSuccession {
             .collect())
     }
 
+    /// The People Lost or Stolen, run from this device (`me`) with the
+    /// account's keys `account`, would leave out, keeping it and the devices
+    /// `survivors`: those only a device it removes has verified, ascending by
+    /// id. Name them before running it: each is gone from the account, with
+    /// whatever was shared with them, until verified as a new Person. The rest
+    /// stay verified, but they know the account by its old keys: to go on
+    /// sharing with one, remove and verify them again too.
+    ///
+    /// # Errors
+    /// [`AccountFfiError::InvalidKeyLength`].
+    pub fn people_left_out(
+        &self,
+        me: Arc<DeviceSyncKeys>,
+        account: Arc<PairingAccountKeys>,
+        survivors: Vec<Vec<u8>>,
+    ) -> Result<Vec<Vec<u8>>, AccountFfiError> {
+        let mut kept: BTreeSet<DeviceId> = ids(&survivors)?.into_iter().collect();
+        kept.insert(me.inner.device_id());
+        let recovery = account.inner.recovery_public_key();
+        Ok(fleet::people_left_out(&self.view, &recovery, &kept)
+            .iter()
+            .map(|person| person.to_vec())
+            .collect())
+    }
+
     /// Plans Lost or Stolen: replacing the account's identity and encryption
     /// keys (`account`) with `new_account` ([`PairingAccountKeys::replaced`],
     /// stored before anything is written) under the recovery code the user
@@ -1055,6 +1080,14 @@ impl FleetLostOrStolenPlan {
     #[must_use]
     pub fn left_out(&self) -> Vec<FleetLeftOutVault> {
         self.plan.left_out.iter().cloned().map(Into::into).collect()
+    }
+
+    /// The People the new document leaves out
+    /// ([`FleetSuccession::people_left_out`]).
+    #[must_use]
+    pub fn people_left_out(&self) -> Vec<Vec<u8>> {
+        let people = self.plan.people_left_out.iter();
+        people.map(|person| person.to_vec()).collect()
     }
 
     /// The new document's entries, as for

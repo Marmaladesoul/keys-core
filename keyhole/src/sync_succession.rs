@@ -264,8 +264,9 @@ pub struct LostOrStolenArgs {
     pub leave_out: Vec<PathBuf>,
 }
 
-/// Says which vaults Lost or Stolen would leave out, as a client does before
-/// it starts, and how many of the devices that stay hold each.
+/// Says which vaults and which People Lost or Stolen would leave out, as a
+/// client does before it starts, and how many of the devices that stay hold
+/// each vault.
 async fn print_left_out(
     service: &SyncService,
     dir: &Path,
@@ -297,6 +298,18 @@ async fn print_left_out(
             "serve: would leave out {} held-by={}",
             hex(&vault.vault_id),
             vault.held_by.len()
+        );
+    }
+    let people = fleet.succession.people_left_out(
+        DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?,
+        PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?,
+        survivors.to_vec(),
+    )?;
+    for person in people {
+        let known = fleet.people.person(person)?;
+        println!(
+            "serve: would leave out person={}",
+            known.and_then(|p| p.name).as_deref().unwrap_or("unnamed")
         );
     }
     Ok(())

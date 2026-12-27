@@ -19,6 +19,17 @@
 //! step 1 is refused as [`SyncFriendshipRefused::VerifyAgain`]: remove
 //! the Person, and verify them as a new one.
 //!
+//! **Verifying again.** Someone who reads as
+//! [`FleetPersonState::VerifyAgain`](crate::people::FleetPersonState::VerifyAgain)
+//! isn't removed first: verify them, and they are the same Person. Their
+//! friendship is paused meanwhile, and not among
+//! [`SyncService::friendships`]. Then run the steps above: a device that had
+//! it goes on with it, and step 1 answers
+//! [`SyncFriendshipRefused::AlreadyFriends`] once it hears from them there. A
+//! device that never had it is refused as
+//! [`SyncFriendshipRefused::OnAnotherDevice`] until one that does has been
+//! unlocked.
+//!
 //! **Keeping it.** Every device of both accounts then opens, reads and
 //! serves the document by itself, locked or not
 //! ([`SyncService::friendships`]). What an account says there is signed by
@@ -57,8 +68,8 @@ pub enum SyncFriendshipPhase {
     /// [`SyncFriendship::their_devices`].
     Open,
     /// The account's record of the friendship gives a place this device won't
-    /// follow it to, as a device removed from the account could have written
-    /// it. What this device has read stands, and it reads on until it next
+    /// follow it to, as another device of the account could have written it.
+    /// What this device has read stands, and it reads on until it next
     /// starts. Removing the Person and verifying them again puts it right.
     Elsewhere,
     /// This device keeps as many friendships as it can.
@@ -113,14 +124,15 @@ pub struct SyncFriendship {
     /// account's own name for them is in the People index.
     pub their_name: Option<String>,
     /// The ids of their account's devices, ascending, as far as they have
-    /// arrived.
+    /// arrived. They are for connecting to, not for showing: a client never
+    /// shows a Person's devices, how many they have or their addresses.
     ///
     /// Empty, with the phase `Open`, no [`Self::their_name`] and not
     /// [`Self::they_ended`], means nothing usable has been heard from them on
     /// this device. Usually their devices haven't been online with one of
     /// the account's since. But a device that never had the friendship before
-    /// can also have been given a wrong record of where it is, by a device
-    /// since removed from the account, and then it never hears from them; the
+    /// can also have been given a wrong record of where it is, by another
+    /// device of the account, and then it never hears from them; the
     /// core can't tell the two apart. So don't show it as an ordinary wait
     /// that will end by itself: say that nothing has been heard from them
     /// here, and that if it stays so while they are online, or while another
@@ -134,7 +146,8 @@ pub struct SyncFriendship {
     /// removed from the account wrote it: ask the user, and never end it
     /// without them.
     pub ending: bool,
-    /// What they have of the account's devices is out of date: call
+    /// What they have of the account's devices is out of date, or no device
+    /// in the account has the friendship's place on its own word: call
     /// [`SyncService::tend_friendships`] once unlocked.
     pub owed: bool,
     pub problems: Vec<SyncFriendshipProblem>,
@@ -179,6 +192,11 @@ pub enum SyncFriendshipRefused {
     /// join, as after a session cut short and taken up later or on another
     /// device. The core makes or joins nothing.
     VerifyAgain,
+    /// Say that another of the user's devices has the friendship, and that it
+    /// goes on here once the app is unlocked there. The device that made it
+    /// has left the account. If no other device has it, the Person has to be
+    /// removed and verified again.
+    OnAnotherDevice,
     /// What the inviter sent isn't a new friendship's place.
     BadPlace,
     /// This device keeps as many friendships as it can.
@@ -194,6 +212,7 @@ impl From<ks::FriendshipRefused> for SyncVerbError {
             ks::FriendshipRefused::NoSuchPerson => R::NoSuchPerson,
             ks::FriendshipRefused::AlreadyFriends => R::AlreadyFriends,
             ks::FriendshipRefused::VerifyAgain => R::VerifyAgain,
+            ks::FriendshipRefused::OnAnotherDevice => R::OnAnotherDevice,
             ks::FriendshipRefused::BadPlace => R::BadPlace,
             ks::FriendshipRefused::TooMany => R::TooMany,
             ks::FriendshipRefused::InFlight => R::InFlight,
@@ -340,8 +359,8 @@ impl SyncService {
         })
     }
 
-    /// Removes the verified Person `person_id` for good, and ends the
-    /// friendship with them. Returns whether the end could be written for
+    /// Removes the Person `person_id`, verified or to be verified again, for
+    /// good, and ends the friendship with them. Returns whether the end could be written for
     /// them to read; if not, they aren't told.
     ///
     /// # Errors

@@ -2,6 +2,7 @@
 //! the old identity key, its plan, and following it, a thief holding the
 //! old identity key included.
 
+use super::people::{link, pin, verified};
 use super::*;
 use crate::test_support::{
     FIRST_CODE_GENERATION, code, code_signs, stand_in_device_id, usable_ed25519, usable_signing_key,
@@ -1519,29 +1520,162 @@ fn the_vaults_a_replacement_would_leave_out_name_who_holds_them() {
     assert_eq!(left_out(&old, &[SHARED], &kept), [mine(vec![])]);
 }
 
-/// Nothing the old identity key said of the account's People goes over: it
-/// could have been said by whoever has the lost device.
+/// Someone a remaining device verified stays connected past a replacement of
+/// the account's keys, by that device's own word, with their name and the
+/// friendship. Someone only a lost device verified is left out, and named,
+/// and nothing the old identity key alone could say goes over.
 #[test]
-fn a_replacement_carries_none_of_the_old_keys_word_on_people() {
-    const FRIEND: PersonId = [0x71; 16];
-    const RETIRED: PersonId = [0x72; 16];
+fn a_replacement_carries_the_people_a_remaining_device_verified() {
     let w = World::new();
-    let (friend, _) = AccountKeys::generate().expect("rng");
+    let [by_bob, by_carol, by_both] = [1, 2, 3].map(verified);
+    let ids = [&by_bob, &by_carol, &by_both].map(Verified::person_id);
     let mut old = w.before();
-    for record in [
-        FleetRecord::PersonPin(
-            PersonPin::sign(&w.account, &FRIEND, &friend.public_keys(), &w.bob.id(), 1)
-                .expect("usable keys"),
-        ),
-        FleetRecord::PersonRetired(PersonRetired::sign(&w.account, &RETIRED)),
+    let mut push = |record: FleetRecord| old.push(w.old(&w.bob, &record));
+    for (device, verified) in [
+        (&w.bob, &by_bob),
+        (&w.carol, &by_carol),
+        (&w.bob, &by_both),
+        (&w.carol, &by_both),
     ] {
-        old.push(w.old(&w.bob, &record));
+        push(pin(&w, device, verified));
+        push(link(&w, device, verified.person_id()));
     }
-    assert_eq!(w.read_old(&old).view.people.people.len(), 1);
+    for id in ids {
+        push(FleetRecord::PersonName(PersonName {
+            person_id: id,
+            name: format!("Friend {}", id[0]),
+        }));
+    }
+    push(FleetRecord::PersonRetired(PersonRetired::sign(
+        &w.account,
+        &[0x72; PERSON_ID_BYTES],
+    )));
+    let at_old = w.read_old(&old).view;
+    assert_eq!(at_old.people.people.len(), ids.len());
+
     let replaced = w.account.replaced().expect("rng");
     let plan = w.plan_lost(&old, &replaced).expect("plans");
-    assert!(!plan.new_doc.iter().any(|record| matches!(
-        record,
-        FleetRecord::PersonPin(_) | FleetRecord::PersonRetired(_)
-    )));
+    assert_eq!(plan.people_left_out, [ids[1]]);
+    let kept = [w.alice.id(), w.bob.id()].into_iter().collect();
+    let recovery = w.account.recovery_public_key();
+    assert_eq!(people_left_out(&at_old, &recovery, &kept), [ids[1]]);
+
+    let new: Vec<FleetEntry> = plan
+        .new_doc
+        .iter()
+        .map(|r| w.new_doc(&w.alice, r))
+        .collect();
+    let anchor = AccountAnchor {
+        identity: replaced.identity_public_key(),
+        recovery,
+    };
+    let read = read_fleet(&anchor, &w.new_key, &NEW_DOC, Vec::new(), new);
+    assert_eq!(read.refused, []);
+    let people = &read.view.people.people;
+    let mut expected = vec![ids[0], ids[2]];
+    expected.sort_unstable();
+    assert_eq!(
+        people.iter().map(|p| p.person_id).collect::<Vec<_>>(),
+        expected
+    );
+    for person in people {
+        assert!(matches!(&person.state, PersonState::Connected(pin)
+            if pin.verified_by() == w.bob.id()));
+        assert_eq!(
+            person.friendship.as_ref().map(FriendshipLink::linked_by),
+            Some(w.bob.id())
+        );
+        let name = format!("Friend {}", person.person_id[0]);
+        assert_eq!(person.name, Some(name));
+    }
+    assert!(!plan.new_doc.iter().any(|record| match record {
+        FleetRecord::PersonPin(pin) => pin.verified_by() == w.carol.id(),
+        FleetRecord::FriendshipLink(link) => link.linked_by() == w.carol.id(),
+        FleetRecord::PersonName(name) => name.person_id == ids[1],
+        FleetRecord::PersonRetired(_) => true,
+        _ => false,
+    }));
+    // Following, Bob brings none under the old key, whether or not he has
+    // read the replacement there.
+    let unread = w.read_old(&old).view;
+    old.extend(plan.old_doc.iter().map(|r| w.old(&w.alice, r)));
+    for at_old in [unread, w.read_old(&old).view] {
+        let carried = carry_over(&at_old, &read.view, &w.bob.enrolment);
+        assert!(!carried.iter().any(|record| matches!(
+            record,
+            FleetRecord::PersonPin(_) | FleetRecord::FriendshipLink(_)
+        )));
+    }
+}
+
+/// The document `plan` writes, with `more` that Alice's device adds under the
+/// account's new keys, as a device reads it.
+fn read_replaced(
+    w: &World,
+    replaced: &AccountKeys,
+    plan: &LostOrStolenPlan,
+    more: &[FleetRecord],
+) -> FleetRead {
+    let anchor = AccountAnchor {
+        identity: replaced.identity_public_key(),
+        recovery: w.account.recovery_public_key(),
+    };
+    let records = plan.new_doc.iter().chain(more);
+    let entries: Vec<FleetEntry> = records.map(|r| w.new_doc(&w.alice, r)).collect();
+    read_fleet(&anchor, &w.new_key, &NEW_DOC, Vec::new(), entries)
+}
+
+/// Somebody removed stays so past a replacement of the account's keys while a
+/// device whose word it ended remains, though that word is signed again under
+/// the new keys. Once none remains the end is left behind.
+#[test]
+fn a_replacement_carries_the_removals_of_those_a_remaining_device_verified() {
+    let w = World::new();
+    let (by_bob, by_carol) = (verified(1), verified(2));
+    let mut old = w.before();
+    for (device, verified) in [(&w.bob, &by_bob), (&w.carol, &by_carol)] {
+        old.push(w.old(device, &pin(&w, device, verified)));
+        let removals =
+            PersonRemoved::sign(&w.account, &verified.person_id(), &[device.id()].into());
+        old.extend((removals.into_iter()).map(|r| w.old(&w.alice, &FleetRecord::PersonRemoved(r))));
+    }
+    let replaced = w.account.replaced().expect("rng");
+    let plan = w.plan_lost(&old, &replaced).expect("plans");
+    let FleetRecord::PersonPin(bobs) = pin(&w, &w.bob, &by_bob) else {
+        panic!("a pin");
+    };
+    let again = FleetRecord::PersonPin(bobs.signed_again(&replaced).expect("signs"));
+    let read = read_replaced(&w, &replaced, &plan, &[again]);
+    assert_eq!(read.refused, []);
+    assert_eq!(read.view.people.people, []);
+    let removed = &read.view.people.removed;
+    assert_eq!(
+        removed
+            .iter()
+            .map(|gone| gone.removal.person_id())
+            .collect::<Vec<_>>(),
+        [by_bob.person_id()]
+    );
+}
+
+/// The old identity key signs any number of removals: a replacement takes no
+/// more than an account has room for, beside everyone it keeps.
+#[test]
+fn a_replacement_takes_only_as_many_removals_as_there_is_room_for() {
+    let w = World::new();
+    let friend = verified(1);
+    let mut old = w.before();
+    old.push(w.old(&w.bob, &pin(&w, &w.bob, &friend)));
+    for n in 0..=MAX_PEOPLE_ENTRIES {
+        let mut person = [0; PERSON_ID_BYTES];
+        person[..size_of::<usize>()].copy_from_slice(&n.to_be_bytes());
+        let removals = PersonRemoved::sign(&w.account, &person, &[w.bob.id()].into());
+        old.extend((removals.into_iter()).map(|r| w.old(&w.carol, &FleetRecord::PersonRemoved(r))));
+    }
+    let replaced = w.account.replaced().expect("rng");
+    let plan = w.plan_lost(&old, &replaced).expect("plans");
+    let people = read_replaced(&w, &replaced, &plan, &[]).view.people;
+    assert_eq!(people.removed.len(), MAX_PEOPLE_ENTRIES - 1);
+    let kept = people.person(&friend.person_id()).expect("kept");
+    assert!(matches!(kept.state, PersonState::Connected(_)));
 }

@@ -108,9 +108,9 @@ const MIB: u64 = 1024 * 1024;
 
 /// The most of its entries' stated sizes a read takes from one writer it
 /// knows; past it, as past [`MAX_ENTRIES_PER_KNOWN_WRITER`], its new
-/// entries are skipped ([`AccountProblem::TooManyEntries`]). About one and
-/// a half times what the device that writes the most writes, in an account at
-/// its limits.
+/// entries are skipped ([`AccountProblem::TooManyEntries`]). A quarter
+/// more than the device that writes the most writes, in an account at its
+/// limits.
 pub const MAX_BYTES_PER_KNOWN_WRITER: u64 = 16 * MIB;
 
 /// The most of their entries' stated sizes a read takes from the writers
@@ -313,6 +313,21 @@ impl AccountStatus {
             return Ok(());
         }
         room_in(self.read.as_deref(), FleetView::room_for_vault)
+    }
+
+    /// Whether the account has room for one more Person: ask before issuing
+    /// an invite or opening one, as [`crate::SyncService::write_fleet`]
+    /// refuses the record of it the same way after.
+    ///
+    /// # Errors
+    /// [`VerbError::NoAccount`]; [`VerbError::FleetUnread`] before the
+    /// account's first read (ask again); [`VerbError::AccountFull`] with
+    /// [`AccountFull::People`].
+    pub fn room_for_person(&self) -> Result<(), VerbError> {
+        if self.phase == AccountPhase::NoAccount {
+            return Err(VerbError::NoAccount);
+        }
+        room_in(self.read.as_deref(), FleetView::room_for_person)
     }
 
     pub(crate) fn none() -> Self {
@@ -1988,7 +2003,9 @@ mod tests {
 
     /// The caps against the largest account supported
     /// ([`keys_account::fleet::MAX_ACCOUNT_DEVICES`] devices,
-    /// [`keys_account::fleet::MAX_ACCOUNT_VAULTS`] vaults), at the sealed
+    /// [`keys_account::fleet::MAX_ACCOUNT_VAULTS`] vaults and
+    /// [`keys_account::fleet::MAX_PEOPLE_ENTRIES`] entries about People, of
+    /// which the biggest are People every device has verified), at the sealed
     /// sizes post-quantum records were measured at. The biggest honest
     /// writer is a device that removed another and re-keyed every vault:
     /// the successor and tombstone, every account record, and per vault the
@@ -2007,7 +2024,7 @@ mod tests {
     /// a new document.
     #[test]
     fn the_largest_account_supported_fits_every_cap() {
-        use keys_account::fleet::{MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS};
+        use keys_account::fleet::{MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS, MAX_PEOPLE_ENTRIES};
         const ENROLMENT: u64 = 14_691;
         const VAULT_SECRETS_FOR_ONE: u64 = 7_463;
         const CARRIED_MEMBERS: u64 = 7_214;
@@ -2022,12 +2039,17 @@ mod tests {
         // Not measured: a device name's size bounds it, the same signature
         // over a shorter payload (a vault id, a device id and a flag).
         const SWITCH_INTENT: u64 = DEVICE_NAME;
-        // Settings and People, each at a holding's size, generously many.
-        const OTHER_ACCOUNT_RECORDS: u64 = 10;
-        // The byte caps leave room for records to grow, two fifths as much
+        const PERSON_PIN: u64 = 13_530;
+        const FRIENDSHIP_LINK: u64 = 10_664;
+        const PERSON_NAME: u64 = 3_527;
+        // Naming every device.
+        const PERSON_REMOVED: u64 = 7_382;
+        // Settings, each at a holding's size, generously many.
+        const SETTINGS: u64 = 10;
+        // The byte caps leave room for records to grow, a quarter as much
         // again; the entry cap is the one the account's size was chosen to
         // fit.
-        const BYTES_HEADROOM_PERCENT: u64 = 140;
+        const BYTES_HEADROOM_PERCENT: u64 = 125;
         const WHOLE_PERCENT: u64 = 100;
 
         let devices = MAX_ACCOUNT_DEVICES as u64;
@@ -2039,12 +2061,19 @@ mod tests {
             + HOLDING
             + PASSWORDS_BY_REMOVER * VAULT_PASSWORD;
         let vault_entries = 4 + PASSWORDS_BY_REMOVER;
+        let people_entries = MAX_PEOPLE_ENTRIES as u64;
+        // A Person every device has verified: a pin each, a link and a name.
+        let person_bytes = devices * PERSON_PIN + FRIENDSHIP_LINK + PERSON_NAME;
+        let people_bytes = (people_entries * person_bytes).div_ceil(devices + 2);
+        // So any mix of People and removals of them fits where these do.
+        assert!(PERSON_REMOVED * (devices + 2) <= person_bytes);
         let remover_bytes = 2 * HOLDING
             + devices * (ENROLMENT + SEALED_ACCOUNT_KEYS + 2 * DEVICE_NAME)
-            + OTHER_ACCOUNT_RECORDS * HOLDING
+            + SETTINGS * HOLDING
+            + people_bytes
             + vaults * (vault_bytes + devices * (VAULT_SECRETS_FOR_ONE + SWITCH_INTENT));
         let remover_entries =
-            2 + devices * 4 + OTHER_ACCOUNT_RECORDS + vaults * (vault_entries + 2 * devices);
+            2 + devices * 4 + SETTINGS + people_entries + vaults * (vault_entries + 2 * devices);
         let other_bytes =
             vaults * (HOLDING + VAULT_SECRETS_FOR_ONE + VAULT_PASSWORD) + 2 * DEVICE_NAME;
         let account_bytes = remover_bytes + (devices - 1) * other_bytes;

@@ -965,7 +965,8 @@ impl<B: TransportBinder> Actor<B> {
     /// would land in the document being left. Of one that lands there
     /// anyway (before any read has shown the successor), a follow carries
     /// over what `carry_over` carries: this device's holdings, invites and
-    /// what it is, where newer than its copy in the new document.
+    /// what it is, where newer than its copy in the new document, and its
+    /// word on People, where that lacks it.
     pub(super) fn fleet_write_refused(&self) -> Option<VerbError> {
         self.moving_on()
     }

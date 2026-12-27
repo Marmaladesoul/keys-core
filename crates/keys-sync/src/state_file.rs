@@ -144,7 +144,7 @@ pub const MAX_PEERS: usize = 32;
 pub const MAX_TOMBSTONES: usize = 256;
 /// The most fleet entries the file keeps between reads: a read that keeps
 /// more holds them for this run only.
-pub const MAX_KEPT_FLEET_ENTRIES: usize = 2048;
+pub const MAX_KEPT_FLEET_ENTRIES: usize = 2304;
 
 /// The most friendships the file remembers, ended ones still served
 /// included; the core takes up no more. Each keeps a document open.
@@ -1248,7 +1248,7 @@ mod tests {
             value: vec![7; 40],
         };
         friendships.insert(
-            [1; 16],
+            [1; PERSON_ID_BYTES],
             FriendshipRecord {
                 place: PlaceFingerprint([2; 32]),
                 doc: DocId([0xf1; 32]),
@@ -1256,7 +1256,7 @@ mod tests {
             },
         );
         friendships.insert(
-            [3; 16],
+            [3; PERSON_ID_BYTES],
             FriendshipRecord {
                 place: PlaceFingerprint([4; 32]),
                 doc: DocId([0xf2; 32]),
@@ -1298,7 +1298,11 @@ mod tests {
         ] {
             let mut state = befriended();
             let fleet = state.fleet.as_mut().unwrap();
-            fleet.friendships.get_mut(&[1; 16]).unwrap().doc = taken;
+            fleet
+                .friendships
+                .get_mut(&[1; PERSON_ID_BYTES])
+                .unwrap()
+                .doc = taken;
             assert_eq!(PersistedState::decode(&state.encode()), Err(Malformed));
         }
     }
