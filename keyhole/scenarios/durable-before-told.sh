@@ -9,7 +9,9 @@
 # the same stores, as at a relaunch, must still hold what it said:
 #  - after `created`: the document;
 #  - after `wrote`: the document, the entry and the entry's content. A peer
-#    that heard of the entry can only get its content from this node.
+#    that heard of the entry can only get its content from this node;
+#  - after `replaced` (a new author for the node): the node starts, with
+#    the new author and no other, so none it replaced can sign again.
 # Each is tried a few times, each in stores of its own.
 
 set -euo pipefail
@@ -67,5 +69,14 @@ for try in $(seq 1 "$TRIES"); do
     grep -qx "check: whole" <<<"$out" ||
         { echo "FAIL: try $try, killed once it said it wrote $hash:"; echo "$out"; exit 1; }
     echo "ok: wrote, try $try"
+
+    dir="$TMP/replaced-$try"
+    kill_after "$dir" replaced
+    author="$(field author)"
+    out="$("$KEYHOLE" durable-check "$dir" 2>&1)" ||
+        { echo "FAIL: try $try, killed once it said it replaced its author, it can't start:"; echo "$out"; exit 1; }
+    grep -qx "check: author=$author authors=1" <<<"$out" ||
+        { echo "FAIL: try $try, killed once it said its author is $author:"; echo "$out"; exit 1; }
+    echo "ok: replaced, try $try"
 done
 echo "PASS"

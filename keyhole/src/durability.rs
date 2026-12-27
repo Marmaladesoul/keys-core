@@ -3,15 +3,18 @@
 //!
 //! `durable-write` binds a node on `dir`'s stores, makes a document and
 //! prints `write: created doc=<id>`, then writes one entry and prints
-//! `write: wrote doc=<id> hash=<hash>`. After the line `--stop-after` names
-//! it waits, still running, for the scenario to kill it: a crash at the
-//! moment the node has told its caller (who may have recorded the id, or told
+//! `write: wrote doc=<id> hash=<hash>`. With `--stop-after replaced` it
+//! instead replaces the node's author and prints
+//! `write: replaced author=<id>`. After the line `--stop-after` names it
+//! waits, still running, for the scenario to kill it: a crash at the moment
+//! the node has told its caller (who may have recorded the id, or told
 //! another device) and nothing has shut it down.
 //!
 //! `durable-check` binds a node on the same stores, as a relaunch does, and
-//! says what is there: `check: doc missing`, `check: doc open`, then
-//! `check: entry missing`, `check: content missing` or `check: whole` for
-//! the entry with `--hash`.
+//! says what is there: `check: author=<id> authors=<n>` (its author, and how
+//! many it holds; a node that can't start fails here), then, with `--doc`, `check: doc missing` or
+//! `check: doc open`, then `check: entry missing`, `check: content missing`
+//! or `check: whole` for the entry with `--hash`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -36,6 +39,7 @@ const WAIT_TO_BE_KILLED: Duration = Duration::from_secs(600);
 pub enum StopAfter {
     Created,
     Wrote,
+    Replaced,
 }
 
 async fn bind(dir: &Path) -> Result<std::sync::Arc<IrohNode>> {
@@ -58,6 +62,12 @@ async fn bind(dir: &Path) -> Result<std::sync::Arc<IrohNode>> {
 
 pub async fn write(dir: &Path, stop_after: StopAfter) -> Result<()> {
     let node = bind(dir).await?;
+    if stop_after == StopAfter::Replaced {
+        node.replace_author().await?;
+        println!("write: replaced author={}", node.author_id().await?);
+        tokio::time::sleep(WAIT_TO_BE_KILLED).await;
+        anyhow::bail!("nobody stopped the writer");
+    }
     let doc = node.create_doc().await?;
     println!("write: created doc={doc}");
     if stop_after == StopAfter::Wrote {
@@ -72,8 +82,16 @@ pub async fn write(dir: &Path, stop_after: StopAfter) -> Result<()> {
     anyhow::bail!("nobody stopped the writer")
 }
 
-pub async fn check(dir: &Path, doc: &str, hash: Option<&str>) -> Result<()> {
+pub async fn check(dir: &Path, doc: Option<&str>, hash: Option<&str>) -> Result<()> {
     let node = bind(dir).await?;
+    println!(
+        "check: author={} authors={}",
+        node.author_id().await?,
+        node.held_author_count().await?
+    );
+    let Some(doc) = doc else {
+        return Ok(node.shutdown().await?);
+    };
     if !node.open_existing_doc(doc.to_owned()).await? {
         println!("check: doc missing");
         return Ok(node.shutdown().await?);

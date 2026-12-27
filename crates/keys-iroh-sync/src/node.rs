@@ -972,21 +972,7 @@ impl IrohNode {
             .await
             .context("setting the default author")
             .map_err(SyncError::from)?;
-        let mut replaced = Vec::new();
-        let stream = api
-            .author_list()
-            .await
-            .context("listing authors")
-            .map_err(SyncError::from)?;
-        tokio::pin!(stream);
-        while let Some(author) = stream.next().await {
-            let author = author
-                .context("author stream item")
-                .map_err(SyncError::from)?;
-            if author != new {
-                replaced.push(author);
-            }
-        }
+        let replaced = self.held_authors().await?.into_iter().filter(|a| *a != new);
         for author in replaced {
             api.author_delete(author)
                 .await
@@ -2107,6 +2093,34 @@ impl IrohNode {
                 Err(e)
             }
         }
+    }
+
+    /// Every author this node holds, the default among them.
+    async fn held_authors(&self) -> Result<Vec<AuthorId>> {
+        let stream = self
+            .docs
+            .api()
+            .author_list()
+            .await
+            .context("listing authors")
+            .map_err(SyncError::from)?;
+        tokio::pin!(stream);
+        let mut held = Vec::new();
+        while let Some(author) = stream.next().await {
+            held.push(
+                author
+                    .context("author stream item")
+                    .map_err(SyncError::from)?,
+            );
+        }
+        Ok(held)
+    }
+
+    /// How many authors this node holds: one, once [`Self::replace_author`]
+    /// has deleted those it replaced.
+    #[cfg(feature = "test-hooks")]
+    pub async fn held_author_count(&self) -> Result<usize> {
+        Ok(self.held_authors().await?.len())
     }
 
     /// The endpoint's bound socket addresses.
