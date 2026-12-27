@@ -17,5 +17,6 @@ query m: spkey; attacker(newKeyfile) ==> event(SyncLeaked(m)).
 query m: spkey, e: bitstring, k: bitstring, t: bitstring, i: spkey, x: kempk;
   event(FollowedReplacement(m, e, k, t, i, x)) ==> event(Replaced(e, k, t, i, x)).
 query m: spkey, key: sigkey, enc: kemsk; event(TookUp(m, key, enc)) ==> event(NewAccount(key, enc)).
+query event(SawLeftOut(spk(keptDevice))).
 
 process ClassicalBroken | LostWorld

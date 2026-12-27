@@ -70,10 +70,10 @@ secrecy       fleet ratchet - false true true true true
 authenticity  fleet nocheck - false true
 
 lost-secrecy       fleet current    - true true true true true
-lost-authenticity  fleet current    - true true
-lost-witness       fleet current    - false false false false
+lost-authenticity  fleet current    - true true true
+lost-witness       fleet current    - false false false false false
 lost-harvest       fleet current    - true true true true true
-lost-broken        fleet current    - true true true true true true true
+lost-broken        fleet current    - true true true true true true true true
 
 # Without the device's signature on an enrolment, the old account key alone
 # enrols a remaining device's id with keys of the attacker's, and the
@@ -86,7 +86,7 @@ lost-secrecy       fleet noself     - false false false false false
 # and identity of its own, and remaining devices follow it and take up
 # account keys it sealed. The recovery key's signature is what it can't
 # make, which is why a recovery-signed replacement outranks.
-lost-authenticity  fleet oldkey     - false false
+lost-authenticity  fleet oldkey     - false false false
 
 # Taking up a re-key (RekeyWorld): the attacker signs as the account, as a
 # current device that never held the vault does, and seals a member

@@ -1,11 +1,12 @@
 (* Sanity: the Lost or Stolen world isn't empty. A remaining device does
-   follow the replacement and take up the new account keys, and the
-   attacker does hold the old account identity key, so the queries above
+   follow the replacement and take up the new account keys, one it doesn't
+   name does conclude it was removed, and the attacker does hold the old account identity key, so the queries above
    aren't vacuous. Every query must be false. *)
 
 query m: spkey, e: bitstring, k: bitstring, t: bitstring, i: spkey, x: kempk;
   event(FollowedReplacement(m, e, k, t, i, x)) ==> false.
 query m: spkey, key: sigkey, enc: kemsk; event(TookUp(m, key, enc)) ==> false.
+query m: spkey; event(SawLeftOut(m)) ==> false.
 query attacker(ska).
 (* And what the device signature leaves: a remaining device whose sync keys
    leaked can be enrolled again, under the old account key, with a vault key

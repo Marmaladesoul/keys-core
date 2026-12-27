@@ -146,8 +146,13 @@ fun vaultBound(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring
 const nothingBound: bitstring.
 (* Lost or Stolen's replacement, signed by the recovery key: the document
    it leaves, the new fleet epoch, the check, the new account identity and
-   encryption keys and the remover's enrolment. *)
-fun replacement(bitstring, bitstring, bitstring, spkey, kempk, bitstring): bitstring [data].
+   encryption keys, the remover's enrolment and the devices it names as
+   remaining. *)
+fun replacement(bitstring, bitstring, bitstring, spkey, kempk, bitstring, bitstring): bitstring
+  [data].
+(* The devices a replacement names as remaining, by id: two, the remover
+   and one more. *)
+fun remaining(bitstring, bitstring): bitstring [data].
 (* The new account keys as sealed: its identity key, its encryption key and
    the recovery key it is under. *)
 fun accountKeys(sigkey, kemsk, spkey): bitstring [data].
