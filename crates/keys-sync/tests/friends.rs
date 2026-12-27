@@ -1121,6 +1121,36 @@ async fn a_flood_by_strangers_hides_nothing_a_known_writer_says() {
     reads(&f.alice.a, BOB, 1, "Robert").await;
 }
 
+/// A fetch begun on a node that is lost ends with it, and takes no later
+/// node down: the friendship is read on the next one, which stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_begun_on_a_lost_node_takes_down_no_other() {
+    let net = FakeNet::default();
+    let f = befriended(&net, tunables()).await;
+    let bob = &f.bob.peer;
+    let alice = [f.alice.da.author, f.alice.db.author];
+    for author in alice {
+        net.stall_fetches_by(author);
+    }
+    tend(&f.alice.a, &f.alice.account, "Alicia").await;
+    // His read gives up before his fetch does, which so goes on.
+    until("Bob's read to miss Alice's entry", || {
+        friendship(bob, ALICE).is_some_and(|f| f.problems.contains(&FriendshipProblem::Incomplete))
+    })
+    .await;
+    net.lose(bob.node().expect("bound"));
+    until("a rebind", || bob.binds.load(Ordering::SeqCst) == 2).await;
+    for author in alice {
+        net.unstall_fetches_by(author);
+    }
+    reads(bob, ALICE, 2, "Alicia").await;
+    assert_eq!(
+        bob.binds.load(Ordering::SeqCst),
+        2,
+        "the next node was lost too"
+    );
+}
+
 /// The unknown writers' allowance in the test below, in units.
 const STRANGERS_ALLOWANCE_UNITS: u64 = 64;
 /// More strangers than that allowance covers, each entry costing a unit.

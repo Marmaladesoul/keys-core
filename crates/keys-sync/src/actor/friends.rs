@@ -102,6 +102,9 @@ struct Session {
     /// Its fetches and their allowances, from read to read and on to
     /// serving it once it ends.
     fetching: Arc<tokio::sync::Mutex<Fetching>>,
+    /// Its fetches under way began on a node that is gone: the next read
+    /// ends them, but keeps the allowances.
+    fetches_stale: bool,
 }
 
 impl Session {
@@ -124,6 +127,7 @@ impl Session {
             own_writes: OwnWrites::Read,
             writes: Arc::default(),
             fetching: Arc::new(tokio::sync::Mutex::new(Fetching::known_together())),
+            fetches_stale: false,
         }
     }
 
@@ -208,6 +212,7 @@ impl<B: TransportBinder> Actor<B> {
             session.phase = SessionPhase::Closed;
             session.busy = false;
             session.dirty = true;
+            session.fetches_stale = true;
         }
     }
 
@@ -655,7 +660,7 @@ impl<B: TransportBinder> Actor<B> {
             };
         }
         let (doc, fetching) = (session.doc, Arc::clone(&session.fetching));
-        let holding = self.friends.holding.clone();
+        let fetches_stale = std::mem::take(&mut session.fetches_stale);
         match &session.purpose {
             Purpose::Read(friend) => {
                 let input = FriendReadInput {
@@ -668,8 +673,9 @@ impl<B: TransportBinder> Actor<B> {
                     patience,
                     deadline,
                     fetching,
+                    fetches_stale,
                     allowances,
-                    holding,
+                    holding: self.friends.holding.clone(),
                 };
                 tokio::spawn(async move {
                     let result = friends::read(transport, input)
@@ -699,6 +705,7 @@ impl<B: TransportBinder> Actor<B> {
                         patience,
                         deadline,
                         fetching,
+                        fetches_stale,
                         allowances,
                     );
                     let result = held.await.map(|()| Box::new(None));
@@ -724,7 +731,11 @@ impl<B: TransportBinder> Actor<B> {
         result: Result<Box<Option<FriendReadOutcome>>, ReadFailure>,
     ) {
         if result.as_ref().err() == Some(&ReadFailure::Transport(TransportError::NodeLost)) {
-            return self.node_lost();
+            // A read begun on a node already gone says nothing of this one.
+            if self.friend_session(person, generation).is_some() {
+                self.node_lost();
+            }
+            return;
         }
         let tunables = self.config.tunables.clone();
         let now_ms = self.now_ms();

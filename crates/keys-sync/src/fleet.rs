@@ -739,12 +739,13 @@ pub(crate) async fn gather<T: Transport>(
     fetched: Fetched,
     limits: FetchLimits,
 ) -> Result<Gathered, ReadFailure> {
+    // One wait on the store for them all, not the fetching's, which may
+    // have run out.
+    let limits = FetchLimits {
+        deadline: Instant::now() + limits.call_timeout,
+        ..limits
+    };
     gather_by(fetched, |entry| async move {
-        // The store's own wait, not the fetching's, which may have run out.
-        let limits = FetchLimits {
-            deadline: Instant::now() + limits.call_timeout,
-            ..limits
-        };
         held(transport, doc, &entry, limits).await
     })
     .await
@@ -883,6 +884,15 @@ impl Fetching {
             known_together: true,
             ..Self::default()
         }
+    }
+
+    /// Ends every fetch under way, keeping the allowances and what they were
+    /// charged: for fetches begun on a node that is gone.
+    pub(crate) fn end_fetches(&mut self) {
+        self.running = tokio::task::JoinSet::new();
+        self.flights.clear();
+        self.tries.clear();
+        self.failing.clear();
     }
 
     /// Whether an entry arrived that no read has taken.
