@@ -1632,12 +1632,16 @@ enum Command {
         #[arg(long)]
         without_backup_key: bool,
     },
-    /// Make a document on a node kept in `dir` and write one entry to it,
-    /// then wait, after the line `--stop-after` names, to be killed.
+    /// Make a document on a node kept in `dir` and write `--writes` entries
+    /// to it, or replace its author, then wait, after the line
+    /// `--stop-after` names, to be killed.
     DurableWrite {
         dir: PathBuf,
         #[arg(long, value_enum)]
         stop_after: durability::StopAfter,
+        /// How many entries to write, each under its own key.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        writes: u32,
     },
     /// Say which author a node kept in `dir` starts with, whether it holds
     /// the document `--doc`, and the entry `durable-write` wrote with
@@ -2269,8 +2273,12 @@ async fn main() -> Result<()> {
         } => {
             return account_pair::fleet_create(dir, name, *without_backup_key).await;
         }
-        Command::DurableWrite { dir, stop_after } => {
-            return durability::write(dir, *stop_after).await;
+        Command::DurableWrite {
+            dir,
+            stop_after,
+            writes,
+        } => {
+            return durability::write(dir, *stop_after, *writes as usize).await;
         }
         Command::DurableCheck { dir, doc, hash } => {
             return durability::check(dir, doc.as_deref(), hash.as_deref()).await;

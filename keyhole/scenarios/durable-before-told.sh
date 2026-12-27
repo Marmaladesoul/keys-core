@@ -28,14 +28,18 @@ cleanup() {
 trap cleanup EXIT
 
 TRIES=3
+# About a full account's records.
+BULK_WRITES=300
 # How long the writer has to print its line.
 LINE_WAIT_TENTHS=300
 
-# kill_after <dir> <created|wrote>: runs the writer until it prints that line,
-# kills it there, and leaves the line in $LINE.
+# kill_after <dir> <created|wrote|replaced> [durable-write options...]: runs
+# the writer until it prints that line, kills it there, and leaves the line
+# in $LINE.
 kill_after() {
     local dir="$1" stop="$2" out="$1.out" waited=0
-    "$KEYHOLE" durable-write "$dir" --stop-after "$stop" >"$out" 2>&1 &
+    shift 2
+    "$KEYHOLE" durable-write "$dir" --stop-after "$stop" "$@" >"$out" 2>&1 &
     writer=$!
     LINE=""
     until LINE="$(sed -n "s/^write: $stop //p" "$out")" && [ -n "$LINE" ]; do
@@ -79,4 +83,13 @@ for try in $(seq 1 "$TRIES"); do
         { echo "FAIL: try $try, killed once it said its author is $author:"; echo "$out"; exit 1; }
     echo "ok: replaced, try $try"
 done
+
+# What committing costs a bulk publish: timed, not checked, as disks differ.
+dir="$TMP/bulk"
+kill_after "$dir" wrote --writes "$BULK_WRITES"
+echo "time: $BULK_WRITES writes took $(field took_ms) ms"
+out="$("$KEYHOLE" durable-check "$dir" --doc "$(field doc)" --hash "$(field hash)")"
+grep -qx "check: whole" <<<"$out" ||
+    { echo "FAIL: killed once it said it wrote $BULK_WRITES entries:"; echo "$out"; exit 1; }
+echo "ok: bulk"
 echo "PASS"
