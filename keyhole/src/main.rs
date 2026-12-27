@@ -1639,12 +1639,13 @@ enum Command {
         #[arg(long, value_enum)]
         stop_after: durability::StopAfter,
     },
-    /// Say whether a node kept in `dir` holds the document `--doc`, and the
-    /// entry `durable-write` wrote with `--hash`, content and all.
+    /// Say which author a node kept in `dir` starts with, whether it holds
+    /// the document `--doc`, and the entry `durable-write` wrote with
+    /// `--hash`, content and all.
     DurableCheck {
         dir: PathBuf,
         #[arg(long)]
-        doc: String,
+        doc: Option<String>,
         #[arg(long)]
         hash: Option<String>,
     },
@@ -2272,7 +2273,7 @@ async fn main() -> Result<()> {
             return durability::write(dir, *stop_after).await;
         }
         Command::DurableCheck { dir, doc, hash } => {
-            return durability::check(dir, doc, hash.as_deref()).await;
+            return durability::check(dir, doc.as_deref(), hash.as_deref()).await;
         }
         Command::AccountFleetWriteUnserved { dir, count } => {
             return account_pair::fleet_write_unserved(dir, *count).await;
