@@ -1018,6 +1018,20 @@ impl FleetView {
         self.removed.contains(device)
     }
 
+    /// The removed devices Lost or Stolen, run with the recovery code, can
+    /// keep ([`super::plan_lost_or_stolen`]), ascending: those this document
+    /// still enrols. One an earlier removal left behind isn't among them, as a
+    /// removal's new document has its tombstone and not its enrolment; it
+    /// pairs again.
+    #[must_use]
+    pub fn can_bring_back_with_code(&self) -> Vec<DeviceId> {
+        self.enrolled
+            .iter()
+            .map(DeviceEnrolment::device_id)
+            .filter(|device| self.is_removed(device))
+            .collect()
+    }
+
     /// The account's new fleet document for this device, `me`, which has
     /// accepted fleet epochs up to `accepted_epoch`: from the first of its
     /// successor secrets (from current devices) that opens to a key and a
