@@ -399,6 +399,118 @@ let IdentityWorld =
        in(net, (x: spkey, xRecovery: spkey));
        if x <> spk(oldIdentity) then TakeChange(b, ik, ek, f, x, xRecovery))) ).
 
+(* ─── whom an account has verified ─────────────────────────────────────
+
+   Any number of accounts, each with any number of devices. The attacker
+   holds every account's identity key throughout, as a removed device does,
+   so what the account's signature adds is left out: a reader is only ever
+   handed statements the account key could have signed. It also holds the
+   signing keys of any number of devices since removed, and of any number
+   still in an account (`Hostile`).
+
+   A device in an account verifies someone in person (../pairing) and signs
+   their keys, with a salt it draws or, for someone the account knows, the
+   one they have. It signs the place of the document it makes with them too.
+   Another device counts either only on the signature of a device it reads as
+   in the account, and a Person only under the id their keys give.
+
+   Which devices are in the account is the reader's own fleet read, which
+   ../removal covers.
+
+   The account removes a Person by a record in its fleet document, which
+   ends the word of the device that verified them. It moves to a new document
+   any number of times, and the device's old word can turn up in each, so
+   each is followed by what it holds about one device and one Person: the
+   record of their removal, or none (`noEnd`), and beside it, for the queries only,
+   whether they have been removed. A move after which the device isn't in the
+   account needs no record, as its word doesn't count there. A reader is
+   taken to have the record where its document holds one. *)
+
+(* recovery key, device: in the account, and its signing key. *)
+table inAccount(spkey, spkey).
+table signsAs(spkey, spkey, sigkey).
+(* recovery key, device, the Person's id, the end the document holds, and
+   whether they have been removed. *)
+table documentSays(spkey, spkey, bitstring, bitstring, bool).
+
+(* device. *)
+event Hostile(spkey).
+(* recovery key, device, the Person's keys. *)
+event Verified(spkey, spkey, bitstring).
+(* recovery key, device, the Person's id, the keys. *)
+event Counted(spkey, spkey, bitstring, bitstring).
+(* recovery key, device, the Person's id: counted after their removal. *)
+event CountedOnceRemoved(spkey, spkey, bitstring).
+(* recovery key, device, the Person's id, the document's place; both. *)
+event Placed(spkey, spkey, bitstring, bitstring).
+event TookPlace(spkey, spkey, bitstring, bitstring).
+
+let AccountWithDevices =
+  new rk: sigkey;
+  let me = spk(rk) in
+  out(net, me);
+  ( (!(new dk: sigkey; out(net, spk(dk));
+       insert inAccount(me, spk(dk)); insert signsAs(me, spk(dk), dk)))
+  | (!(new dk: sigkey; event Hostile(spk(dk)); out(net, dk);
+       insert inAccount(me, spk(dk))))
+  | (!(new dk: sigkey; out(net, dk))) ).
+
+(* Whoever is verified is the attacker's choice, another's keys included, and
+   so is a salt it already has. *)
+let VerifyPerson =
+  get signsAs(me, d, dk) in
+  in(net, (keys: bitstring, known: bitstring, again: bool));
+  new drawn: bitstring;
+  let salt = if again then known else drawn in
+  event Verified(me, d, keys);
+  let word = verifiedWord(me, salt, keys) in
+  out(net, (word, sign(dk, word))).
+
+let PlaceFriendship =
+  get signsAs(me, d, dk) in
+  in(net, person: bitstring);
+  new place: bitstring;
+  event Placed(me, d, person, place);
+  let word = linkedWord(me, person, place) in
+  out(net, (word, sign(dk, word))).
+
+let FirstDocument =
+  get inAccount(me, d) in
+  in(net, id: bitstring);
+  insert documentSays(me, d, id, noEnd, false).
+
+let RemovePerson =
+  get documentSays(me, d, id, end, removed) in
+  insert documentSays(me, d, id, personRemoved, true).
+
+(* The device is in the account after it. *)
+let MoveOn =
+  get documentSays(me, d, id, end, removed) in
+  insert documentSays(me, d, id, endCarried(end), removed).
+
+let CountPerson =
+  get documentSays(me, d, id, end, removed) in
+  in(net, (word: bitstring, sig: bitstring));
+  if end = noEnd then
+  let verifiedWord(=me, salt, keys) = word in
+  if verifierSigned(d, word, sig) then
+  if idOfKeys(id, salt, keys) then
+  event Counted(me, d, id, keys);
+  if removed then
+  event CountedOnceRemoved(me, d, id).
+
+let TakePlace =
+  get inAccount(me, d) in
+  in(net, (word: bitstring, sig: bitstring));
+  let linkedWord(=me, person, place) = word in
+  if verifierSigned(d, word, sig) then
+  event TookPlace(me, d, person, place).
+
+let PeopleWorld =
+  ( (!AccountWithDevices) | (!VerifyPerson) | (!PlaceFriendship)
+  | (!FirstDocument) | (!RemovePerson) | (!MoveOn)
+  | (!CountPerson) | (!TakePlace) ).
+
 (* ─── the worlds ──────────────────────────────────────────────────────────
 
    Every model runs exactly one of these beside its world (run.sh checks),
