@@ -249,6 +249,19 @@ impl BackupKey {
     pub fn vouches_for(&self, account: Arc<PairingAccountKeys>) -> bool {
         self.inner.vouches_for(&account.inner)
     }
+
+    /// Whether the recovery code signed the last replacement of the
+    /// account's keys (Lost or Stolen, run with the code), as `account` has
+    /// them now. Offer to put a vault that replacement left out back
+    /// ([`crate::SyncService::put_back_vault`]) only then. Otherwise a lost
+    /// device could have run it, and chosen which devices are in the account:
+    /// say it wasn't confirmed with the code, and suggest running Lost or
+    /// Stolen with it. `false` too where this key can't tell: it is out of
+    /// step with the account, or was set up again since.
+    #[must_use]
+    pub fn replaced_by_code(&self, account: Arc<PairingAccountKeys>) -> bool {
+        self.inner.replaced_by_code(&account.inner)
+    }
 }
 
 #[uniffi::export]
@@ -542,6 +555,11 @@ impl FleetSuccession {
     /// vouches for the new keys once they are taken up. Carrying it again is
     /// harmless. `None`: the account's keys weren't replaced from this
     /// document.
+    ///
+    /// Under the sync service, carry it before naming the move
+    /// ([`crate::SyncService::set_account`]), after which its reads are of the
+    /// new document and show no replacement. The device that ran the
+    /// replacement names the move once the service's read shows it.
     ///
     /// # Errors
     /// [`BackupFfiError::InvalidKeyLength`];

@@ -436,6 +436,11 @@ fn the_chain_carries_the_writer_through_replacements() {
     assert!(record.vouches_for(&after));
     assert!(!record.vouches_for(&a.keys));
     assert!(!a.record.vouches_for(&after));
+    assert!(record.replaced_by_code(&after));
+    // Not of the keys it left, nor by a record that never went past them.
+    assert!(!record.replaced_by_code(&a.keys));
+    assert!(!a.record.replaced_by_code(&a.keys));
+    assert!(!a.record.replaced_by_code(&after));
     let file = seal(
         &writer(&after, &record),
         Some(&fleet_account()),
@@ -476,6 +481,19 @@ fn the_chain_carries_the_writer_through_replacements() {
     .expect("seals");
     let unvouched = open(&file, &a.recovery).expect("opens");
     assert!(!unvouched.vouched_by_code());
+    assert!(!unvouched_record.replaced_by_code(&thief));
+    // The code replacing those keys in turn settles it; a device's own keys
+    // replacing the code's undoes it.
+    let (settled, by_code) = replace(&thief, code_signs(&a.recovery, FIRST_CODE_GENERATION));
+    let settled_record = unvouched_record
+        .with_replacement(&by_code, &recovery)
+        .expect("extends");
+    assert!(settled_record.replaced_by_code(&settled));
+    let (again, by_key) = replace(&settled, ReplacementSigner::AccountKey(&settled));
+    let undone = settled_record
+        .with_replacement(&by_key, &recovery)
+        .expect("extends");
+    assert!(!undone.replaced_by_code(&again));
     assert_eq!(unvouched.chain.generation, 0);
     assert_eq!(
         choose(&[unvouched.standing(), genuine.standing()]),

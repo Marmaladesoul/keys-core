@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use keys_account::DeviceCode;
 use keys_account::fleet::{
-    self, FleetRead, FleetVault, KeyfileKeyRefused, MovedFrom, VaultRekeyRefused, plan_vault_rekey,
+    self, FleetRead, FleetVault, KeyfileKeyRefused, MovedFrom, VaultRekeyRefused,
+    plan_vault_put_back, plan_vault_rekey,
 };
 use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, VaultFactors};
 use tokio::sync::oneshot;
@@ -16,7 +17,9 @@ use super::indexing::put_all;
 use super::{Actor, Input, answer, doc_ticket};
 use crate::ids::{DocId, VaultId};
 use crate::keyfile::HeldFactors;
-use crate::rekey::{MoveWord, OfferedMove, RekeyRefused, RekeyVault, RekeyVaultError};
+use crate::rekey::{
+    MoveWord, OfferedMove, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVaultIs,
+};
 use crate::service::VerbError;
 use crate::succession::RemovalSet;
 use crate::transport::{Transport, TransportBinder, WriteAccess};
@@ -53,8 +56,8 @@ impl<B: TransportBinder> Actor<B> {
         let timeout = self.config.tunables.transport_call_timeout;
         tokio::spawn(async move {
             let made = async {
-                // Indexed, so its keyfile is the one sealed for it: one that
-                // opens without one has changed.
+                // The account has, or had, it indexed, so its keyfile is the
+                // one sealed for it: one that opens without one has changed.
                 let from_factors = keys
                     .factors(&request.vault)
                     .await?
@@ -110,30 +113,33 @@ impl<B: TransportBinder> Actor<B> {
             let me = self
                 .enrolment_in(&read)
                 .ok_or(VaultRekeyRefused::NotCurrent)?;
-            let vault_id = self
-                .named_fleet_vault_on(&read, &request.vault, now_on)
-                .ok_or(VaultRekeyRefused::NotIndexedHere)?;
+            let named = match request.vault_is {
+                RekeyedVaultIs::Indexed => self.named_fleet_vault_on(&read, &request.vault, now_on),
+                RekeyedVaultIs::LeftOut => self.wanted_fleet_vault(&request.vault),
+            };
+            let vault_id = named.ok_or(VaultRekeyRefused::NotIndexedHere)?;
             // The random source failing is also what fails a seal.
             let factors = VaultFactors::mint().map_err(|_| VerbError::Unsealable)?;
-            let records = plan_vault_rekey(
-                &read.view,
-                &request.account,
-                &me,
-                &request.vault_key,
-                &fleet::RekeyedVault {
-                    vault_id,
-                    doc_id: made.doc.0,
-                    ticket: made.ticket.as_bytes(),
-                    factors: &factors,
-                    password: &made.from_factors.password,
-                    members: request.members.clone(),
-                    from: MovedFrom {
-                        access: &made.from,
-                        keyfile_key: &made.from_factors.keyfile_key,
-                    },
+            let vault = fleet::RekeyedVault {
+                vault_id,
+                doc_id: made.doc.0,
+                ticket: made.ticket.as_bytes(),
+                factors: &factors,
+                password: &made.from_factors.password,
+                members: request.members.clone(),
+                from: MovedFrom {
+                    access: &made.from,
+                    keyfile_key: &made.from_factors.keyfile_key,
                 },
-                |ticket| transport.write_access(ticket),
-            )?;
+            };
+            let access = |ticket: &[u8]| transport.write_access(ticket);
+            let (view, account) = (&read.view, &request.account);
+            let records = match request.vault_is {
+                RekeyedVaultIs::Indexed => {
+                    plan_vault_rekey(view, account, &me, &request.vault_key, &vault, access)
+                }
+                RekeyedVaultIs::LeftOut => plan_vault_put_back(view, account, &me, &vault, access),
+            }?;
             Ok::<_, RekeyVaultError>((transport, self.seal_all(&records)?))
         })();
         let timeout = self.config.tunables.transport_call_timeout;

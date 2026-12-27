@@ -58,7 +58,10 @@
 //! `--rekey-vault` re-keys the vault on its own (the core's `rekey_vault`)
 //! for every device the fleet lists but those `--leave-out` names, and this
 //! device takes that up as any member does; with the vault locked it doesn't
-//! yet, as a client killed right after the re-key. `--unjoined` acts as a
+//! yet, as a client killed right after the re-key. `--put-back` does the same
+//! for a vault the account doesn't index (the core's `put_back_vault`), as a
+//! client's "Sync it again?" does, where the recovery code signed the
+//! account's last replacement. `--unjoined` acts as a
 //! client killed after a re-key changed its copy to the new keyfile and
 //! before it joined the new document: the run ends there. A re-key the core
 //! refuses for want of a proof is offered (`rekey_offer`: `serve: re-key
@@ -308,7 +311,7 @@ pub struct Serve {
     pub remove_device: Option<RemoveDevice>,
     /// Run Lost or Stolen, once the fleet lists the devices to keep.
     pub lost_or_stolen: Option<sync_succession::LostOrStolenArgs>,
-    /// Re-key the indexed vault on its own, once the fleet lists the
+    /// Re-key the vault on its own, or put it back, once the fleet lists the
     /// devices to leave out.
     pub rekey_vault: Option<sync_succession::RekeyVaultArgs>,
     /// End the run once a re-key changed the vault to the new keyfile,

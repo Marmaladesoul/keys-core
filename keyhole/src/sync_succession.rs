@@ -150,14 +150,17 @@ pub async fn remove_device(
     }
 }
 
-/// What `--rekey-vault` was asked.
+/// What `--rekey-vault` or `--put-back` was asked.
 pub struct RekeyVaultArgs {
     /// The devices to leave out: each its directory, or a file holding its
     /// id.
     pub leave_out: Vec<PathBuf>,
+    /// Whether to put back a vault the account doesn't index.
+    pub put_back: bool,
 }
 
-/// Re-keys the vault `vault_id` on its own, once the service's read lists
+/// Re-keys the vault `vault_id` on its own, or puts it back,
+/// once the service's read lists
 /// this device and every device to leave out, asking again while the fleet
 /// hasn't been read enough. Its members are every other device listed. Any
 /// other refusal ends the run.
@@ -174,19 +177,27 @@ pub async fn rekey_vault(
     wait_until_listed(service, &listed, deadline).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+    if args.put_back
+        && !crate::backup::stored(dir)?
+            .is_some_and(|key| key.replaced_by_code(Arc::clone(&account)))
+    {
+        println!("serve: the account's replacement wasn't confirmed with the recovery code");
+        return Ok(());
+    }
     let members = listed_but(service, &left_out);
     loop {
-        match service
-            .rekey_vault(
-                vault_id.to_owned(),
-                Arc::clone(&account),
-                members.clone(),
-                Arc::clone(&my_key),
-            )
-            .await
-        {
+        let (vault, account) = (vault_id.to_owned(), Arc::clone(&account));
+        let (chosen, my_key) = (members.clone(), Arc::clone(&my_key));
+        let (done, asked) = if args.put_back {
+            let asked = service.put_back_vault(vault, account, chosen, my_key).await;
+            ("put back", asked)
+        } else {
+            let asked = service.rekey_vault(vault, account, chosen, my_key).await;
+            ("re-keyed", asked)
+        };
+        match asked {
             Ok(()) => {
-                println!("serve: re-keyed the vault members={}", members.len());
+                println!("serve: {done} the vault members={}", members.len());
                 return Ok(());
             }
             Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {

@@ -632,6 +632,91 @@ fn a_re_key_that_would_leave_the_vault_wrong_is_refused() {
     );
 }
 
+/// A vault the account doesn't index goes back into it at its first epoch,
+/// under the id it had, proven from the document it was on: a device that
+/// still holds it there under the same keyfile can check the move, one the
+/// user didn't choose is sealed nothing, and once it is in, nobody puts it
+/// back again.
+#[test]
+fn a_vault_left_out_is_put_back_from_the_document_it_was_on() {
+    const LEFT_OUT: VaultId = [0x5c; 16];
+    let w = World::new();
+    let mut entries = w.before();
+    let plan = |entries: &[FleetEntry], vault_id, doc: [u8; 32], key, members: &[&Device]| {
+        plan_vault_put_back(
+            &w.read_old(entries).view,
+            &w.account,
+            &w.alice.enrolment,
+            &RekeyedVault {
+                vault_id,
+                doc_id: doc,
+                ticket: &doc,
+                factors: &factors(&key),
+                password: PASSWORD,
+                members: members.iter().map(|member| member.id()).collect(),
+                from: MovedFrom {
+                    access: &access(&doc_at(4)),
+                    keyfile_key: &key_at(4),
+                },
+            },
+            ticket_document,
+        )
+    };
+    let both = [&w.alice, &w.bob];
+    for (doc, key, members, refused) in [
+        (
+            doc_at(4),
+            key_at(5),
+            &both[..],
+            VaultRekeyRefused::NotANewDocument,
+        ),
+        (
+            doc_at(5),
+            key_at(4),
+            &both[..],
+            VaultRekeyRefused::SameKeyfile,
+        ),
+        (
+            doc_at(5),
+            key_at(5),
+            &both[1..],
+            VaultRekeyRefused::LeavesItselfOut,
+        ),
+    ] {
+        assert_eq!(plan(&entries, LEFT_OUT, doc, key, members), Err(refused));
+    }
+    // One the account indexes is re-keyed instead.
+    assert_eq!(
+        plan(&entries, SHARED, doc_at(5), key_at(5), &both),
+        Err(VaultRekeyRefused::AlreadyIndexed)
+    );
+
+    let planned = plan(&entries, LEFT_OUT, doc_at(5), key_at(5), &both).expect("plans");
+    entries.extend(planned.iter().map(|record| w.old(&w.alice, record)));
+    let view = w.read_old(&entries).view;
+    let vault = view
+        .vaults
+        .iter()
+        .find(|vault| vault.vault_id == LEFT_OUT)
+        .expect("indexed");
+    assert_eq!((vault.epoch, vault.doc_id), (FIRST_VAULT_EPOCH, doc_at(5)));
+    let opens = |device: &Device| {
+        vault
+            .open_keyfile_key(&view.devices, &device.id(), device.keys.vault_key())
+            .map(|key| *key)
+            .ok()
+    };
+    assert_eq!(opens(&w.alice), Some(key_at(5)));
+    assert_eq!(opens(&w.bob), Some(key_at(5)));
+    assert_eq!(opens(&w.carol), None);
+    assert!(vault.move_proven_from(&access(&doc_at(4)), &key_at(4)));
+    assert!(!vault.move_proven_from(&access(&doc_at(4)), &key_at(3)));
+    assert_eq!(
+        plan(&entries, LEFT_OUT, doc_at(6), key_at(6), &both),
+        Err(VaultRekeyRefused::AlreadyIndexed)
+    );
+}
+
 /// A removal that leaves the vault as it is moves the fleet document, and
 /// each device carries its word over: the move keys it sealed itself go with
 /// its seal, so its next re-key still reaches a member that missed the last.

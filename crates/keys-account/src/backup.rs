@@ -408,6 +408,20 @@ impl BackupKeyRecord {
             .is_ok_and(|chain| chain.writer == account.identity_public_key())
     }
 
+    /// Whether the recovery key signed the last replacement that led to
+    /// `account`'s keys, so whoever ran it had the code and chose which
+    /// devices stay. `false` where a device's own keys signed it, which a lost
+    /// one could have, and where this record can't tell: it doesn't vouch for
+    /// `account`, or was set up since.
+    #[must_use]
+    pub fn replaced_by_code(&self, account: &AccountKeys) -> bool {
+        self.vouches_for(account)
+            && self
+                .chain
+                .last()
+                .is_some_and(|link| link.generation().is_some())
+    }
+
     /// This record carried past `replacement` of the account's keys: the
     /// record itself if its chain already holds it (by what its authority
     /// signed, not its signature's bytes, which a hedged signer makes anew

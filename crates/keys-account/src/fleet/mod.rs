@@ -81,7 +81,7 @@ pub use record::{
     MAX_MOVE_PROOFS, MovedFrom, RecordError, RekeyProof, Setting, Tombstone, VaultEpoch, VaultId,
     VaultLook,
 };
-pub use rekey::{VaultRekeyRefused, plan_vault_rekey};
+pub use rekey::{VaultRekeyRefused, plan_vault_put_back, plan_vault_rekey};
 pub use removal::{
     NewFleet, NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover,
     carry_over, plan_removal,
