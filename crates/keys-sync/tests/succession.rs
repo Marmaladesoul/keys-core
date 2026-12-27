@@ -2100,8 +2100,8 @@ async fn a_follower_of_a_recovery_signed_replacement_isnt_held_by_a_device_enrol
     let new_account = replaced(&fleet);
     let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
     // With the old identity key it enrols another device in the old
-    // document, which nothing tombstones, and writes under that device's
-    // author what nobody serves.
+    // document, which the replacement doesn't name, and writes under that
+    // device's author what nobody serves.
     let extra = fleet.account.device();
     c.service
         .write_fleet(FleetRecord::Enrolment(extra.enrolment.clone()))
@@ -2111,15 +2111,12 @@ async fn a_follower_of_a_recovery_signed_replacement_isnt_held_by_a_device_enrol
     net.write(fleet.doc, extra.author, &[7; 32], vec![1, 2, 3]);
     b.faults().hang_list_all.store(false, Ordering::SeqCst);
     until(
-        "b to read the replacement with the extra device current",
+        "b to read the replacement with the extra device removed",
         || {
-            b.service.account_status().read.is_some_and(|r| {
-                r.view.replacing.is_some()
-                    && r.view
-                        .devices
-                        .iter()
-                        .any(|d| d.enrolment.device_id() == extra.fleet_id())
-            })
+            b.service
+                .account_status()
+                .read
+                .is_some_and(|r| r.view.replacing.is_some() && r.view.is_removed(&extra.fleet_id()))
         },
     )
     .await;
