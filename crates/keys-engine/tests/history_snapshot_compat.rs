@@ -87,7 +87,7 @@ fn fresh_kdbx() -> Kdbx<Unlocked> {
 }
 
 fn open_engine(path: &std::path::Path) -> Engine {
-    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine")
+    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine")
 }
 
 fn open_raw(path: &std::path::Path) -> rusqlite::Connection {

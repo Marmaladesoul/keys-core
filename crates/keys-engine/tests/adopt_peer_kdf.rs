@@ -126,7 +126,6 @@ fn fixture() -> Fixture {
         &dir.path().join("keys.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open engine");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
@@ -301,7 +300,6 @@ fn an_adoption_refuses_a_kdf_the_vault_files_format_cannot_carry() {
         &dir.path().join("keys.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open engine");
     let local = unlock(&vault);

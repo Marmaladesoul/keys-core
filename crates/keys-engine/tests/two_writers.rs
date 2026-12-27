@@ -121,8 +121,7 @@ fn seed_kdbx_and_engine(path: &std::path::Path) -> (Engine, Uuid) {
     let id = kdbx
         .add_entry(root, NewEntry::new("seed"))
         .expect("seed entry");
-    let mut engine =
-        Engine::open(path, &FixedKey(DB_KEY_BYTES), protector, None).expect("open engine");
+    let mut engine = Engine::open(path, &FixedKey(DB_KEY_BYTES), protector).expect("open engine");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     (engine, id.0)
 }
@@ -326,7 +325,7 @@ fn concurrent_opens_of_an_existing_mirror_all_succeed() {
             std::thread::spawn(move || {
                 let protector: Arc<dyn FieldProtector> =
                     Arc::new(FixedProtector(SESSION_KEY_BYTES));
-                Engine::open(&p, &FixedKey(DB_KEY_BYTES), protector, None).map(|_| ())
+                Engine::open(&p, &FixedKey(DB_KEY_BYTES), protector).map(|_| ())
             })
         })
         .collect();

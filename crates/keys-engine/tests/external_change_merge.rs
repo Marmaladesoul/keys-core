@@ -1,9 +1,8 @@
 //! Integration tests for the external-change reconcile path.
 //!
 //! Covers [`Engine::reconcile_with_disk_park_conflicts`] end to end:
-//! one-sided auto-merge, genuine-conflict hold (owner rows), the
-//! `needs_write_back` loop-safety contract on both ends, and a full
-//! file-watcher round-trip.
+//! one-sided auto-merge, genuine-conflict hold (owner rows), and the
+//! `needs_write_back` loop-safety contract on both ends.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +13,7 @@ use keepass_core::model::NewEntry;
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
     ChangeEvent, DataChangeObserver, DbKey, Engine, KeyProvider, KeyProviderError,
-    NotifyFileWatcher, ParkConflictsResult,
+    ParkConflictsResult,
 };
 use secrecy::{ExposeSecret, SecretString};
 
@@ -80,15 +79,6 @@ impl DataChangeObserver for CaptureObserver {
     }
 }
 
-#[derive(Debug)]
-struct ChannelTrigger(Mutex<std::sync::mpsc::Sender<()>>);
-
-impl keys_engine::ReconcileTrigger for ChannelTrigger {
-    fn trigger(&self) {
-        let _ = self.0.lock().unwrap().send(());
-    }
-}
-
 /// Spin up an engine + KDBX file on disk seeded with one entry under
 /// the root group, so reconcile has something to merge against.
 struct Fixture {
@@ -106,7 +96,7 @@ fn fixture() -> Fixture {
     kdbx.add_entry(root, NewEntry::new("seed"))
         .expect("seed entry");
     let mut engine =
-        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine");
+        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     // Save, then re-open the saved file and re-ingest so SQLite
     // timestamps match the on-disk (second-precision) timestamps.
@@ -339,79 +329,32 @@ fn park_two_sided_merge_needs_write_back() {
     }
 }
 
+/// A merge that takes something in from the file tells the observer.
 #[test]
-fn reconcile_round_trip_with_file_watcher() {
-    // End-to-end: real NotifyFileWatcher fires when the disk file is
-    // mutated externally; the watcher's reconcile-trigger drives a
-    // call into `reconcile_with_disk_park_conflicts`; the observer
-    // captures the resulting `ExternalChangeMerged` event.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("keys.db");
-    let kdbx_path = dir.path().join("vault.kdbx");
-
-    let mut kdbx = fresh_kdbx();
-    let root = kdbx.vault().root.id;
-    kdbx.add_entry(root, NewEntry::new("seed")).expect("seed");
-
-    let watcher: Arc<dyn keys_engine::FileWatcher> =
-        Arc::new(NotifyFileWatcher::new(kdbx_path.clone()).expect("watcher"));
-
-    let mut engine = Engine::open(
-        &db_path,
-        &FixedKey(DB_KEY_BYTES),
-        protector(),
-        Some(Arc::clone(&watcher)),
-    )
-    .expect("open engine");
-    engine.ingest_from_kdbx(&kdbx).expect("ingest");
-    engine
-        .save_to_kdbx(&kdbx_path, &mut kdbx, None)
-        .expect("initial save");
-
+fn an_outside_change_merged_in_is_announced() {
+    let mut f = fixture();
     let observer = Arc::new(CaptureObserver::default());
-    engine.set_observer(observer.clone());
+    f.engine.set_observer(observer.clone());
 
-    // We can't call `engine.reconcile_with_disk_park_conflicts` directly from a
-    // ReconcileTrigger because the engine is owned outside the
-    // trigger. Use a channel: the trigger pushes a "go" signal, the
-    // test thread drains it and calls reconcile on the engine.
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
-    engine.set_reconcile_trigger(Arc::new(ChannelTrigger(Mutex::new(tx))));
-
-    // External edit: open the kdbx, add an entry, write the bytes.
-    let mut external = reopen_kdbx(&kdbx_path);
-    let ext_root = external.vault().root.id;
+    let mut external = reopen_kdbx(&f.kdbx_path);
+    let root = external.vault().root.id;
     external
-        .add_entry(ext_root, NewEntry::new("ext"))
+        .add_entry(root, NewEntry::new("ext"))
         .expect("ext add");
     let bytes = external.save_to_bytes().expect("save");
-    // Replace, not "rename over" — the watcher will see a Modify event.
-    std::fs::write(&kdbx_path, &bytes).expect("write");
+    std::fs::write(&f.kdbx_path, &bytes).expect("write");
 
-    // Wait for the trigger to fire (give the watcher a generous window).
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut got_signal = false;
-    while std::time::Instant::now() < deadline {
-        if rx.recv_timeout(Duration::from_millis(200)).is_ok() {
-            got_signal = true;
-            break;
-        }
-    }
-    assert!(got_signal, "file watcher trigger did not fire in time");
-
-    // Drain any further triggers before reconciling.
-    while rx.try_recv().is_ok() {}
-
-    let result = engine
-        .reconcile_with_disk_park_conflicts(&kdbx_path, &composite(), chrono::Utc::now())
+    let result = f
+        .engine
+        .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
         .expect("reconcile");
     assert!(
         matches!(result, ParkConflictsResult::Applied { .. }),
-        "expected Applied from watcher-driven reconcile, got {result:?}",
+        "expected Applied, got {result:?}",
     );
-    let events = observer.snapshot();
     assert!(
-        events
+        observer
+            .snapshot()
             .iter()
             .any(|e| matches!(e, ChangeEvent::ExternalChangeMerged { .. })),
         "expected ExternalChangeMerged event",

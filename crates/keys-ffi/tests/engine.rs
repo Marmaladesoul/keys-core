@@ -11,7 +11,6 @@
 //! - mutation methods accept Records and return UUIDs
 //! - reveal_password returns plaintext as a String
 //! - observer bridge delivers events
-//! - file-watcher bridge round-trips a synthetic event
 //! - error mapping (WrongKey, NotFound, ResolutionMismatch)
 //! - the four async slow ops (ingest, save, reconcile) complete
 //! - Predicate FFI mirror round-trips through the engine
@@ -20,10 +19,9 @@
 use std::sync::{Arc, Mutex};
 
 use keys_ffi::{
-    ChangeEvent, Engine, EngineError, EntrySave, FileWatcherEvent, IconRef, NewEntryFields,
-    NewGroupFields, Page, Predicate, SidecarRebuildReason, VaultDataChangeObserver,
-    VaultDbKeyProvider, VaultDbKeyProviderError, VaultFieldProtector, VaultFileWatcher,
-    VaultFileWatcherObserver, VaultProtectorError,
+    ChangeEvent, Engine, EngineError, EntrySave, IconRef, NewEntryFields, NewGroupFields, Page,
+    Predicate, SidecarRebuildReason, VaultDataChangeObserver, VaultDbKeyProvider,
+    VaultDbKeyProviderError, VaultFieldProtector, VaultProtectorError,
 };
 
 const DB_KEY: [u8; 32] = [0x42; 32];
@@ -112,7 +110,6 @@ fn open_fresh_engine(db_path: &std::path::Path) -> Arc<Engine> {
         db_path.to_string_lossy().into_owned(),
         Arc::new(FixedDbKey),
         Arc::new(FixedProtector),
-        None,
     )
     .expect("open engine")
 }
@@ -225,7 +222,6 @@ fn engine_open_surfaces_db_key_provider_failure() {
         db_path.to_string_lossy().into_owned(),
         Arc::new(FailingDbKey),
         Arc::new(FixedProtector),
-        None,
     )
     .expect_err("open must surface the provider failure, not panic");
     match err {
@@ -261,7 +257,6 @@ async fn engine_ingest_surfaces_field_protector_failure() {
         db_path.to_string_lossy().into_owned(),
         Arc::new(FixedDbKey),
         Arc::new(FailingProtector),
-        None,
     )
     .expect("open engine");
     let err = engine
@@ -294,7 +289,6 @@ fn engine_error_mapping_wrong_key() {
         db_path.to_string_lossy().into_owned(),
         Arc::new(WrongDbKey),
         Arc::new(FixedProtector),
-        None,
     )
     .expect_err("must fail");
     assert!(matches!(err, EngineError::WrongKey), "got {err:?}");
@@ -385,8 +379,7 @@ fn build_unsigned_mirror_owing_a_write(
                 Some(protector.clone()),
             )
             .expect("unlock");
-        let mut engine =
-            keys_engine::Engine::open(db_path, &EngineDbKey, protector, None).expect("open");
+        let mut engine = keys_engine::Engine::open(db_path, &EngineDbKey, protector).expect("open");
         engine.ingest_from_kdbx(&kdbx).expect("ingest");
         engine
             .create_entry(
@@ -735,49 +728,6 @@ fn engine_observer_bridge_receives_events() {
             .iter()
             .any(|e| matches!(e, ChangeEvent::EntriesAdded { .. })),
         "expected EntriesAdded in {events:?}",
-    );
-}
-
-/// Test FileWatcher bridge — install a foreign watcher, drive a
-/// synthetic event through it, and assert it reaches the engine's
-/// internal observer (we observe via VaultState transitions).
-#[derive(Default)]
-struct TestFileWatcher {
-    observer: Mutex<Option<Arc<dyn VaultFileWatcherObserver>>>,
-}
-impl VaultFileWatcher for TestFileWatcher {
-    fn set_observer(&self, observer: Option<Arc<dyn VaultFileWatcherObserver>>) {
-        *self.observer.lock().unwrap() = observer;
-    }
-}
-
-#[test]
-fn engine_file_watcher_bridge_round_trips() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("keys.db");
-    let watcher = Arc::new(TestFileWatcher::default());
-    let engine = Engine::open(
-        db_path.to_string_lossy().into_owned(),
-        Arc::new(FixedDbKey),
-        Arc::new(FixedProtector),
-        Some(watcher.clone() as Arc<dyn VaultFileWatcher>),
-    )
-    .expect("open");
-    // The engine installs its internal observer on open via the
-    // bridge — verify by firing an `Unavailable` event and watching
-    // VaultState transition.
-    let obs = watcher.observer.lock().unwrap().clone();
-    let obs = obs.expect("engine installed observer through bridge");
-    obs.on_event(FileWatcherEvent::Unavailable {
-        reason: "test-disconnect".into(),
-    });
-    let state = engine.state().expect("state");
-    assert!(
-        matches!(
-            state,
-            keys_ffi::VaultState::DisconnectedFileUnreadable { .. }
-        ),
-        "got {state:?}",
     );
 }
 
@@ -1445,7 +1395,6 @@ async fn open_vault_self_healing_rebuilds_a_stale_keyed_sidecar() {
         Arc::new(WrongDbKey),
         Arc::new(FixedProtector),
         None,
-        None,
     )
     .await
     .expect("self-healing open must succeed under a stale key");
@@ -1479,7 +1428,6 @@ async fn open_vault_self_healing_rebuilds_a_stale_keyed_sidecar() {
         None,
         Arc::new(WrongDbKey),
         Arc::new(FixedProtector),
-        None,
         None,
     )
     .await
@@ -1525,7 +1473,6 @@ async fn open_vault_self_healing_rebuilds_a_rotated_session_key_sidecar() {
         Arc::new(FixedDbKey),
         Arc::new(RotatedProtector),
         None,
-        None,
     )
     .await
     .expect("self-healing open must succeed under a rotated session key");
@@ -1565,7 +1512,6 @@ async fn open_vault_self_healing_rebuilds_a_rotated_session_key_sidecar() {
         None,
         Arc::new(FixedDbKey),
         Arc::new(RotatedProtector),
-        None,
         None,
     )
     .await
@@ -1614,7 +1560,6 @@ async fn open_vault_self_healing_preserves_the_sidecar_when_the_protector_is_una
         Arc::new(FixedDbKey),
         Arc::new(FailingProtector),
         None,
-        None,
     )
     .await
     .expect_err("an unavailable protector must fail the open, not heal it");
@@ -1640,7 +1585,6 @@ async fn open_vault_self_healing_preserves_the_sidecar_when_the_protector_is_una
         None,
         Arc::new(FixedDbKey),
         Arc::new(FixedProtector),
-        None,
         None,
     )
     .await
@@ -1695,7 +1639,6 @@ async fn open_vault_self_healing_wrong_password_fails_closed() {
         Arc::new(WrongDbKey),
         Arc::new(FixedProtector),
         None,
-        None,
     )
     .await
     .expect_err("stale key + wrong password must fail closed, not open");
@@ -1733,7 +1676,6 @@ async fn rebuild_vault_local_data_rebuilds_without_deleting_the_key() {
             deleted: deleted.clone(),
         }),
         Arc::new(FixedProtector),
-        None,
         None,
     )
     .await

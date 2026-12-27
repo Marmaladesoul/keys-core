@@ -93,7 +93,7 @@ fn engine_with_empty_vault() -> (Engine, Uuid, tempfile::TempDir) {
     let kdbx = fresh_kdbx();
     let root_uuid = kdbx.vault().root.id.0;
     let mut engine =
-        Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("engine open");
+        Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("engine open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     (engine, root_uuid, dir)
 }
@@ -550,7 +550,6 @@ fn resaving_identical_state_is_a_no_op() {
         &dir.path().join("engine.sqlite"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
         Arc::new(SteppingClock::default()),
         Arc::new(RandomUuids),
     )
@@ -619,7 +618,7 @@ fn save_entry_state_round_trips_through_kdbx() {
 
     let kdbx = fresh_kdbx();
     let root = kdbx.vault().root.id.0;
-    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let entry = engine

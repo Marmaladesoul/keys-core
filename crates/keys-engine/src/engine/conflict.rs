@@ -11,12 +11,9 @@
 //! side of the conflict on demand.
 //! `apply_conflict_resolution` consumes the stashed
 //! [`PendingConflictContext`] and re-ingests the merged vault.
-//! `consume_self_write_signature` lives here because the file-watcher's
-//! "is this our own write?" check is what drives conflict detection.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use keepass_core::protector::FieldProtector;
 use secrecy::SecretString;
@@ -25,7 +22,6 @@ use uuid::Uuid;
 use crate::error::EngineError;
 use crate::events::{ConflictPayload, EntryParentGroups};
 use crate::reconcile::{Owner, PeerOwner};
-use crate::save::SelfWriteSignature;
 
 use super::Engine;
 use crate::util::tree::find_entry_parent_group;
@@ -61,7 +57,7 @@ impl Engine {
     /// # Panics
     ///
     /// Panics if the engine's internal stash `Mutex` is poisoned —
-    /// see [`Self::last_self_write`] for the same caveat. Not
+    /// i.e. another thread panicked while holding it. Not
     /// expected in practice.
     #[must_use]
     pub fn pending_conflict(&self, id: i64) -> Option<ConflictPayload> {
@@ -92,7 +88,7 @@ impl Engine {
     /// # Panics
     ///
     /// Panics if the engine's internal stash `Mutex` is poisoned —
-    /// see [`Self::last_self_write`] for the same caveat. Not
+    /// i.e. another thread panicked while holding it. Not
     /// expected in practice.
     #[must_use]
     pub fn pending_conflict_parent_groups(
@@ -279,7 +275,7 @@ impl Engine {
     /// # Panics
     ///
     /// Panics if the engine's internal stash `Mutex` is poisoned —
-    /// see [`Self::last_self_write`] for the same caveat.
+    /// i.e. another thread panicked while holding it.
     pub fn discard_conflict(&self, id: i64) {
         // Same order `apply_conflict_resolution` consumes them: drop
         // the context, then the peek-side payload mirror. Both are
@@ -326,7 +322,7 @@ impl Engine {
     /// # Panics
     ///
     /// Panics if the engine's internal stash `Mutex` is poisoned —
-    /// see [`Self::last_self_write`] for the same caveat.
+    /// i.e. another thread panicked while holding it.
     pub fn reveal_conflict_local_field(
         &self,
         conflict_id: i64,
@@ -622,58 +618,5 @@ impl Engine {
     /// Returns [`EngineError`] if the underlying `SQLite` query fails.
     pub fn parked_conflict_uuids_from_rows(&self) -> Result<Vec<Uuid>, EngineError> {
         crate::conflict_rows::parked_conflict_uuids(&self.conn)
-    }
-
-    /// One-shot: did `(observed_mtime, observed_size)` come from our own
-    /// most recent [`Engine::save_to_kdbx`]?
-    ///
-    /// Returns `true` and clears the stored signature if it matches
-    /// exactly. Returns `false` (and leaves state unchanged) if there's
-    /// no signature stored, or if either component diverges.
-    ///
-    /// Intended for the Phase 4 file-watcher integration: when the
-    /// watcher fires on a change to the KDBX path, it stats the file
-    /// and asks "was that me?". If yes, the spurious external-change
-    /// notification is suppressed. If no, the watcher proceeds with
-    /// the merge / reload flow.
-    ///
-    /// Equality on [`SystemTime`] is exact (no fuzzy comparison). The
-    /// signature is captured immediately post-rename via
-    /// [`std::fs::Metadata::modified`]; a watcher that stats with the
-    /// same call should observe bit-identical timestamps. Any precision
-    /// mismatch (e.g. watcher truncates to seconds while engine keeps
-    /// nanoseconds) is a bug we want to surface, not paper over with a
-    /// tolerance window.
-    ///
-    /// Unlike the Swift counterpart (`consumePendingSelfWriteSignature`
-    /// on `DatabaseDocument`), this method takes the pre-observed
-    /// `(mtime, size)` directly rather than re-statting the file — the
-    /// caller already has the stat result from its watcher event, so we
-    /// avoid a redundant syscall and the API stays IO-free. Also note
-    /// no 5-second TTL: the Swift version clears the signature on a
-    /// timer to bound the race window; the Rust side leaves TTL
-    /// (if needed) to the caller, since the engine has no async
-    /// runtime to schedule the clear on.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the engine's internal shared-state `Mutex` is poisoned
-    /// — see [`Engine::last_self_write`] for the same caveat.
-    pub fn consume_self_write_signature(
-        &mut self,
-        observed_mtime: SystemTime,
-        observed_size: u64,
-    ) -> bool {
-        let expected = SelfWriteSignature {
-            mtime: observed_mtime,
-            size: observed_size,
-        };
-        let mut guard = self.shared.lock().unwrap();
-        if guard.last_self_write == Some(expected) {
-            guard.last_self_write = None;
-            true
-        } else {
-            false
-        }
     }
 }

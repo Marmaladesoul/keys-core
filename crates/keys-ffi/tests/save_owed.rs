@@ -77,7 +77,6 @@ async fn open_vault(dir: &TempDir) -> (Arc<Engine>, Arc<RestlessFile>, String) {
         dir.path().join("keys.db").to_string_lossy().into_owned(),
         Arc::new(FixedDbKey),
         file.clone(),
-        None,
     )
     .expect("open the engine");
     engine
@@ -164,7 +163,6 @@ async fn a_mirror_another_process_keeps_writing_is_merged_once_it_pauses() {
         dir.path().join("keys.db").to_string_lossy().into_owned(),
         Arc::new(FixedDbKey),
         mirror.clone(),
-        None,
     )
     .expect("open the engine again");
     let changed = edited(&path, |kdbx| {

@@ -92,7 +92,7 @@ fn raw_open(path: &Path) -> Connection {
 }
 
 fn open_engine(path: &Path) -> Engine {
-    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("engine open")
+    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector()).expect("engine open")
 }
 
 #[derive(Default, Debug)]

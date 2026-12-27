@@ -56,7 +56,7 @@ fn fresh_kdbx() -> Kdbx<Unlocked> {
 }
 
 fn open_engine(path: &std::path::Path) -> Engine {
-    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine")
+    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine")
 }
 
 /// Attempt to unlock the file at `path` under `password`. Returns the
@@ -175,29 +175,24 @@ fn rekey_preserves_contents() {
 }
 
 #[test]
-fn rekey_records_self_write_signature() {
+fn rekey_records_the_file_it_wrote() {
     let (dir, kdbx_path, _entry) = seed_vault();
     let db_path = dir.path().join("keys.db");
 
-    // A freshly reopened engine hasn't written anything yet on this
-    // handle, so its self-write signature starts empty.
     let mut engine = open_engine(&db_path);
-    assert!(
-        engine.last_self_write().is_none(),
-        "freshly reopened engine: no self-write yet",
-    );
-
     let mut kdbx = try_open(&kdbx_path, OLD_PW).expect("old key opens");
     let new_key = CompositeKey::from_password(NEW_PW);
     engine
         .rekey_to_kdbx(&kdbx_path, &mut kdbx, &new_key, None)
         .expect("rekey_to_kdbx");
 
-    let sig = engine
-        .last_self_write()
-        .expect("rekey records a self-write signature like any save");
-    let actual_size = std::fs::metadata(&kdbx_path).expect("stat").len();
-    assert_eq!(sig.size, actual_size, "signature size matches file size");
+    let recorded = engine.kdbx_state_signature().expect("read");
+    let on_disk = keys_engine::KdbxStateSignature::from_path(&kdbx_path).expect("stat");
+    assert_eq!(
+        recorded,
+        Some(on_disk),
+        "a re-key records the file like any save"
+    );
 }
 
 #[test]

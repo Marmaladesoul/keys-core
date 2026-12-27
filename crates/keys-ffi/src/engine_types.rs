@@ -333,51 +333,6 @@ impl TryFrom<IconRef> for eng::IconRef {
 }
 
 // ────────────────────────────────────────────────────────────────────────
-// VaultState
-// ────────────────────────────────────────────────────────────────────────
-
-/// Lifecycle/health classification for the engine. Mirrors
-/// [`keys_engine::VaultState`] + [`keys_engine::DisconnectReason`] flattened
-/// into one wire-friendly enum.
-#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
-pub enum VaultState {
-    Active,
-    DisconnectedFileMissing,
-    DisconnectedFileUnreadable { reason: String },
-    DisconnectedNetworkUnavailable,
-    DisconnectedOther { reason: String },
-    Error,
-}
-
-impl From<eng::VaultState> for VaultState {
-    fn from(s: eng::VaultState) -> Self {
-        use eng::{DisconnectReason as R, VaultState as S};
-        match s {
-            S::Active => Self::Active,
-            S::Disconnected {
-                reason: R::FileMissing,
-            } => Self::DisconnectedFileMissing,
-            S::Disconnected {
-                reason: R::FileUnreadable(r),
-            } => Self::DisconnectedFileUnreadable { reason: r },
-            S::Disconnected {
-                reason: R::NetworkUnavailable,
-            } => Self::DisconnectedNetworkUnavailable,
-            S::Disconnected {
-                reason: R::Other(r),
-            } => Self::DisconnectedOther { reason: r },
-            // `#[non_exhaustive]` — `Error` plus any future unknown
-            // variant collapses to `Error` (the most conservative
-            // "writes are not safe" signal).
-            other => {
-                let _ = other;
-                Self::Error
-            }
-        }
-    }
-}
-
-// ────────────────────────────────────────────────────────────────────────
 // Records — read shapes
 // ────────────────────────────────────────────────────────────────────────
 

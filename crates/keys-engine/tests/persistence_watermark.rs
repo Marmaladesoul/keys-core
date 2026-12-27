@@ -57,7 +57,7 @@ fn fresh_kdbx() -> Kdbx<Unlocked> {
 }
 
 fn open_engine(path: &Path) -> Engine {
-    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine")
+    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine")
 }
 
 fn new_entry_fields(title: &str) -> NewEntryFields {

@@ -49,7 +49,7 @@ fn fresh_kdbx() -> Kdbx<Unlocked> {
 }
 
 fn open_engine(path: &std::path::Path) -> Engine {
-    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine")
+    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine")
 }
 
 /// Reopen a KDBX file from disk under the standard composite key +
@@ -157,16 +157,26 @@ fn save_records_signature() {
     let mut engine = open_engine(&db_path);
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
-    assert!(engine.last_self_write().is_none(), "fresh engine: no sig");
+    assert_eq!(
+        engine.kdbx_state_signature().expect("read"),
+        None,
+        "fresh engine: no sig"
+    );
 
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
         .expect("save_to_kdbx");
 
-    let sig = engine.last_self_write().expect("signature recorded");
+    let sig = engine
+        .kdbx_state_signature()
+        .expect("read")
+        .expect("signature recorded");
     let actual_size = std::fs::metadata(&kdbx_path).expect("stat").len();
-    assert_eq!(sig.size, actual_size, "signature size matches file size");
-    assert!(sig.size > 0);
+    assert_eq!(
+        sig.byte_count, actual_size,
+        "signature size matches file size"
+    );
+    assert!(sig.byte_count > 0);
 }
 
 #[test]
@@ -182,7 +192,10 @@ fn save_signature_changes_on_subsequent_save() {
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
         .expect("first save");
-    let first = engine.last_self_write().expect("first sig");
+    let first = engine
+        .kdbx_state_signature()
+        .expect("read")
+        .expect("first sig");
 
     // Sleep a hair so the mtime advances on filesystems with
     // 1-second resolution (HFS+, some ext4 mounts).
@@ -204,7 +217,10 @@ fn save_signature_changes_on_subsequent_save() {
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
         .expect("second save");
-    let second = engine.last_self_write().expect("second sig");
+    let second = engine
+        .kdbx_state_signature()
+        .expect("read")
+        .expect("second sig");
 
     assert_ne!(
         first, second,

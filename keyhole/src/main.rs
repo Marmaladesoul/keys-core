@@ -3479,7 +3479,6 @@ impl Session {
                 db_path,
                 Arc::new(FixedDbKey),
                 Arc::new(FixedProtector),
-                None,
                 ms,
                 seed,
             )
@@ -3488,7 +3487,6 @@ impl Session {
                 db_path,
                 Arc::new(FixedDbKey),
                 Arc::new(FixedProtector),
-                None,
                 ms,
             )
             .map_err(|e| anyhow::anyhow!("engine open: {e:?}"))?,
@@ -3510,7 +3508,6 @@ impl Session {
                     keyfile.clone(),
                     Arc::new(FixedDbKey),
                     Arc::new(FixedProtector),
-                    None, // no file watcher — keyhole drives state explicitly
                     kdf::approved(),
                 )
                 .await
@@ -3705,10 +3702,6 @@ impl Session {
     }
 
     fn inspect(&self) -> Result<()> {
-        let state = self
-            .engine
-            .state()
-            .map_err(|e| anyhow::anyhow!("state: {e:?}"))?;
         let total = self
             .engine
             .entry_count(None)
@@ -3740,7 +3733,6 @@ impl Session {
             .attachment_blob_stats()
             .map_err(|e| anyhow::anyhow!("attachment_blob_stats: {e:?}"))?;
 
-        println!("state:        {state:?}");
         println!("entries:      {total}");
         println!("live entries: {live}");
         println!("groups:       {}", groups.len());
@@ -5102,7 +5094,6 @@ fn sidecar_create_entry(vault: &Path, title: String) {
         mirror_db_for(vault).to_string_lossy().into_owned(),
         Arc::new(FixedDbKey),
         Arc::new(FixedProtector),
-        None,
     )
     .expect("open a second engine on the mirror");
     let uuid = create_entry_in(&sidecar, title, String::new(), String::new(), None)
@@ -5655,7 +5646,6 @@ async fn rebuild_vault(vault: &Path, password: &str, keyfile: Option<Vec<u8>>) -
         keyfile,
         Arc::new(FixedDbKey),
         Arc::new(FixedProtector),
-        None,
         kdf::approved(),
     )
     .await
@@ -5699,7 +5689,6 @@ async fn save_as(
         mirror_db.to_string_lossy().into_owned(),
         Arc::new(FixedDbKey),
         Arc::new(FixedProtector),
-        None,
     )
     .map_err(|e| anyhow::anyhow!("engine open: {e:?}"))?;
     engine

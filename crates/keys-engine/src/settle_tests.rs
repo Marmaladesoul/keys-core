@@ -176,7 +176,7 @@ fn fixture() -> Fixture {
         .expect("other")
         .0;
     let hook = Arc::new(HookedProtector::default());
-    let mut engine = Engine::open(&db_path, &FixedKey, hook.clone(), None).expect("open");
+    let mut engine = Engine::open(&db_path, &FixedKey, hook.clone()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -263,7 +263,7 @@ fn peer(f: &Fixture, title: &str, username: &str) -> Vault {
 /// A second engine on the fixture's mirror, as another process sharing it
 /// would open one.
 fn sidecar(db_path: &std::path::Path) -> Engine {
-    Engine::open(db_path, &FixedKey, plain(), None).expect("open a second engine")
+    Engine::open(db_path, &FixedKey, plain()).expect("open a second engine")
 }
 
 /// An action editing `other`'s notes through a second engine on the mirror:

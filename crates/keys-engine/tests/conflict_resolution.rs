@@ -108,7 +108,7 @@ fn fixture() -> Fixture {
         )
         .expect("seed entry");
     let mut engine =
-        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine");
+        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -460,8 +460,7 @@ fn held_divergent_attachment_survives_resolving_another_entry() {
 
     // Engine A: ingests, saves — the shared fork point on disk.
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -471,8 +470,7 @@ fn held_divergent_attachment_survives_resolving_another_entry() {
     // `other` (A never sees these bytes outside the conflict row), edits
     // both titles, and saves its lineage to disk.
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_path))
         .expect("b ingest");
@@ -656,7 +654,7 @@ fn held_payload_scopes_to_one_entry_and_resolving_leaves_the_rest() {
         .expect("seed e2")
         .0;
     let mut engine =
-        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine");
+        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -1695,7 +1693,6 @@ fn armable_engine_with_held_title_conflict(
         &db_path,
         &FixedKey(DB_KEY_BYTES),
         protector.clone() as std::sync::Arc<dyn FieldProtector>,
-        None,
     )
     .expect("open engine");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");

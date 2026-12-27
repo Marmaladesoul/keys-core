@@ -254,12 +254,6 @@ pub enum EngineError {
         max: u32,
     },
 
-    /// A [`FileWatcher`](crate::FileWatcher) failed to initialise or run.
-    /// Only produced on the explicit `NotifyFileWatcher::new` path; the
-    /// engine itself never instantiates a watcher.
-    #[error("file watcher error: {0}")]
-    FileWatcher(#[from] crate::file_watcher::FileWatcherError),
-
     /// The caller-supplied [`keepass_merge::Resolution`] passed to
     /// [`crate::Engine::apply_conflict_resolution`] doesn't line up
     /// with the stashed [`crate::events::ConflictPayload`]: an unknown

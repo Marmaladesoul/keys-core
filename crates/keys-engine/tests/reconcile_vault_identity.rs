@@ -101,7 +101,7 @@ fn fixture_of_kind(marked: bool) -> Fixture {
     }
     let root = kdbx.vault().root.id.0;
     let mut engine =
-        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine");
+        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -319,7 +319,7 @@ fn identity_verdict_precedes_a_failing_projection() {
     drop(f.engine);
     let rotated: Arc<dyn FieldProtector> = Arc::new(FixedProtector([0x11; 32]));
     let mut engine =
-        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), rotated, None).expect("reopen engine");
+        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), rotated).expect("reopen engine");
     assert!(
         engine.content_digest().is_err(),
         "precondition: projection fails under the rotated session key"

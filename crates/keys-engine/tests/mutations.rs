@@ -75,7 +75,7 @@ fn engine_with_empty_vault() -> (Engine, Uuid, tempfile::TempDir) {
     let path = dir.path().join("keys.db");
     let kdbx = fresh_kdbx(protector());
     let root_uuid = kdbx.vault().root.id.0;
-    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     (engine, root_uuid, dir)
 }
@@ -87,7 +87,6 @@ fn engine_with(kdbx: &Kdbx<Unlocked>) -> (Engine, tempfile::TempDir) {
         &dir.path().join("keys.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open");
     engine.ingest_from_kdbx(kdbx).expect("ingest");
@@ -320,7 +319,6 @@ fn edits_to_a_recycled_entry_apply_in_place_in_the_bin() {
         &dir.path().join("keys.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
@@ -402,7 +400,6 @@ fn edits_to_a_recycled_entry_apply_in_place_in_the_bin() {
         &dir.path().join("fresh.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open fresh");
     fresh.ingest_from_kdbx(&reopened).expect("re-ingest");
@@ -948,7 +945,6 @@ fn engine_for(kdbx: &Kdbx<Unlocked>) -> (Engine, tempfile::TempDir) {
         &dir.path().join("keys.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open");
     engine.ingest_from_kdbx(kdbx).expect("ingest");
@@ -1930,8 +1926,7 @@ fn recycle_group_moves_under_bin() {
     .expect("mark bin");
     drop(raw);
 
-    let mut engine =
-        Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("reopen");
+    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("reopen");
     engine.recycle_group(g).expect("recycle");
     let tree = engine.group_tree().expect("tree");
     let g_node = tree.iter().find(|n| n.uuid == g).expect("g");
@@ -2169,8 +2164,7 @@ fn a_detached_group_loop_is_refused_not_dropped_or_walked() {
     .expect("detach A and B into a loop");
     drop(raw);
 
-    let mut engine =
-        Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("reopen");
+    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("reopen");
     let is_schema_invariant = |err: &keys_engine::EngineError| {
         matches!(
             err,
@@ -2247,7 +2241,6 @@ fn ingest_refuses_a_nested_group_carrying_the_stamped_root_uuid() {
         &dir.path().join("keys.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open");
     let err = engine.ingest_from_kdbx(&kdbx).unwrap_err();

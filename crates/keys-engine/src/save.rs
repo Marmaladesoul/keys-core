@@ -52,20 +52,6 @@ use rusqlite::Connection;
 use crate::engine::Engine;
 use crate::error::EngineError;
 
-/// `(mtime, size)` of the last KDBX file this engine wrote.
-///
-/// Recorded by [`Engine::save_to_kdbx`] after the atomic rename, and
-/// (in task 2.6) consumed by the file watcher integration to suppress
-/// spurious external-change fires from our own writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SelfWriteSignature {
-    /// `modified` timestamp of the written file, as returned by the
-    /// filesystem immediately after the rename.
-    pub mtime: SystemTime,
-    /// Byte length of the written file.
-    pub size: u64,
-}
-
 /// `(mtime, size)` of the KDBX file whose contents the engine's
 /// `SQLite` mirror currently corresponds to.
 ///
@@ -76,15 +62,11 @@ pub struct SelfWriteSignature {
 /// (automatic — the save path already has the path on hand). Persisted
 /// in the `setting` table so the value survives engine close + reopen.
 ///
-/// Distinct from [`SelfWriteSignature`]: that one is consumed by the
-/// file-watcher self-write suppression on a single match (consume-on-match)
-/// and would lose its meaning if shared with the ingest path. This
-/// signature is a stable "what does my `SQLite` state correspond to on
-/// disk?" indicator that Keys-Mac uses to skip re-ingest on unlock when
+/// A stable "what does my `SQLite` state correspond to on disk?" indicator
+/// that Keys-Mac uses to skip re-ingest on unlock when
 /// the on-disk KDBX hasn't changed since the last sync.
 ///
-/// Shape mirrors `SelfWriteSignature` semantically but uses
-/// `mtime_ms: i64` (milliseconds since Unix epoch) for cross-FFI
+/// Uses `mtime_ms: i64` (milliseconds since Unix epoch) for cross-FFI
 /// compatibility — Swift consumers compute the same value from
 /// `FileManager`'s `modificationDate.timeIntervalSince1970 * 1000`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -883,9 +865,8 @@ fn save_inner(
 
 /// The post-write bookkeeping of [`save_inner`]. The projected bytes are
 /// already durably on disk at `path`; this reads the written file's
-/// signature, marks it the mirror's merged file, records the mirror↔file
-/// correspondence, and records the self-write signature. Separated out so
-/// [`save_inner`] can wrap every `?`-failure here as
+/// signature, marks it the mirror's merged file, and records the mirror↔file
+/// correspondence. Separated out so [`save_inner`] can wrap every `?`-failure here as
 /// [`EngineError::SaveWrittenNotRecorded`] — the file is written, only the
 /// recording failed.
 fn record_after_write(
@@ -905,23 +886,6 @@ fn record_after_write(
     if let Destination::NewCopy = destination {
         return Ok((written, seq_at_start));
     }
-
-    // Read the self-write signature's inputs now, up front, so the
-    // correspondence record below is the last fallible step: a failure reading
-    // these can never leave a correspondence that WAS recorded reported as
-    // unrecorded.
-    let self_write = SelfWriteSignature {
-        mtime: written_meta.modified()?,
-        size: written_meta.len(),
-    };
-
-    // Record the self-write signature BEFORE anything that touches the mirror. On
-    // a failure there our own write's file-watcher event is then still
-    // suppressed (the signature is armed), so a persistent post-write fault
-    // cannot drive the watcher into repeated reconcile/save rounds across
-    // events. The heal instead waits for the next explicit save, which the
-    // merged-file mark below lets through in one write.
-    engine.set_last_self_write(self_write);
 
     // Mark the file just written the mirror's merged file, paired with the
     // signature currently recorded. On the success path this is inert —
@@ -953,10 +917,7 @@ fn record_after_write(
     fail_after_durable_write()?;
 
     // Record the kdbx-state signature so a client can skip re-ingest on the
-    // next unlock if SQLite already matches the on-disk KDBX. Stored
-    // separately from the self-write signature because that one is
-    // consume-on-match (file-watcher suppression) — sharing would let an
-    // ingest's signature swallow a real subsequent external-change event. The
+    // next unlock if SQLite already matches the on-disk KDBX. The
     // same call advances the persistence watermark to the sequence snapshotted
     // at step 0 — the file just written corresponds to the mirror as of save
     // start, not as of now. The file is vouched for by the bytes just written;
@@ -1230,7 +1191,7 @@ mod tests {
             .add_entry(root, NewEntry::new("seed").username("alice"))
             .expect("add seed entry")
             .0;
-        let mut engine = Engine::open(&db_path, &FixedKey, protector(), None).expect("open engine");
+        let mut engine = Engine::open(&db_path, &FixedKey, protector()).expect("open engine");
         engine.ingest_from_kdbx(&kdbx).expect("ingest");
         engine
             .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -1308,11 +1269,6 @@ mod tests {
             after_bytes, w.first_bytes,
             "the failed save still rewrote the file on disk",
         );
-        // Its own write's watcher event is still known for its own.
-        let on_disk = std::fs::metadata(&w.kdbx_path).expect("stat the file");
-        let armed = w.engine.last_self_write().expect("a self-write signature");
-        assert_eq!(armed.size, on_disk.len());
-        assert_eq!(armed.mtime, on_disk.modified().expect("mtime"));
     }
 
     /// (a) After a written-but-unrecorded save, the merged-file mark lets the
@@ -1383,8 +1339,7 @@ mod tests {
         // as it would be for a new process.
         drop(w.engine);
 
-        let mut fresh =
-            Engine::open(&db_path, &FixedKey, protector(), None).expect("reopen engine");
+        let mut fresh = Engine::open(&db_path, &FixedKey, protector()).expect("reopen engine");
         let result = fresh
             .reconcile_with_disk_park_conflicts(&kdbx_path, &composite(), chrono::Utc::now())
             .expect("reconcile the written-but-unrecorded file");
@@ -1439,7 +1394,7 @@ mod tests {
             .add_entry(root, NewEntry::new("seed").username("alice"))
             .expect("add seed entry")
             .0;
-        let mut engine = Engine::open(&db_path, &FixedKey, protector(), None).expect("open engine");
+        let mut engine = Engine::open(&db_path, &FixedKey, protector()).expect("open engine");
         engine.ingest_from_kdbx(&kdbx).expect("ingest");
         engine
             .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -1541,7 +1496,7 @@ mod tests {
         let root = kdbx.vault().root.id;
         kdbx.add_entry(root, NewEntry::new("seed"))
             .expect("seed entry");
-        let mut engine = Engine::open(&db_path, &FixedKey, protector(), None).expect("open engine");
+        let mut engine = Engine::open(&db_path, &FixedKey, protector()).expect("open engine");
         engine.ingest_from_kdbx(&kdbx).expect("ingest");
         engine
             .save_to_kdbx(&kdbx_path, &mut kdbx, None)

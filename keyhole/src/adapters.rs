@@ -2,8 +2,7 @@
 //! `Engine::open` injects.
 //!
 //! On the Mac/iOS apps these are backed by the Keychain / Secure
-//! Enclave (the db key + session key) and by `NSFilePresenter` (the file
-//! watcher). keyhole is just another "platform" — so it supplies its
+//! Enclave (the db key + session key). keyhole is just another "platform" — so it supplies its
 //! own adapters. The whole point is that they are deliberately *boring
 //! and deterministic*: fixed keys, no OS prompts, fully reproducible.
 //! That determinism is a feature for fuzzing (controllable inputs,

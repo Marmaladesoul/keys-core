@@ -21,7 +21,6 @@ use zeroize::Zeroizing;
 
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, ConflictPayload, DataChangeObserver};
-use crate::file_watcher::{FileWatcher, FileWatcherEvent, FileWatcherObserver};
 use crate::fingerprint;
 use crate::ingest;
 use crate::kdf_cost::{KdfCost, KdfPolicy};
@@ -29,7 +28,7 @@ use crate::key_provider::{DbKey, KeyProvider};
 use crate::migrations;
 use crate::projection;
 use crate::reconcile::{self, ParkConflictsResult};
-use crate::save::{self, SelfWriteSignature};
+use crate::save;
 use crate::strength::{self, Strength};
 use crate::uuid_source::{RandomUuids, UuidSource};
 
@@ -44,7 +43,7 @@ const MIRROR_BUSY_TIMEOUT_MS: u64 = 5_000;
 // `impl Engine { ... }` blocks split across files by concern; each
 // submodule contributes its slice of the engine's public method
 // surface. The struct definition, lifecycle methods (`open` /
-// `close` / `state` / observer + file-watcher wiring), persistence
+// `close` / observer wiring), persistence
 // (`ingest_from_kdbx`, `save_to_kdbx`, signatures), and the small
 // utility methods (`fingerprint`, `strength`, `emit`) stay here in
 // `mod.rs` alongside the struct itself.
@@ -54,58 +53,6 @@ mod queries;
 mod reveal;
 
 pub(crate) use conflict::MERGE_REPROJECT_ATTEMPTS;
-
-/// Lifecycle / health classification for an [`Engine`].
-///
-/// Surfaced via [`Engine::state`]. The variants form a small state
-/// machine intended to cover both the local-file world (Phase 4
-/// file-watcher integration) and the future cloud-storage world
-/// (vaults backed by a remote provider that can be offline).
-///
-/// Variants are deliberately `#[non_exhaustive]` because the set
-/// will grow — e.g. a future `Syncing` state for in-flight cloud
-/// replication. Callers should treat unknown variants as
-/// "non-Active": writes are not safe, reads are best-effort.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum VaultState {
-    /// Engine fully operational. `SQLite` is open, and the underlying
-    /// KDBX file (or remote backing store) is reachable. Writes are
-    /// allowed.
-    Active,
-    /// `SQLite` is readable but the underlying KDBX file is missing or
-    /// unreachable. Reads work; writes are gated. The exact reason
-    /// is carried so UI can surface a useful message.
-    Disconnected {
-        /// Why the engine is disconnected — file missing, IO error,
-        /// network unavailable for a cloud-backed vault, etc.
-        reason: DisconnectReason,
-    },
-    /// Engine encountered an unrecoverable error. Caller must close
-    /// and reopen.
-    Error,
-}
-
-/// Why an [`Engine`] is in the [`VaultState::Disconnected`] state.
-///
-/// Variants are deliberately `#[non_exhaustive]` so cloud-storage
-/// providers can add more without breaking matches.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DisconnectReason {
-    /// The KDBX file is missing from its expected on-disk path.
-    FileMissing,
-    /// The KDBX file is present but the engine couldn't read it
-    /// (permissions, IO error, etc.). The payload is the diagnostic
-    /// message.
-    FileUnreadable(String),
-    /// A cloud / remote backing store is currently unreachable.
-    /// Reserved for the future cloud-storage work; not used by the
-    /// local-file path.
-    NetworkUnavailable,
-    /// Anything else, with a diagnostic.
-    Other(String),
-}
 
 /// How the mirror stands against the vault file at a path
 /// ([`Engine::file_standing`]).
@@ -180,13 +127,6 @@ pub struct Engine {
     /// `new_uuid` into the `mutations` layer — peer-adopted ids still
     /// come verbatim from the peer.
     uuid_src: Arc<dyn UuidSource>,
-    /// Shared lifecycle / signature state that the optional
-    /// [`FileWatcher`] observer needs read/write access to from another
-    /// thread. The engine reads through this on every call; the file-
-    /// watcher internal observer (when one is wired) takes the lock to
-    /// flip `state` between `Active` and `Disconnected` and to consume
-    /// the self-write signature.
-    shared: Arc<Mutex<EngineShared>>,
     /// Optional change observer. Phase 4.2/4.3 — set via
     /// [`Engine::set_observer`], cleared via [`Engine::clear_observer`].
     /// When `Some`, mutation methods invoke
@@ -214,20 +154,9 @@ pub struct Engine {
     /// next process reconciles that file again, as no signature is recorded
     /// for it.
     short_file: Option<crate::VouchedFile>,
-    /// Optional file watcher. When `Some`, the engine registers an
-    /// internal [`FileWatcherObserver`] on it during
-    /// [`Engine::open`] that translates [`FileWatcherEvent`]s into
-    /// state transitions and into a trigger to call
-    /// `reconcile_with_disk_park_conflicts`. Kept on the struct so its
-    /// lifetime is tied to the engine's — dropping the engine drops
-    /// the watcher.
-    file_watcher: Option<Arc<dyn FileWatcher>>,
     /// Active conflict payloads, keyed by [`ConflictPayload::id`].
     /// Stashed by `held_conflict_payload` when the resolver opens
     /// and consumed by `apply_conflict_resolution`.
-    /// Held behind an [`Arc<Mutex<_>>`] so the trigger
-    /// path (and future async resolution flows) can mutate it
-    /// without taking the whole engine lock.
     pending_conflicts: Arc<Mutex<HashMap<i64, ConflictPayload>>>,
     /// Sibling stash of [`PendingConflictContext`] entries keyed by
     /// the same id. Holds the merge outcome, both pre-merge vaults,
@@ -241,124 +170,6 @@ pub struct Engine {
     /// (cloneable, FFI-friendly) deliberately doesn't.
     pending_conflict_contexts:
         Arc<Mutex<HashMap<i64, crate::conflict_resolution::PendingConflictContext>>>,
-}
-
-/// Optional callback the frontend installs so the engine's
-/// file-watcher observer can drive a `reconcile_with_disk_park_conflicts`
-/// call without holding the composite key or vault path itself.
-///
-/// The watcher calls [`ReconcileTrigger::trigger`] on every
-/// post-self-write-filter `ContentChanged` event. The implementation
-/// dispatches to whatever long-running flow the frontend uses to
-/// supply the composite key (typically a queued task on the UI
-/// thread that hits the session store). Implementations must be
-/// cheap — they're called from the watcher's internal thread.
-///
-/// Per the 2026-05-16 standing orders, the file-watcher path is
-/// **silent on failure**: if the frontend's trigger returns an
-/// error it should transition the engine state to
-/// [`VaultState::Disconnected`] with
-/// [`DisconnectReason::Other`] carrying the diagnostic, rather than
-/// emitting a dedicated change event.
-pub trait ReconcileTrigger: Send + Sync + std::fmt::Debug {
-    /// Fire whatever flow the frontend uses to call
-    /// [`Engine::reconcile_with_disk_park_conflicts`].
-    fn trigger(&self);
-}
-
-/// Shared engine state that's also written from a non-engine thread
-/// (the file watcher's observer callback). Held inside an
-/// `Arc<Mutex<…>>`, with the engine taking the lock for every read /
-/// write. The lock scope is intentionally narrow — no SQL runs under
-/// the lock, only field shuffling — so contention with the file
-/// watcher's brief writes is negligible.
-#[derive(Debug)]
-struct EngineShared {
-    /// Current lifecycle / health state. See [`VaultState`].
-    state: VaultState,
-    /// `(mtime, size)` of the most recent KDBX file written by
-    /// [`Engine::save_to_kdbx`], or `None` if this engine has never
-    /// written one. Consumed by [`Engine::consume_self_write_signature`]
-    /// and by the internal file-watcher observer to distinguish our own
-    /// writes from foreign edits.
-    last_self_write: Option<SelfWriteSignature>,
-    /// Number of `ContentChanged` events that survived the self-
-    /// write filter. Bumped on every external change the watcher
-    /// reports, regardless of whether a [`ReconcileTrigger`] is
-    /// registered. Test-visible via
-    /// [`Engine::pending_reconcile_calls_for_test`].
-    pending_reconcile_calls: u64,
-    /// Optional reconcile trigger installed via
-    /// [`Engine::set_reconcile_trigger`]. The internal file-watcher
-    /// observer fires it on every post-self-write-filter
-    /// `ContentChanged` event.
-    reconcile_trigger: Option<Arc<dyn ReconcileTrigger>>,
-}
-
-/// Internal [`FileWatcherObserver`] installed by [`Engine::open`] when a
-/// `FileWatcher` is supplied. Translates file-watcher events into engine
-/// state transitions and reconcile calls.
-///
-/// Self-write filtering happens here (engine-side filter, per the
-/// 2026-05-16 decision): on `ContentChanged`, we stat the file and
-/// compare against the engine's stored
-/// [`SelfWriteSignature`](crate::SelfWriteSignature). If it matches, the
-/// event is suppressed.
-#[derive(Debug)]
-struct EngineFileWatcherObserver {
-    shared: Arc<Mutex<EngineShared>>,
-}
-
-impl FileWatcherObserver for EngineFileWatcherObserver {
-    fn on_event(&self, event: FileWatcherEvent) {
-        match event {
-            FileWatcherEvent::ContentChanged { mtime, size } => {
-                // Engine-side self-write filter. If the watcher reported
-                // the post-event (mtime, size) and it matches our last
-                // self-write signature, this `ContentChanged` is our
-                // own atomic rename — suppress and consume the
-                // signature. Cloud-provider watchers that can't observe
-                // filesystem metadata pass `None`/`None`; in that case
-                // we always proceed (no self-write can have happened on
-                // a cloud-managed file from our process anyway).
-                let mut guard = self.shared.lock().unwrap();
-                if let (Some(mt), Some(sz), Some(sig)) = (mtime, size, guard.last_self_write)
-                    && mt == sig.mtime
-                    && sz == sig.size
-                {
-                    guard.last_self_write = None;
-                    return;
-                }
-                guard.pending_reconcile_calls += 1;
-                // Fire the frontend-registered reconcile trigger, if
-                // any. The trigger is responsible for gathering the
-                // composite key + vault path and calling
-                // `Engine::reconcile_with_disk_park_conflicts`. We clone the
-                // Arc and drop the guard before invocation so the
-                // trigger can re-enter the engine without deadlocking.
-                let trigger = guard.reconcile_trigger.clone();
-                drop(guard);
-                if let Some(t) = trigger {
-                    t.trigger();
-                }
-            }
-            FileWatcherEvent::Unavailable { reason } => {
-                let mut guard = self.shared.lock().unwrap();
-                guard.state = VaultState::Disconnected {
-                    reason: DisconnectReason::FileUnreadable(reason),
-                };
-            }
-            FileWatcherEvent::Available => {
-                let mut guard = self.shared.lock().unwrap();
-                guard.state = VaultState::Active;
-            }
-            FileWatcherEvent::ConflictMarker { .. } => {
-                // Reserved for future cloud-provider impls. No-op for
-                // now — the reconcile path will surface this via a
-                // dedicated ChangeEvent variant.
-            }
-        }
-    }
 }
 
 /// How many sealed blobs [`Engine::session_key_status`] opens before it
@@ -432,13 +243,11 @@ impl Engine {
         path: &Path,
         key_provider: &dyn KeyProvider,
         field_protector: Arc<dyn FieldProtector>,
-        file_watcher: Option<Arc<dyn FileWatcher>>,
     ) -> Result<Self, EngineError> {
         Self::open_with_clock(
             path,
             key_provider,
             field_protector,
-            file_watcher,
             Arc::new(SystemClock),
             Arc::new(RandomUuids),
         )
@@ -468,12 +277,11 @@ impl Engine {
         path: &Path,
         key_provider: &dyn KeyProvider,
         field_protector: Arc<dyn FieldProtector>,
-        file_watcher: Option<Arc<dyn FileWatcher>>,
         clock: Arc<dyn Clock>,
         uuid_src: Arc<dyn UuidSource>,
     ) -> Result<Self, EngineError> {
         let key = key_provider.acquire_db_key()?;
-        Self::open_with_key(path, &key, field_protector, file_watcher, clock, uuid_src)
+        Self::open_with_key(path, &key, field_protector, clock, uuid_src)
     }
 
     /// [`Engine::open_with_clock`] under a key already acquired.
@@ -481,7 +289,6 @@ impl Engine {
         path: &Path,
         key: &DbKey,
         field_protector: Arc<dyn FieldProtector>,
-        file_watcher: Option<Arc<dyn FileWatcher>>,
         clock: Arc<dyn Clock>,
         uuid_src: Arc<dyn UuidSource>,
     ) -> Result<Self, EngineError> {
@@ -552,37 +359,17 @@ impl Engine {
 
         let fingerprint_key = ensure_fingerprint_key(&mut conn)?;
 
-        let shared = Arc::new(Mutex::new(EngineShared {
-            state: VaultState::Active,
-            last_self_write: None,
-            pending_reconcile_calls: 0,
-            reconcile_trigger: None,
-        }));
-
-        // If a file watcher was supplied, register the engine's internal
-        // observer on it now. The observer carries an `Arc` clone of
-        // `shared`, so subsequent state transitions land on this engine's
-        // state machine.
-        if let Some(watcher) = file_watcher.as_ref() {
-            let observer = Arc::new(EngineFileWatcherObserver {
-                shared: Arc::clone(&shared),
-            });
-            watcher.set_observer(Some(observer));
-        }
-
         let engine = Self {
             conn,
             fingerprint_key,
             field_protector,
             clock,
             uuid_src,
-            shared,
             observer: None,
             persistence_tap: None,
             merged_file: None,
             file_shortfall: crate::FileShortfall::default(),
             short_file: None,
-            file_watcher,
             pending_conflicts: Arc::new(Mutex::new(HashMap::new())),
             pending_conflict_contexts: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -762,12 +549,6 @@ impl Engine {
     /// [`keepass_core::model::Vault`], splice it into `kdbx`,
     /// re-encrypt under `kdbx`'s existing crypto envelope, and
     /// atomically write the resulting bytes to `path`.
-    ///
-    /// Records the post-write `(mtime, size)` on `self` as a
-    /// [`SelfWriteSignature`], readable via
-    /// [`Engine::last_self_write`]. Task 2.6 lands the consumer that
-    /// matches an observed change against this signature so the
-    /// watcher can suppress fires from our own writes.
     ///
     /// ## Meta preservation
     ///
@@ -998,69 +779,6 @@ impl Engine {
         Ok(())
     }
 
-    /// The `(mtime, size)` of the most recent KDBX file this engine
-    /// wrote, or `None` if no save has happened yet on this handle.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the engine's internal shared-state `Mutex` is poisoned
-    /// — i.e. another thread (the file-watcher observer callback)
-    /// previously panicked while holding the lock. In normal use this
-    /// cannot happen.
-    #[must_use]
-    pub fn last_self_write(&self) -> Option<SelfWriteSignature> {
-        self.shared.lock().unwrap().last_self_write
-    }
-
-    /// Current lifecycle / health state of this engine.
-    ///
-    /// A freshly [`opened`](Engine::open) engine starts [`Active`]. If a
-    /// [`FileWatcher`] was supplied, the installed observer then drives
-    /// the live transitions: a `FileWatcherEvent::Unavailable` moves the
-    /// engine to [`Disconnected`] (the KDBX file became unreadable), and
-    /// a subsequent `FileWatcherEvent::Available` moves it back to
-    /// [`Active`]. [`Error`] is reserved for an unrecoverable condition
-    /// that forces a close-and-reopen; it is not driven from within the
-    /// engine today.
-    ///
-    /// [`Active`]: VaultState::Active
-    /// [`Disconnected`]: VaultState::Disconnected
-    /// [`Error`]: VaultState::Error
-    ///
-    /// # Panics
-    ///
-    /// Panics if the engine's internal shared-state `Mutex` is poisoned
-    /// — see [`Engine::last_self_write`] for the same caveat.
-    #[must_use]
-    pub fn state(&self) -> VaultState {
-        self.shared.lock().unwrap().state.clone()
-    }
-
-    /// Borrow the [`FileWatcher`] this engine was opened with, if any.
-    /// Test-only accessor; useful for asserting observer wiring and for
-    /// driving synthetic events from a test-side watcher implementation.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn file_watcher(&self) -> Option<&Arc<dyn FileWatcher>> {
-        self.file_watcher.as_ref()
-    }
-
-    /// Test-only: snapshot of how many `ContentChanged` events made it
-    /// past self-write filtering. The production path acts on these
-    /// via the frontend-registered [`ReconcileTrigger`]; this counter
-    /// exists so tests can assert the filter without wiring a trigger.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn pending_reconcile_calls_for_test(&self) -> u64 {
-        self.shared.lock().unwrap().pending_reconcile_calls
-    }
-
-    /// Crate-internal setter used by [`crate::save::save`] to record
-    /// the signature after a successful atomic write.
-    pub(crate) fn set_last_self_write(&mut self, signature: SelfWriteSignature) {
-        self.shared.lock().unwrap().last_self_write = Some(signature);
-    }
-
     /// The stat signature of the vault file this engine last reconciled into
     /// its mirror without recording a correspondence since (see the field).
     pub(crate) fn merged_file(&self) -> Option<crate::KdbxStateSignature> {
@@ -1163,10 +881,7 @@ impl Engine {
     ///
     /// Persisted in the `setting` table (keys
     /// `kdbx_state_signature_mtime_ms`, `kdbx_state_signature_byte_count`)
-    /// so the value survives engine close + reopen. Distinct from
-    /// [`Engine::last_self_write`]: that one is consumed by the
-    /// file-watcher self-write suppression and would lose its meaning
-    /// if shared with the ingest path.
+    /// so the value survives engine close + reopen.
     ///
     /// # Errors
     ///
@@ -2066,32 +1781,6 @@ impl Engine {
         reconcile::clear_parked_conflict_marker(self, entry_uuid, now)
     }
 
-    /// Install a [`ReconcileTrigger`] so the file-watcher path can
-    /// drive [`Engine::reconcile_with_disk_park_conflicts`] indirectly when an
-    /// external KDBX change is detected. Replaces any previously
-    /// installed trigger; pass `None` (via [`Engine::clear_reconcile_trigger`])
-    /// to disable the auto-trigger path.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the engine's internal shared-state `Mutex` is
-    /// poisoned — see [`Engine::last_self_write`] for the same caveat.
-    pub fn set_reconcile_trigger(&mut self, trigger: Arc<dyn ReconcileTrigger>) {
-        self.shared.lock().unwrap().reconcile_trigger = Some(trigger);
-    }
-
-    /// Remove any installed [`ReconcileTrigger`]. Subsequent file-
-    /// watcher events still bump the internal counter but do not fan
-    /// out to a frontend callback.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the engine's internal shared-state `Mutex` is
-    /// poisoned — see [`Engine::last_self_write`] for the same caveat.
-    pub fn clear_reconcile_trigger(&mut self) {
-        self.shared.lock().unwrap().reconcile_trigger = None;
-    }
-
     /// HMAC-SHA-256 a plaintext under this vault's persistent
     /// fingerprint key. `plaintext` is a password's bytes, which are UTF-8:
     /// entry revisions use the same key over input opening with `0xFF`,
@@ -2336,7 +2025,6 @@ impl Engine {
         db_path: &Path,
         key_provider: &dyn KeyProvider,
         field_protector: Arc<dyn FieldProtector>,
-        file_watcher: Option<Arc<dyn FileWatcher>>,
         kdbx: &Kdbx<Unlocked>,
     ) -> Result<(Self, u32), EngineError> {
         let staged = sidecar_path(db_path, STAGED_MIRROR_SUFFIX);
@@ -2363,15 +2051,14 @@ impl Engine {
             db_path,
             &key,
             field_protector,
-            file_watcher,
             Arc::new(SystemClock),
             Arc::new(RandomUuids),
         )?;
         Ok((engine, replaced))
     }
 
-    /// Build a mirror of `kdbx` at `path` and close it, all of it in the one
-    /// file. It gets no file watcher: only the mirror in use has one.
+    /// Build a mirror of `kdbx` at `path` and close it, all of it in
+    /// the one file.
     fn build_mirror(
         path: &Path,
         key: &DbKey,
@@ -2382,7 +2069,6 @@ impl Engine {
             path,
             key,
             Arc::clone(field_protector),
-            None,
             Arc::new(SystemClock),
             Arc::new(RandomUuids),
         )?;

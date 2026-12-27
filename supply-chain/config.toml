@@ -412,10 +412,6 @@ criteria = "safe-to-deploy"
 version = "2.4.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.filetime]]
-version = "0.2.29"
-criteria = "safe-to-deploy"
-
 [[exemptions.find-msvc-tools]]
 version = "0.1.9"
 criteria = "safe-to-deploy"
@@ -434,10 +430,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.fs-err]]
 version = "2.11.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.fsevent-sys]]
-version = "4.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.futures]]
@@ -620,14 +612,6 @@ criteria = "safe-to-deploy"
 version = "0.17.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.inotify]]
-version = "0.9.6"
-criteria = "safe-to-deploy"
-
-[[exemptions.inotify-sys]]
-version = "0.1.5"
-criteria = "safe-to-deploy"
-
 [[exemptions.inplace-vec-builder]]
 version = "0.1.1"
 criteria = "safe-to-deploy"
@@ -720,14 +704,6 @@ criteria = "safe-to-deploy"
 version = "0.3.102"
 criteria = "safe-to-deploy"
 
-[[exemptions.kqueue]]
-version = "1.2.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.kqueue-sys]]
-version = "1.1.2"
-criteria = "safe-to-deploy"
-
 [[exemptions.libc]]
 version = "0.2.186"
 criteria = "safe-to-deploy"
@@ -778,10 +754,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.minimal-lexical]]
 version = "0.2.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.mio]]
-version = "0.8.11"
 criteria = "safe-to-deploy"
 
 [[exemptions.mio]]
@@ -850,10 +822,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.noq-udp]]
 version = "1.0.0-rc.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.notify]]
-version = "6.1.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.num-bigint]]
