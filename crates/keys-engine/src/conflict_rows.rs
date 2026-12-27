@@ -240,26 +240,8 @@ pub(crate) fn reconstruct_peer_entry(
     Ok(entry)
 }
 
-/// Drop every peer's conflict rows for one `entry_uuid`, returning the number
-/// of `conflict_entry` rows removed. The rows of the vault's own file stay:
-/// they may hold the only copy of a version.
-pub(crate) fn drop_peer_conflict_rows(
-    conn: &Connection,
-    entry_uuid: Uuid,
-) -> Result<u32, EngineError> {
-    let mut removed = 0;
-    for owner in conflict_owners_for(conn, entry_uuid)? {
-        if !Owner::is_file_id(&owner) {
-            drop_conflict_rows_for_owner(conn, &owner, entry_uuid)?;
-            removed += 1;
-        }
-    }
-    Ok(removed)
-}
-
 /// Drop ONE owner's conflict rows for `entry_uuid`, leaving any other
-/// owners' rows intact. The owner-scoped counterpart to
-/// [`drop_peer_conflict_rows`]: ingest refreshes an owner's row through it, and
+/// owners' rows intact. Ingest refreshes an owner's row through it, and
 /// dissolve-reconciliation uses it when a local edit / sync converges the
 /// entry to *one* peer's value — only that peer's parked row has dissolved;
 /// other peers may still genuinely diverge and must stay badged (the
@@ -594,19 +576,6 @@ mod tests {
         assert_eq!(blob_refs(&conn, "peerB", id), 0, "peerB's GC roots gone");
         assert_eq!(blob_refs(&conn, "peerC", id), 1, "peerC's GC roots intact");
         assert_eq!(parked_conflict_uuids(&conn).unwrap(), vec![id]);
-
-        // Dropping every peer's then clears the remainder, but for a version
-        // held from the vault's own file, which may be nowhere else.
-        let set_aside = Owner::set_aside();
-        for file_id in [Owner::File.id(), &set_aside] {
-            park(&conn, file_id, &peer, &[b"bytes-F"]);
-        }
-        assert_eq!(drop_peer_conflict_rows(&conn, id).expect("drop all"), 1);
-        assert_eq!(
-            conflict_owners_for(&conn, id).unwrap(),
-            [Owner::File.id(), &set_aside]
-        );
-        assert_eq!(blob_refs(&conn, "peerC", id), 0, "blob refs dropped too");
     }
 
     /// Under its new owner the row is the same version, attachments included,

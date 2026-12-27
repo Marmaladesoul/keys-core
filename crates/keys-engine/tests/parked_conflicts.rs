@@ -1,8 +1,6 @@
 //! Integration tests for non-blocking reconcile via
 //! [`keys_engine::Engine::reconcile_with_disk_park_conflicts`] plus the
-//! held-conflict badge surfaces
-//! ([`Engine::entries_with_parked_conflict`] /
-//! [`Engine::clear_parked_conflict_marker`]).
+//! held-conflict badge ([`Engine::entries_with_parked_conflict`]).
 //!
 //! Under the hold-open redesign a genuine clash keeps each side's own
 //! current value — no winner, no history marker — and the divergent entry
@@ -648,43 +646,6 @@ fn park_conflicts_holds_icon_conflict_loop_safe() {
     );
 }
 
-/// Dismissing a badge drops what peers hold, which each still has, but never a
-/// version held from the vault's own file: it may be nowhere else.
-#[test]
-fn dismissing_a_badge_keeps_a_version_held_from_the_file() {
-    let mut f = fixture();
-    let seed = the_entry(&f.engine);
-    set_username(&mut f.engine, seed, "ours");
-    let theirs = |username: &str| {
-        let mut file = reopen_kdbx(&f.kdbx_path);
-        file.edit_entry(
-            keepass_core::model::EntryId(seed),
-            keepass_core::model::HistoryPolicy::Snapshot,
-            |e| e.set_username(username),
-        )
-        .expect("edit");
-        file.save_to_bytes().expect("save")
-    };
-    let (peers, files) = (theirs("peer"), theirs("file"));
-    let peer_path = f.kdbx_path.with_file_name("peer.kdbx");
-    std::fs::write(&peer_path, peers).expect("write");
-    f.engine
-        .ingest_peer_from_kdbx(&peer_path, &composite(), "device-b")
-        .expect("ingest");
-    std::fs::write(&f.kdbx_path, files).expect("write");
-    let _ = reconcile(&mut f);
-    assert_eq!(f.engine.conflict_owners(seed).expect("owners").len(), 2);
-
-    for dropped in [1, 0] {
-        let cleared = f
-            .engine
-            .clear_parked_conflict_marker(seed, chrono::Utc::now())
-            .expect("clear");
-        assert_eq!(cleared, dropped);
-        assert_eq!(f.engine.conflict_owners(seed).expect("owners"), ["file"]);
-    }
-}
-
 /// Regression test for Bug #1 — `vaults_equivalent` short-circuited
 /// reconcile on content-only edits (password/tags/custom fields/
 /// attachments/custom icon), so a password edit on one Mac never
@@ -826,23 +787,6 @@ fn empty_outcome_after_byte_different_input_returns_no_change() {
         matches!(result, ParkConflictsResult::NoChange),
         "byte-different but content-equivalent disk must yield NoChange, got: {result:?}",
     );
-}
-
-/// Clearing an entry with no markers is a clean no-op.
-#[test]
-fn clear_parked_conflict_marker_no_op_on_clean_entry() {
-    let mut f = fixture();
-    let summaries = f
-        .engine
-        .list_entries(None, keys_engine::Pagination::all())
-        .expect("list");
-    let seed_uuid = summaries[0].uuid;
-
-    let cleared = f
-        .engine
-        .clear_parked_conflict_marker(seed_uuid, chrono::Utc::now())
-        .expect("clear");
-    assert_eq!(cleared, 0);
 }
 
 /// Bug #2 regression: a one-sided engine edit on Mac-A must reconcile
