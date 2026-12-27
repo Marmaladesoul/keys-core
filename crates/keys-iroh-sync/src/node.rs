@@ -2311,15 +2311,23 @@ impl IrohNode {
         policy: DownloadPolicy,
         deadline: Duration,
     ) -> Result<String> {
-        let (id, _events) = self.join_doc_events(ticket, policy, deadline).await?;
+        let (id, _events) = self
+            .join_doc_events(ticket, Vec::new(), policy, deadline)
+            .await?;
         Ok(id)
     }
 
     /// [`Self::join_doc_within`], keeping the doc's events from before its
     /// sync started.
+    ///
+    /// It dials `also` as well as the ticket's peers. Only the ticket's
+    /// decide whether there is a first round to wait for: a doc this node
+    /// holds, joined by a ticket naming only itself, starts syncing at once
+    /// however many others are given, as those may all be off.
     pub(crate) async fn join_doc_events(
         &self,
         ticket: String,
+        also: Vec<EndpointAddr>,
         policy: DownloadPolicy,
         deadline: Duration,
     ) -> Result<(String, DocEvents)> {
@@ -2341,6 +2349,12 @@ impl IrohNode {
         // starts syncing the doc, as a resume does. Being in the store
         // proves nothing: a join cut short leaves its import there.
         let first_round_wait = (!held || !nodes.is_empty()).then_some(deadline);
+        let mut nodes = nodes;
+        for node in also {
+            if node.id != me && !nodes.iter().any(|known| known.id == node.id) {
+                nodes.push(node);
+            }
+        }
         let doc = self
             .docs
             .api()
@@ -4404,7 +4418,12 @@ mod tests {
             }
 
             let (_, mut events) = subscriber
-                .join_doc_events(own, DownloadPolicy::Everything, ABSENT_PEER_JOIN_WAIT)
+                .join_doc_events(
+                    own,
+                    Vec::new(),
+                    DownloadPolicy::Everything,
+                    ABSENT_PEER_JOIN_WAIT,
+                )
                 .await
                 .expect("a join by a ticket naming only this node");
             assert!(subscriber.joined_doc(namespace).await.is_some());

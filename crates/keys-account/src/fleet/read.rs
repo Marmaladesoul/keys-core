@@ -565,8 +565,8 @@ impl FleetVault {
     /// [`Self::open_secrets`] says, with what it opens to.
     ///
     /// This device's own record, from when it last held the vault, comes
-    /// last: its ticket names only this device, so a join by it has no one to
-    /// dial and waits for another device to.
+    /// last: its ticket names only this device, so a join by it reaches
+    /// another device only by dialling the vault's other holders as well.
     pub fn opened_by_sealer<'a>(
         &'a self,
         devices: &'a [FleetDevice],

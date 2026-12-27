@@ -319,22 +319,23 @@ impl Transport for IrohTransport {
     async fn join_doc(&self, ticket: String, also: Vec<NodeId>) -> Result<DocId, TransportError> {
         self.up()?;
         let ticket = Zeroizing::new(ticket);
-        let mut parsed: DocTicket = ticket.parse().map_err(|_| TransportError::InvalidTicket)?;
+        let parsed: DocTicket = ticket.parse().map_err(|_| TransportError::InvalidTicket)?;
         let namespace = parsed.capability.id();
+        drop(parsed);
         // One that isn't a key can't be dialled, and so isn't.
-        for id in also
+        let also = also
             .iter()
             .filter_map(|peer| PublicKey::from_bytes(&peer.0).ok())
-        {
-            if !parsed.nodes.iter().any(|node| node.id == id) {
-                parsed.nodes.push(EndpointAddr::new(id));
-            }
-        }
-        let ticket = Zeroizing::new(parsed.to_string());
-        drop(parsed);
+            .map(EndpointAddr::new)
+            .collect();
         let (_, events) = self
             .node
-            .join_doc_events(ticket.to_string(), download_nothing(), FIRST_ROUND_DEADLINE)
+            .join_doc_events(
+                ticket.to_string(),
+                also,
+                download_nothing(),
+                FIRST_ROUND_DEADLINE,
+            )
             .await
             .map_err(|e| self.failed("joining a doc", &e))?;
         self.pump(namespace, Some(events)).await?;
@@ -844,6 +845,68 @@ mod tests {
         assert_eq!(page(&[], Some(all[1]), 2).await, all[2..]);
         assert_eq!(page(&all[1..2], Some(all[0]), 1).await, [all[2]]);
         assert_eq!(page(&[], Some(all[3]), 2).await, []);
+    }
+
+    /// `ticket` with its peers swapped for `only`: as the ticket a device
+    /// sealed itself when it last held the doc, which names only it.
+    fn naming_only(ticket: &str, only: NodeId) -> String {
+        let mut ticket: DocTicket = ticket.parse().expect("ticket");
+        ticket.nodes = vec![EndpointAddr::new(
+            PublicKey::from_bytes(&only.0).expect("endpoint id"),
+        )];
+        ticket.to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_dials_the_peers_it_is_given_as_well_as_its_tickets() {
+        let (a, b, c) = (node().await, node().await, node().await);
+        let doc = a.transport.create_doc().await.expect("create");
+        let hash = a
+            .transport
+            .set_entry(doc, HEAD.to_vec(), b"a's head".to_vec())
+            .await
+            .expect("write");
+        let ticket = a.transport.share_ticket(doc).await.expect("ticket");
+
+        // A ticket naming only the joiner gives it nobody to join from.
+        let alone = b
+            .transport
+            .join_doc(naming_only(&ticket, b.transport.node_id()), Vec::new());
+        assert!(
+            tokio::time::timeout(NOTHING_ARRIVES, alone).await.is_err(),
+            "a join with nobody to dial finished"
+        );
+
+        // Given a besides, the joiner joins from it.
+        let given = c.transport.join_doc(
+            naming_only(&ticket, c.transport.node_id()),
+            vec![a.transport.node_id()],
+        );
+        let joined = tokio::time::timeout(ARRIVAL, given)
+            .await
+            .expect("a join given a peer that holds the doc finished")
+            .expect("join");
+        assert_eq!(joined, doc);
+        until_listed(&c.transport, doc, a.transport.author_id(), HEAD, hash).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_doc_joined_by_its_own_ticket_waits_for_none_of_the_peers_given() {
+        let a = node().await;
+        let off = node().await;
+        let off_id = off.transport.node_id();
+        off.transport.shutdown().await;
+        let doc = a.transport.create_doc().await.expect("create");
+        let own = a.transport.share_ticket(doc).await.expect("ticket");
+        let joined = tokio::time::timeout(
+            ARRIVAL,
+            a.transport
+                .join_doc(naming_only(&own, a.transport.node_id()), vec![off_id]),
+        )
+        .await
+        .expect("a held doc's join waited on a peer that is off")
+        .expect("join");
+        assert_eq!(joined, doc);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
