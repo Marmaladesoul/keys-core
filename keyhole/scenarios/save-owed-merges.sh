@@ -31,8 +31,7 @@
 
 set -uo pipefail
 . "$(dirname "$0")/save-owed-common.inc"
-
-file_stat() { stat -f '%m %z' "$1" 2>/dev/null || stat -c '%Y %s' "$1"; }
+. "$(dirname "$0")/file-stat.inc"
 
 # ── 1. Only the mirror moved ──────────────────────────────────────────────
 CASE="unchanged file"
