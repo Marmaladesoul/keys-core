@@ -362,6 +362,7 @@ struct NetState {
     clock: u64,
     forgotten: Vec<(NodeId, DocId, NodeId)>,
     network_changes: u64,
+    rounds_held: bool,
     drops_started: Vec<(NodeId, DocId)>,
     opens: Vec<(NodeId, DocId)>,
     /// Every fetch: the hash and the most bytes it would take.
@@ -444,6 +445,42 @@ impl FakeNet {
             doc,
             event: DocEvent::SyncFinished { peer, end },
         });
+    }
+
+    /// `node` has just opened `doc`: a round with each other node that has
+    /// it open finishes, on both sides, unless [`Self::hold_rounds`].
+    fn first_rounds(&self, node: NodeId, doc: DocId) {
+        let ended: Vec<_> = {
+            let net = lock(&self.0);
+            if net.rounds_held {
+                return;
+            }
+            let open = |n: &&NodeState| n.bound && n.open.contains(&doc);
+            let Some(sink) = net.nodes.get(&node).filter(open).map(|n| n.sink.clone()) else {
+                return;
+            };
+            (net.nodes.iter())
+                .filter(|(other, n)| **other != node && open(n))
+                .flat_map(|(other, n)| [(sink.clone(), *other), (n.sink.clone(), node)])
+                .collect()
+        };
+        for (sink, peer) in ended {
+            if let Some(sink) = sink {
+                sink.send(TransportEvent::Doc {
+                    doc,
+                    event: DocEvent::SyncFinished {
+                        peer,
+                        end: RoundEnd::Synced,
+                    },
+                });
+            }
+        }
+    }
+
+    /// Opening a document finishes no round from now on: a test says when
+    /// one ends ([`Self::round_ended`]).
+    pub fn hold_rounds(&self) {
+        lock(&self.0).rounds_held = true;
     }
 
     /// Writes `count` small entries under `author`, each under its own key,
@@ -810,10 +847,13 @@ impl FakeTransport {
     }
 
     fn open(&self, doc: DocId) {
-        let mut net = lock(&self.net.0);
-        let state = net.nodes.entry(self.node).or_default();
-        state.store.insert(doc);
-        state.open.insert(doc);
+        {
+            let mut net = lock(&self.net.0);
+            let state = net.nodes.entry(self.node).or_default();
+            state.store.insert(doc);
+            state.open.insert(doc);
+        }
+        self.net.first_rounds(self.node, doc);
     }
 }
 
@@ -881,6 +921,8 @@ impl Transport for FakeTransport {
             return Err(TransportError::DocMissing);
         }
         state.open.insert(doc);
+        drop(net);
+        self.net.first_rounds(self.node, doc);
         Ok(())
     }
 

@@ -60,7 +60,9 @@ pub struct VaultSyncWanted {
 pub enum SyncHint {
     /// The screen unlocked, so a locked identity store may now be readable.
     ScreenUnlocked,
-    /// The network path changed.
+    /// The network path changed, or the device woke: what peers had before
+    /// no longer counts as the account's latest, so a client that doesn't
+    /// give this on waking may take a vault up from an old read.
     NetworkChanged,
     /// The app came to the foreground.
     AppForeground,
@@ -172,8 +174,10 @@ pub enum VerbError {
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
     /// The account's fleet document hasn't been read enough yet (nothing
-    /// read since it was named, the latest read missed entries, or a fleet
-    /// write of this device's isn't in it yet), so what the verb needs from
+    /// read since it was named, the latest read missed entries, a fleet
+    /// write of this device's isn't in it yet, or, to take up a vault
+    /// switched on here, no peer has synced it with this device since the
+    /// node started or the network changed), so what the verb needs from
     /// it can't be told. Ask again once it has been read;
     /// [`SyncService::remove`] is not the answer to this.
     #[error("the fleet document hasn't been read enough yet")]

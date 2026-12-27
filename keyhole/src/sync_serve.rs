@@ -86,9 +86,6 @@
 //! With `--add-back`, as a client does when the user adds back a vault a
 //! switch-off let go here, it first writes this device's own switch-on
 //! (the core's `write_switch`) over the switch-off that stands for it.
-//! With `--switched-on-at-epoch`, it waits until it reads the vault at that
-//! epoch, as a device online a while does: one just back takes up what it
-//! last read, and joining a document the others have left since fails.
 //! A device with no copy (no file at `--vault`) keeps the keyfile at
 //! `--keyfile` and takes the password instead, whatever `$KEYHOLE_PASSWORD`
 //! holds, and before it can open the vault takes a first copy (the core's `take_first_copy`), asked again each time the
@@ -343,9 +340,6 @@ pub struct Serve {
     /// device over a switch-off that stands for it, as a client does when
     /// the user adds the vault back.
     pub add_back: bool,
-    /// With `--switched-on`, take the vault up only once this device reads
-    /// it in the account at this epoch.
-    pub switched_on_at_epoch: Option<u64>,
     /// What the run does with a document a verb put the vault on.
     pub recording: Recording,
     /// Devices of other accounts that write the vault, whose copies the run
@@ -1941,16 +1935,12 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
     }
     let fleet_vault = loop {
         match service.switched_on().await {
-            Ok(vaults)
-                if vaults
-                    .first()
-                    .is_some_and(|vault| at_epoch(service, vault, serve.switched_on_at_epoch)) =>
-            {
+            Ok(vaults) if !vaults.is_empty() => {
                 println!("serve: switched on here {}", vaults.len());
                 break vaults[0].clone();
             }
             Ok(_) if tokio::time::Instant::now() < deadline => {}
-            Ok(_) => bail!("no vault was switched on for this device, or not at the epoch asked"),
+            Ok(_) => bail!("no vault was switched on for this device"),
             Err(error) if retry(&error) => {}
             Err(error) => bail!("listing the vaults switched on here refused ({error:?})"),
         }
@@ -2018,20 +2008,6 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
     drop_left_keyfiles(serve)?;
     println!("serve: took up switch-on doc {}", hex(&doc));
     Ok(true)
-}
-
-/// Whether this device reads `fleet_vault` in the account at `epoch`, if one
-/// was asked for. A vault's epoch only rises, so what the core reads next
-/// is at that epoch or above.
-fn at_epoch(service: &SyncService, fleet_vault: &[u8], epoch: Option<u64>) -> bool {
-    let Some(epoch) = epoch else {
-        return true;
-    };
-    service.account_status().read.is_some_and(|read| {
-        read.vaults
-            .iter()
-            .any(|vault| vault.vault_id == fleet_vault && vault.epoch == epoch)
-    })
 }
 
 /// Keeps `fleet_vault` as the vault's id in the account and names it in the
