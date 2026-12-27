@@ -774,18 +774,18 @@ pub(crate) mod written_not_recorded_tests {
     }
 
     pub(crate) fn synced() -> Synced {
+        let kdbx = Kdbx::create_empty_v4(&CompositeKey::from_password(PASSWORD.as_bytes()), "test")
+            .expect("create empty vault");
+        synced_to(&kdbx.save_to_bytes().expect("serialise vault"))
+    }
+
+    /// As [`synced`], to the vault file `file`, keyed by [`PASSWORD`].
+    pub(crate) fn synced_to(file: &[u8]) -> Synced {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("keys.db");
         let vault_path = dir.path().join("vault.kdbx");
 
-        // A fresh one-group vault file, keyed by the password the engine syncs
-        // with. The root group's UUID is read from the handle and handed to
-        // `create_entry` once the mirror has ingested the file.
-        let kdbx = Kdbx::create_empty_v4(&CompositeKey::from_password(PASSWORD.as_bytes()), "test")
-            .expect("create empty vault");
-        let root = kdbx.vault().root.id.0.to_string();
-        std::fs::write(&vault_path, kdbx.save_to_bytes().expect("serialise vault"))
-            .expect("write vault file");
+        std::fs::write(&vault_path, file).expect("write vault file");
 
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let engine = Engine::open(
@@ -804,6 +804,9 @@ pub(crate) mod written_not_recorded_tests {
                 None,
             ))
             .expect("first sync records the correspondence");
+        let groups = engine.group_tree().expect("groups");
+        let root = groups.into_iter().find(|g| g.parent_uuid.is_none());
+        let root = root.expect("a root group").uuid;
 
         Synced {
             _dir: dir,

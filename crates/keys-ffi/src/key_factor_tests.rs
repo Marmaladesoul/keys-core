@@ -12,7 +12,7 @@ use keepass_core::model::NewEntry;
 use crate::engine::Engine;
 use crate::save_owed::written_not_recorded_tests::{
     FixedKeys, NEW_PASSWORD, PASSWORD, Synced, drop_record_fault, install_record_fault, keyed_conn,
-    mutate, opens_under, synced,
+    mutate, opens_under, synced, synced_to,
 };
 use crate::{EngineError, KeyToKeep};
 
@@ -213,6 +213,46 @@ fn an_old_copy_with_a_matched_stat_doesnt_open_a_mirror_that_owes_a_write() {
         matches!(kept, Err(EngineError::MirrorOwesWrite)),
         "got {kept:?}"
     );
+}
+
+/// A vault made by an app that gives its root group no UUID is named after
+/// its file's header, which anyone with a copy can read. So a vault of their
+/// own can carry the same name, under a password of their own.
+#[test]
+fn a_vault_forged_from_a_copys_header_opens_nothing() {
+    const THEIRS: &str = "a password of their own";
+    let empty_vault_file = |password: &str, root: uuid::Uuid| {
+        let key = CompositeKey::from_password(password.as_bytes());
+        let mut kdbx = Kdbx::create_empty_v4(&key, "test").expect("create");
+        let mut vault = kdbx.vault().clone();
+        vault.root.id = keepass_core::model::GroupId(root);
+        kdbx.replace_vault(vault);
+        kdbx.save_to_bytes().expect("serialise")
+    };
+    let copy = empty_vault_file(PASSWORD, uuid::Uuid::nil());
+    let header = Kdbx::open_from_bytes(copy.clone())
+        .expect("open")
+        .read_header()
+        .expect("header");
+    let name = keys_engine::identity::stamped_root_uuid(&header.header().master_seed.0);
+    let forged = empty_vault_file(THEIRS, name);
+
+    let s = synced_to(&copy);
+    assert_eq!(s.root, name.to_string(), "the vault took the name forged");
+    for owes_a_write in [false, true] {
+        s.save(PASSWORD).expect("save");
+        let good = s.file();
+        if owes_a_write {
+            mutate(&s);
+        }
+        s.put_back(&forged);
+        assert_refused(&s.sync(THEIRS));
+        s.put_back_with_the_recorded_stat(&forged);
+        assert_refused(&s.ingest(THEIRS));
+        s.put_back(&good);
+        s.sync(PASSWORD)
+            .expect("the vault's own file is still taken");
+    }
 }
 
 /// With the vault's file gone there is nothing for a password to open, so
