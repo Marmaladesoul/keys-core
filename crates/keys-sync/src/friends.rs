@@ -86,7 +86,7 @@ use keys_account::friendship::{
 use keys_account::{DeviceEnrolment, Roster};
 use keys_pairing::AccountKeys;
 
-use crate::fleet::{self, FetchLimits, Fetching, Missed, ReadFailure};
+use crate::fleet::{self, Allowances, FetchLimits, Fetching, Missed, ReadFailure};
 use crate::ids::{AuthorId, DocId};
 use crate::state_file::MAX_KEPT_FRIENDSHIP_ENTRIES;
 use crate::transport::{
@@ -237,6 +237,10 @@ pub(crate) struct FriendReadInput {
     pub(crate) call_timeout: Duration,
     pub(crate) patience: Duration,
     pub(crate) deadline: Duration,
+    /// The friendship's fetches, kept from read to read, and to serving it
+    /// once it ends, so its allowances carry over.
+    pub(crate) fetching: Arc<tokio::sync::Mutex<Fetching>>,
+    pub(crate) allowances: Allowances,
 }
 
 /// Which of the writers it doesn't know a read looks at: the next few in
@@ -368,7 +372,7 @@ pub(crate) async fn read<T: Transport>(
         return Err(ReadFailure::Mismatch);
     }
     let doc = reader.friend.doc();
-    let mut known = input.our_writers;
+    let mut known = input.our_writers.clone();
     known.extend(authors(&read.theirs));
     let listed = fleet::list_by(
         &transport,
@@ -386,9 +390,12 @@ pub(crate) async fn read<T: Transport>(
         patience: input.patience,
         quiet: input.deadline,
         deadline,
-        allowances: None,
+        allowances: Some(input.allowances),
     };
-    let mut fetching = Fetching::default();
+    let mut fetching = input.fetching.lock().await;
+    fetching.exempt = input.our_writers.clone();
+    // Taken afresh: a writer unknown before may be the friend's now.
+    fetching.unknown.clear();
     let others = Writers::Except(known);
     let mut asked = BTreeSet::new();
     let mut got_to = None;
@@ -435,6 +442,7 @@ pub(crate) async fn read<T: Transport>(
 /// Fetches, unread, whatever is under `wanted` in the document of an ended
 /// friendship, so this device can serve it. The document's key is gone with
 /// the Person's link.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn hold<T: Transport>(
     transport: Arc<T>,
     doc: DocId,
@@ -443,6 +451,8 @@ pub(crate) async fn hold<T: Transport>(
     call_timeout: Duration,
     patience: Duration,
     deadline: Duration,
+    fetching: Arc<tokio::sync::Mutex<Fetching>>,
+    allowances: Allowances,
 ) -> Result<(), ReadFailure> {
     let listed = fleet::list_by(
         &transport,
@@ -459,13 +469,16 @@ pub(crate) async fn hold<T: Transport>(
         patience,
         quiet: deadline,
         deadline: tokio::time::Instant::now() + deadline,
-        allowances: None,
+        allowances: Some(allowances),
     };
+    let mut fetching = fetching.lock().await;
+    fetching.exempt = our_writers.clone();
     let others = Writers::Except(our_writers);
     let keys = &wanted.wanted;
     let unknown = look_at(&transport, doc, keys, &others, &Turn::default(), limits).await?;
+    fetching.unknown = unknown.entries.iter().map(|e| e.author).collect();
     let entries = under(&listed.entries, keys).chain(unknown.entries);
-    let got = fleet::fetch(&transport, doc, entries, limits, &mut Fetching::default()).await?;
+    let got = fleet::fetch(&transport, doc, entries, limits, &mut fetching).await?;
     if listed.incomplete || unknown.incomplete || got.missed != Missed::Nothing {
         return Err(ReadFailure::Transport(TransportError::ContentUnavailable));
     }

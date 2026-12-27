@@ -131,6 +131,22 @@ pub const FLEET_WRITER_ALLOWANCE: Rate = Rate {
 /// writer.
 pub const FLEET_OTHERS_ALLOWANCE: Rate = FLEET_WRITER_ALLOWANCE;
 
+/// What a friendship's reads may take at once from the friend's devices:
+/// more than a whole read of the friendship takes by its entry caps, about
+/// 10.3 MB.
+const FRIENDSHIP_BURST_BYTES: u64 = 12 * 1024 * 1024;
+/// What a friend's known devices, together, may cost a friendship's reads:
+/// [`FRIENDSHIP_BURST_BYTES`] at once, then 1 MiB an hour. This account's
+/// own writers there are never charged.
+pub const FRIENDSHIP_FRIEND_ALLOWANCE: Rate = Rate {
+    burst: FRIENDSHIP_BURST_BYTES / ALLOWANCE_UNIT_BYTES,
+    refill: per_hour(1024),
+};
+/// What a friendship's unknown writers, together, may cost: as the
+/// friend's devices, from an allowance of their own, so none of them can
+/// spend the friend's.
+pub const FRIENDSHIP_OTHERS_ALLOWANCE: Rate = FRIENDSHIP_FRIEND_ALLOWANCE;
+
 /// One unit back every so often, `units` an hour.
 const fn per_hour(units: u64) -> Duration {
     const NANOS_AN_HOUR: u64 = 3_600_000_000_000;
@@ -194,6 +210,10 @@ pub struct Tunables {
     pub fleet_writer_allowance: Rate,
     /// The fleet's unknown writers', together.
     pub fleet_others_allowance: Rate,
+    /// A friend's known devices', together, in each friendship.
+    pub friendship_friend_allowance: Rate,
+    /// A friendship's unknown writers', together.
+    pub friendship_others_allowance: Rate,
 }
 
 impl Tunables {
@@ -239,6 +259,8 @@ impl Default for Tunables {
             release_ask_retry: RELEASE_ASK_RETRY,
             fleet_writer_allowance: FLEET_WRITER_ALLOWANCE,
             fleet_others_allowance: FLEET_OTHERS_ALLOWANCE,
+            friendship_friend_allowance: FRIENDSHIP_FRIEND_ALLOWANCE,
+            friendship_others_allowance: FRIENDSHIP_OTHERS_ALLOWANCE,
         }
     }
 }
