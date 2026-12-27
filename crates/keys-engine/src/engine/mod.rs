@@ -1285,7 +1285,6 @@ impl Engine {
         file: &crate::save::VouchedFile,
         header: &keepass_core::format::OuterHeader,
         seq_at_start: i64,
-        factors: &crate::save::KeyFactorRecord,
     ) -> Result<(), EngineError> {
         // Test seam: let a test fully save from another connection here, in the
         // window between `save_inner`'s record and this settle's lock.
@@ -1298,7 +1297,8 @@ impl Engine {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let still_holds = crate::PersistenceState::read(&tx)?.mutation_seq == seq_at_start;
         crate::meta::refresh_kdbx_outer_header_facts(&tx, header)?;
-        write_kdbx_correspondence(&tx, file, Some(factors))?;
+        // The save recorded the key factors.
+        write_kdbx_correspondence(&tx, file, None)?;
         let settled = if still_holds {
             // The only write since the projection is this transaction's own
             // facts; settle past exactly them.

@@ -134,10 +134,7 @@ KEYHOLE_PASSWORD="$B" "$KEYHOLE" --at 3000000 create-entry "$VAULT" "AlsoB" \
     || fail "a normal edit under the current password B was refused"
 
 # ---------------------------------------------------------------------
-# The accepted boundary (no migration): a mirror with NO record has
-# nothing to refuse against and takes the file as-is. Put the old A copy
-# back and wipe the mirror — A must open, documenting exactly where the
-# protection stops.
+# The limit: a mirror with no record takes the file as it is.
 # ---------------------------------------------------------------------
 cp "$TMP/old-under-A.kdbx" "$VAULT"
 touch -t 203001010000 "$VAULT"

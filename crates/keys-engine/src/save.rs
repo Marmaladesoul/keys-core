@@ -516,10 +516,8 @@ pub(crate) fn save_new(
     // display could read stale until a reconcile; the data is intact.)
     // Surface it typed so the caller keeps the new file rather than treating
     // the save as failed.
-    KeyFactorRecord::of(kdbx)
-        .and_then(|factors| {
-            engine.settle_new_file(&written, kdbx.outer_header(), seq_at_start, &factors)
-        })
+    engine
+        .settle_new_file(&written, kdbx.outer_header(), seq_at_start)
         .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;
     Ok(())
 }
@@ -551,29 +549,33 @@ pub struct NewEnvelopeSettings {
 /// Only [`NewEnvelopeSettings::mint`] makes one.
 pub struct NewEnvelope {
     kdbx: Kdbx<Unlocked>,
-    /// The key, as the mirror recorded it if it's the vault's.
+    /// The key, as the mirror recorded it, if it recorded one.
     key: KeyFactorRecord,
 }
 
 impl NewEnvelopeSettings {
     /// Mint an empty KDBX4 envelope keyed by `key`: AES-256-CBC, these KDF
     /// settings, every seed fresh. Slow: it runs the key derivation, and once
-    /// more to look `key` up among the vault's. Any other is refused when it's
-    /// saved.
+    /// more to look `key` up among the vault's.
     ///
     /// # Errors
     ///
+    /// [`EngineError::OtherKeyFactors`] if `key` isn't the vault's;
     /// [`EngineError::Serialise`] if the OS random source or a derivation
     /// fails.
     pub fn mint(&self, key: &CompositeKey) -> Result<NewEnvelope, EngineError> {
+        // Looked up here, while the key is at hand: the envelope's salt will be
+        // new, so the save can't tell from the envelope whose key it is.
+        let recorded = KeyFactorRecord::opened_by(key, &self.accepted)?;
+        if recorded.is_none() && !self.accepted.is_empty() {
+            return Err(EngineError::OtherKeyFactors);
+        }
         // The name is never written: a save replaces the empty vault's
         // contents, name and root group included.
         let kdbx = Kdbx::create_empty_v4(key, "")
             .and_then(|mut kdbx| kdbx.rekey_with_kdf(key, &self.kdf).map(|()| kdbx))
             .map_err(|e| EngineError::Serialise(format!("create a new vault envelope: {e}")))?;
-        // The envelope's salt is new, so the save can't tell from the envelope
-        // whether this is the vault's key.
-        let key = match KeyFactorRecord::opened_by(key, &self.accepted)? {
+        let key = match recorded {
             Some(recorded) => recorded,
             None => KeyFactorRecord::of(&kdbx)?,
         };
