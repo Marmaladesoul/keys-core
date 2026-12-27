@@ -92,9 +92,9 @@ PII_EXEMPT_FILES=("scripts/gates.sh" ".gitignore" "CLAUDE.md")
 # checks that they run every gate here, and nothing besides.
 GATING_WORKFLOWS=(".github/workflows/ci.yml" ".github/workflows/formal.yml" ".github/workflows/secret-scan.yml")
 
-# Every gate, in the order CI runs them: the build + test job, then the iOS,
-# Android, MSRV, audit, deny and vet jobs of ci.yml, then formal.yml and
-# secret-scan.yml.
+# Every gate, in the order CI runs them: the "fmt, clippy, test, doc" job and
+# the keyhole parts, then the iOS, Android, MSRV, audit, deny and vet jobs of
+# ci.yml, then formal.yml and secret-scan.yml.
 GATES=(
     workflow-sync
     fmt
@@ -189,6 +189,13 @@ gate_workflow_sync() {
             sed -nE 's/^< (.*)/  not run by any workflow: \1/p; s/^> (.*)/  run by a workflow but not a gate here: \1/p'
         return 1
     fi
+    # The keyhole build alone also calls the keyhole gate, so check that the
+    # parts' results are checked too: without that the scenarios could go
+    # unrun.
+    grep -qF 'scripts/check-keyhole-parts.sh' .github/workflows/ci.yml || {
+        echo "ci.yml no longer checks that the keyhole parts ran every scenario (scripts/check-keyhole-parts.sh)"
+        return 1
+    }
     stray="$(grep -nE '(cargo +(\+[^ ]+ +)?(fmt|clippy|test|nextest|check|build|doc|audit|deny|vet)|run-all\.sh|formal/run\.sh|gitleaks +detect|git +grep)' \
         "${GATING_WORKFLOWS[@]}" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|- name:|name:)' || true)"
     if [ -n "$stray" ]; then
