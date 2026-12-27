@@ -9,9 +9,9 @@
 #
 # Alice runs Lost or Stolen with the recovery code, keeping Bob and Dave.
 # She makes new account identity and encryption keys under the same recovery
-# key, re-keys every vault Carol may hold and every vault she holds herself
-# (`shared` and `mine`), and moves the account to a new fleet document under
-# the new identity key. Into the old document she writes the new fleet key
+# key, re-keys every vault she holds herself (`shared` and `mine`), leaves
+# `bobs` out of the account, and moves it to a new fleet document under the
+# new identity key. Into the old document she writes the new fleet key
 # and ticket for Bob, Dave and herself, and the replacement the recovery key
 # signed, which removes Carol by not naming her. Bob follows
 # unlocked and takes the new account keys up at once; Dave follows locked,
@@ -76,7 +76,8 @@ backed_up() {
 
 # lost <label> code|nocode <follower[:flags]>...: Alice runs Lost or Stolen
 # with the recovery code or without it, keeping the followers, while each
-# follows and Carol watches, a process each, in the room $ROOM. Output in
+# follows and Carol watches, a process each, in the room $ROOM. Alice has no
+# copy of `bobs`, so it is left out of the new document. Output in
 # $WORK/<label>-<who>.out.
 lost() {
     local label="$1" code=()
@@ -90,7 +91,7 @@ lost() {
         [ "$spec" = "$who" ] || flags="${spec#*:}"
         # shellcheck disable=SC2086
         "$KEYHOLE" account-follow "$ROOM/$who" --rendezvous "$rendezvous" --serving alice \
-            $flags >"$WORK/$label-$who.out" 2>&1 &
+            --written-off bobs $flags >"$WORK/$label-$who.out" 2>&1 &
         pids+=($!)
         names+=("$who")
         awaits+=(--await "$who")
@@ -157,6 +158,9 @@ out honest alice
 expect "alice: re-keyed shared"
 expect "alice: re-keyed mine"
 refute_re "re-keyed bobs"
+# The setup's devices write no word of what they hold, so nobody is named.
+expect_line_re '^alice: leaves out bobs held-by=$'
+refute_re "^alice: vault bobs"
 expect "alice: replaced the account keys epoch=1 removed=carol"
 moved_on alice
 expect "alice: done"
@@ -346,4 +350,4 @@ for who in bob dave; do
 done
 echo "ok: a backup key behind catches up"
 
-echo "PASS: Lost or Stolen replaces the account's identity and encryption keys under the recovery code; every vault the lost device may hold and every vault the device running it holds is re-keyed; the remaining devices follow the recovery-signed replacement to a new fleet document read as the new identity's, locked or not, and take the new account keys up once unlocked, across a close and reopen; the lost device is removed and can't follow; devices a thief tombstoned with the old identity key first are reinstated by the replacement that names them, which without the recovery code is refused; and without the code the old identity key signs a replacement the remaining devices follow just the same; and every remaining device's backup key follows the replacement, so each keeps writing backups the code opens, ranked above the lost device's; one set up again apart from the device that ran it says it is out of step and can't run Lost or Stolen with the code until the code sets it up again; and one behind the device that ran it catches up"
+echo "PASS: Lost or Stolen replaces the account's identity and encryption keys under the recovery code; every vault the device running it holds is re-keyed, and one it doesn't is left out; the remaining devices follow the recovery-signed replacement to a new fleet document read as the new identity's, locked or not, and take the new account keys up once unlocked, across a close and reopen; the lost device is removed and can't follow; devices a thief tombstoned with the old identity key first are reinstated by the replacement that names them, which without the recovery code is refused; and without the code the old identity key signs a replacement the remaining devices follow just the same; and every remaining device's backup key follows the replacement, so each keeps writing backups the code opens, ranked above the lost device's; one set up again apart from the device that ran it says it is out of step and can't run Lost or Stolen with the code until the code sets it up again; and one behind the device that ran it catches up"

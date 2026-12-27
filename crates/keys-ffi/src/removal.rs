@@ -62,11 +62,12 @@
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use keys_account::fleet::{
-    self, CodeAuthority, FleetRecord, FleetView, LostOrStolenPlan, MAX_FLEET_TICKET_BYTES,
-    MovedFrom, NewAccount, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
+    self, CodeAuthority, FleetRecord, FleetView, LeftOutVault, LostOrStolenPlan,
+    MAX_FLEET_TICKET_BYTES, MovedFrom, NewAccount, NewFleet, NotTheOldDocument, RekeyedVault,
     RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
 };
 use keys_account::statement::DOC_ID_BYTES;
@@ -576,41 +577,34 @@ impl FleetSuccession {
         Ok(Arc::new(FleetRemovalPlan { plan, writes }))
     }
 
-    /// The vaults, by id, that Lost or Stolen keeping the devices
-    /// `survivors` re-keys, run by the device `me`: each a removed device
-    /// may hold (every current device not among `survivors`), and each `me`
-    /// may hold, as this read has it; every indexed vault if the read
-    /// missed entries (`read`), since what it missed may be which vaults
-    /// the removed devices hold. Pass every vault `me` holds as well: one
-    /// the old identity key tombstoned it from doesn't show here.
+    /// The vaults Lost or Stolen would leave out of the account, in ascending
+    /// order of id, run by the device `me` re-keying the vaults `rekeyed`
+    /// (those it holds and can open) and keeping the devices `survivors`,
+    /// as this read has it. Each stops syncing on every device, its file
+    /// staying where it is, until the user adds it to the account again.
+    ///
+    /// Show these before running it, each with the devices that hold it:
+    /// the user can open a vault here that `me` holds, or run Lost or Stolen
+    /// from another device that holds it.
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidKeyLength`].
-    pub fn vaults_to_rekey_when_lost(
+    /// [`AccountFfiError::InvalidKeyLength`],
+    /// [`AccountFfiError::InvalidVaultIdLength`].
+    pub fn vaults_left_out(
         &self,
         me: Arc<DeviceSyncKeys>,
+        rekeyed: Vec<Vec<u8>>,
         survivors: Vec<Vec<u8>>,
-        read: FleetReadCompleteness,
-    ) -> Result<Vec<Vec<u8>>, AccountFfiError> {
-        let me = me.inner.device_id();
-        let survivors = ids(&survivors)?;
-        let removed: Vec<DeviceId> = self
-            .view
-            .devices
+    ) -> Result<Vec<FleetLeftOutVault>, AccountFfiError> {
+        let rekeyed = rekeyed
             .iter()
-            .map(|device| device.enrolment.device_id())
-            .filter(|device| *device != me && !survivors.contains(device))
-            .collect();
-        Ok(self
-            .view
-            .vaults
-            .iter()
-            .filter(|vault| {
-                read == FleetReadCompleteness::MissedEntries
-                    || vault.may_hold(&me)
-                    || removed.iter().any(|d| vault.may_hold(d))
-            })
-            .map(|vault| vault.vault_id.to_vec())
+            .map(|id| vault_id(id))
+            .collect::<Result<_, _>>()?;
+        let mut kept: BTreeSet<DeviceId> = ids(&survivors)?.into_iter().collect();
+        kept.insert(me.inner.device_id());
+        Ok(fleet::vaults_left_out(&self.view, &rekeyed, &kept)
+            .into_iter()
+            .map(Into::into)
             .collect())
     }
 
@@ -620,13 +614,12 @@ impl FleetSuccession {
     /// typed, `recovery_code`, or, for a user without it (`None`), under the
     /// old identity key, keeping the devices `survivors` and removing
     /// every other, run by this device (`me`) from this read, which must be
-    /// fresh and of the document this device is at. The new fleet document, its key, and the vaults re-keyed or written off are
-    /// as for [`Self::plan_removal`], every vault in
-    /// [`Self::vaults_to_rekey_when_lost`] among them. `read` says whether
-    /// the entries this read was made from were every entry of the document:
-    /// if not, every indexed vault must be re-keyed or written off (a vault
-    /// another survivor holds can't be written off, so it waits until this
-    /// device holds it).
+    /// fresh and of the document this device is at. The new fleet document, its
+    /// key, and the vaults re-keyed are as for [`Self::plan_removal`]:
+    /// give every vault this device holds and can open. Every other vault is
+    /// left out ([`Self::vaults_left_out`], and
+    /// `FleetLostOrStolenPlan::left_out` for what the plan did), as is one
+    /// this read doesn't let this device re-key.
     ///
     /// **Who remains is the user's choice**, by device as the client knows
     /// them from outside the fleet: with the old identity key a thief can
@@ -662,15 +655,14 @@ impl FleetSuccession {
     ///
     /// **This device re-keys only vaults it holds**, as for
     /// [`Self::plan_removal`], but the read can't check it: the old identity
-    /// key can make the read show this device holding nothing. Switch a
-    /// vault in [`Self::vaults_to_rekey_when_lost`] that it doesn't hold onto
-    /// it first, or write it off; never re-key one it doesn't hold, which
-    /// would move the account to an empty document.
+    /// key can make the read show this device holding nothing. Never re-key
+    /// one it doesn't hold, which would move the account to an empty
+    /// document.
     ///
     /// # Errors
     /// As [`Self::plan_removal`] but never
-    /// [`AccountFfiError::RemovalOutOfStep`] or
-    /// [`AccountFfiError::RemovalNotHeldByRemover`], and
+    /// [`AccountFfiError::RemovalOutOfStep`] or one about a vault this device
+    /// can't re-key, and
     /// [`AccountFfiError::RemovalNotTheRecoveryKey`] if `recovery_code`
     /// isn't this account's or `new_account` isn't new keys under it;
     /// [`AccountFfiError::RemovalBackupKeyNotVouched`] if, with it,
@@ -699,8 +691,6 @@ impl FleetSuccession {
         new_key: Arc<FleetKey>,
         new_ticket: Vec<u8>,
         rekeyed: Vec<RekeyedVaultInput>,
-        written_off: Vec<Vec<u8>>,
-        read: FleetReadCompleteness,
     ) -> Result<Arc<FleetLostOrStolenPlan>, AccountFfiError> {
         let account_recovery = account.inner.recovery_public_key();
         let recovery = recovery_code
@@ -719,7 +709,7 @@ impl FleetSuccession {
             &me.inner.device_id(),
         )?;
         let survivors = ids(&survivors)?;
-        let inputs = self.removal_inputs(&new_key, new_ticket, rekeyed, written_off)?;
+        let inputs = self.removal_inputs(&new_key, new_ticket, rekeyed, Vec::new())?;
         let plan = fleet::plan_lost_or_stolen(
             &self.view,
             &Remover {
@@ -736,8 +726,6 @@ impl FleetSuccession {
             &survivors,
             &inputs.new_fleet(&new_key),
             &inputs.rekeyed()?,
-            &inputs.written_off,
-            read.into(),
             write_access,
         )?;
         let writes = self.writes(me, new_key, inputs.new_doc_id);
@@ -1057,6 +1045,13 @@ impl FleetLostOrStolenPlan {
         self.writes.new_doc_id.to_vec()
     }
 
+    /// The vaults the new document leaves out, for the user to add to the
+    /// account again.
+    #[must_use]
+    pub fn left_out(&self) -> Vec<FleetLeftOutVault> {
+        self.plan.left_out.iter().cloned().map(Into::into).collect()
+    }
+
     /// The new document's entries, as for
     /// [`FleetRemovalPlan::seal_new_doc`]: write them first.
     ///
@@ -1101,21 +1096,24 @@ pub struct FleetUnindexedVault {
     pub names: Vec<Vec<u8>>,
 }
 
-/// Whether the entries a read was made from were every entry of the fleet
-/// document: every entry listed (none past a listing's cap) and fetched.
-#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FleetReadCompleteness {
-    /// Every entry.
-    Whole,
-    /// Some entries weren't listed or fetched.
-    MissedEntries,
+/// A vault Lost or Stolen leaves out of the account
+/// ([`FleetSuccession::vaults_left_out`]).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct FleetLeftOutVault {
+    pub vault_id: Vec<u8>,
+    /// The devices that stay and say themselves they hold it, ascending.
+    pub held_by: Vec<Vec<u8>>,
 }
 
-impl From<FleetReadCompleteness> for ReadCompleteness {
-    fn from(read: FleetReadCompleteness) -> Self {
-        match read {
-            FleetReadCompleteness::Whole => Self::Whole,
-            FleetReadCompleteness::MissedEntries => Self::MissedEntries,
+impl From<LeftOutVault> for FleetLeftOutVault {
+    fn from(vault: LeftOutVault) -> Self {
+        Self {
+            vault_id: vault.vault_id.to_vec(),
+            held_by: vault
+                .held_by
+                .iter()
+                .map(|device| device.as_bytes().to_vec())
+                .collect(),
         }
     }
 }

@@ -977,32 +977,20 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
         .transpose()?;
     let mut old = Fleet::open(dir)?;
     old.open_doc(&me).await?;
-    let (old_read, completeness) = old.read_noting_misses(&me).await?;
+    let old_read = old.read(&me).await?;
     let survivors = options
         .keep
         .iter()
         .map(|name| names.id(name))
         .collect::<Result<Vec<_>>>()?;
 
-    // Every vault a removed device may hold, and every vault this device
-    // holds (the old identity key may have tombstoned it, so the read
-    // doesn't show what it holds).
+    // Every vault this device holds, by its own record: the old identity key
+    // may have tombstoned it, so the read doesn't show what it holds.
     let held_before = held(dir)?;
-    let mut to_rekey: BTreeSet<Vec<u8>> = old_read
-        .succession
-        .vaults_to_rekey_when_lost(me.sync_keys.clone(), survivors.clone(), completeness)?
-        .into_iter()
-        .collect();
-    to_rekey.extend(held_before.iter().map(|vault| vault.vault_id.clone()));
-    // The read can't say what this device holds, so it re-keys only what it
-    // holds: a vault only a removed device and others hold is switched onto
-    // it first.
-    if to_rekey
+    let to_rekey: BTreeSet<Vec<u8>> = held_before
         .iter()
-        .any(|id| !held_before.iter().any(|vault| vault.vault_id == *id))
-    {
-        bail!("{who}: a vault to re-key isn't held here; switch it onto this device first");
-    }
+        .map(|vault| vault.vault_id.clone())
+        .collect();
     let mut remaining: Vec<&str> = options.keep.iter().map(String::as_str).collect();
     remaining.push(who);
     let rekeyed = rekey_for(&me, &to_rekey, &remaining, &names, &held_before).await?;
@@ -1026,12 +1014,20 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
         new_key.clone(),
         new_ticket.into_bytes(),
         rekeyed,
-        Vec::new(),
-        completeness,
     ) {
         Ok(plan) => plan,
         Err(error) => return refused(&me, &error).await,
     };
+
+    for vault in plan.left_out() {
+        let mut held_by: Vec<&str> = vault.held_by.iter().map(|id| names.device(id)).collect();
+        held_by.sort_unstable();
+        println!(
+            "{who}: leaves out {} held-by={}",
+            vault_named(&vault.vault_id),
+            held_by.join(",")
+        );
+    }
 
     let new_public = new_account.public_keys();
     let mut new = Fleet {
@@ -1495,7 +1491,8 @@ pub async fn unlock(dir: &Path) -> Result<()> {
                     println!("{who}: opened {} keyfile-key=yes password=yes", vault.name);
                 }
             }
-            Err(AccountFfiError::VaultSecretsNotOpened) => {}
+            // Not a member, or the vault was left out of the account.
+            Err(AccountFfiError::VaultSecretsNotOpened | AccountFfiError::VaultUnknown) => {}
             Err(error) => return Err(error.into()),
         }
     }

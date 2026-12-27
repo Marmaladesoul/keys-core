@@ -41,10 +41,10 @@ use keys_ffi::keys_iroh_sync::{
     pairing_target_from_advertisement,
 };
 use keys_ffi::{
-    BackupKey, DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadCompleteness, FleetReadResult,
-    FleetRecordInput, PairingAccountKeys, PairingCredentials, PairingDeviceKeys,
-    PairingDisplaySheet, PairingSession, PairingTypeSheet, fleet_entry_max_bytes,
-    fleet_entry_to_fetch, generate_pairing_account, pairing_policy, read_fleet,
+    BackupKey, DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
+    PairingAccountKeys, PairingCredentials, PairingDeviceKeys, PairingDisplaySheet, PairingSession,
+    PairingTypeSheet, fleet_entry_max_bytes, fleet_entry_to_fetch, generate_pairing_account,
+    pairing_policy, read_fleet,
 };
 
 use keys_sync::{DocId, EventSink, NodeSecret, Transport, TransportBinder};
@@ -325,14 +325,6 @@ impl Fleet {
     /// nobody left to serve them, which then costs one fetch's deadline
     /// however many there are.
     pub(crate) async fn read(&mut self, device: &Device) -> Result<FleetReadResult> {
-        Ok(self.read_noting_misses(device).await?.0)
-    }
-
-    /// As [`Self::read`], also saying whether every entry was fetched.
-    pub(crate) async fn read_noting_misses(
-        &mut self,
-        device: &Device,
-    ) -> Result<(FleetReadResult, FleetReadCompleteness)> {
         let mut under_way = Vec::new();
         for entry in device.node.list_entries(self.doc.clone()).await? {
             if !fleet_entry_to_fetch(entry.size_bytes) {
@@ -346,11 +338,9 @@ impl Fleet {
             under_way.push((unhex(&entry.author)?, entry.key, fetch));
         }
         let mut fetched = Vec::new();
-        let mut completeness = FleetReadCompleteness::Whole;
         for (author, key, fetch) in under_way {
-            match fetch.await? {
-                Ok(value) => fetched.push(FleetEntryRecord { author, key, value }),
-                Err(_) => completeness = FleetReadCompleteness::MissedEntries,
+            if let Ok(value) = fetch.await? {
+                fetched.push(FleetEntryRecord { author, key, value });
             }
         }
         let read = read_fleet(
@@ -362,7 +352,7 @@ impl Fleet {
             fetched,
         )?;
         self.kept.clone_from(&read.kept);
-        Ok((read, completeness))
+        Ok(read)
     }
 
     /// Reads until the fleet holds both paired devices, each with its name

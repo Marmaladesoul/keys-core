@@ -829,23 +829,18 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`Self::remove_device`] is, but from a read that need only have
     /// missed nothing of the devices that remain (anything else may go
     /// unfetched or unlisted), and this device names itself by the
-    /// enrolment it stored when it paired. When that read missed anything,
-    /// every indexed vault must be among `request.rekeyed` or
-    /// `request.written_off`, since any may be one the removed devices
-    /// hold; see
+    /// enrolment it stored when it paired. See
     /// `keys_account::fleet::plan_lost_or_stolen` for who may remain and
     /// what each authority reaches.
     ///
-    /// This device re-keys only vaults it syncs, by their id in the
-    /// account, on the document the account indexes them at or (past an
-    /// epoch no remaining device holds) one below it, since it proves each
-    /// move with that document's write secret; and a vault a device that
-    /// remains may hold, or says it holds at any epoch, can't be written
-    /// off. So a vault the
-    /// removed devices may hold that this device doesn't sync, but another
-    /// device that remains does, is refused either way: switch its sync on
-    /// here and ask again once this device holds it, or run Lost or Stolen
-    /// from that other device.
+    /// This device re-keys the vaults of `request.rekeyed` it syncs, by
+    /// their id in the account, on the document the account indexes them at
+    /// or (past an epoch no remaining device holds) one below it, since it
+    /// proves each move with that document's write secret. Every other vault
+    /// is left out of the account's new document: each device stops syncing
+    /// it as it follows, and the user adds it again. Show which those are
+    /// first (`keys_account::fleet::vaults_left_out`), while the user can
+    /// still switch one on here, or run this from a device that holds it.
     ///
     /// On `Ok` the move carries the new identity: name it
     /// ([`Self::set_account`] with the new identity, the move's key and
@@ -865,14 +860,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// As [`Self::remove_device`] (with [`VerbError::FleetUnread`] until
     /// the read missed nothing of the devices that remain: a read under way
     /// while one of them writes can miss its newest entry, so ask again
-    /// after a moment, as the next read takes it); also
-    /// [`keys_account::fleet::RemovalRefused::VaultsNotRekeyed`] naming every
-    /// indexed vault not handled when the read missed anything;
-    /// [`keys_account::fleet::RemovalRefused::NotHeldByRemover`] for a
-    /// re-keyed vault this device doesn't sync on a document the move can
-    /// be proven from (as for [`Self::remove_device`]), and
-    /// [`keys_account::fleet::RemovalRefused::AnotherDeviceMayHold`] for a
-    /// written-off one a device that remains may hold (see above);
+    /// after a moment, as the next read takes it), but never for a vault;
     /// [`VerbError::NotEnrolled`] if
     /// `request.my_enrolment` isn't this device's, and
     /// [`keys_account::fleet::RemovalRefused::NotTheAccount`] if

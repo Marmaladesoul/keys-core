@@ -123,8 +123,8 @@ pub use people::{
 };
 pub use protector::{VaultFieldProtector, VaultProtectorError};
 pub use removal::{
-    FleetReadCompleteness, FleetRemovalPlan, FleetRemovalRace, FleetSuccession,
-    FleetUnindexedVault, FollowedFleet, RekeyedVaultInput, SealedFleetBatch,
+    FleetLeftOutVault, FleetRemovalPlan, FleetRemovalRace, FleetSuccession, FleetUnindexedVault,
+    FollowedFleet, RekeyedVaultInput, SealedFleetBatch,
 };
 pub use save_owed::{SaveOwedError, SaveOwedOutcome, SavedState};
 pub use sync_account::{

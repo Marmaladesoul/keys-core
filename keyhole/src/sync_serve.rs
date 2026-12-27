@@ -476,8 +476,7 @@ pub async fn run(serve: Serve) -> Result<()> {
     }
     if let Some(args) = &serve.lost_or_stolen {
         let rekeyed = moved_vault(device, args.rekey)?;
-        let written_off = written_off_vault(args.write_off_vault.as_deref())?;
-        sync_succession::lost_or_stolen(&service, device, args, rekeyed, written_off).await?;
+        sync_succession::lost_or_stolen(&service, device, args, rekeyed).await?;
     }
     if let Some(args) = &serve.rekey_vault {
         sync_succession::rekey_vault(&service, device, VAULT_ID, args).await?;

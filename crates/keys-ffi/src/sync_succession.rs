@@ -43,8 +43,9 @@
 //! document, as after any move.
 //!
 //! **Lost or Stolen** ([`SyncService::lost_or_stolen`]) runs the same way:
-//! the vaults to re-key come from
-//! [`crate::removal::FleetSuccession::vaults_to_rekey_when_lost`], and the
+//! the vaults to re-key are those this device holds and can open, every other
+//! vault is left out of the account
+//! ([`crate::removal::FleetSuccession::vaults_left_out`]), and the
 //! client makes the new account keys
 //! ([`crate::account::PairingAccountKeys::replaced`]) and keeps them before
 //! calling. The move carries the new identity: name the account with it,
@@ -407,13 +408,8 @@ impl SyncService {
     /// under the recovery key from `recovery_code`, which the user typed, or
     /// for a user without it (`None`) under the key being replaced. This
     /// device names itself by `my_enrolment`, the enrolment it stored when
-    /// it paired. `rekeyed` and `written_off` as for
-    /// [`Self::remove_device`], from
-    /// [`crate::removal::FleetSuccession::vaults_to_rekey_when_lost`]. The
-    /// service may run from a read that missed entries of devices it
-    /// removes; it then needs every indexed vault re-keyed or written off,
-    /// and refuses with [`SyncRemovalRefused::VaultsNotRekeyed`] naming the
-    /// ones not given: re-key (or write off) those as well and ask again.
+    /// it paired. `rekeyed` as for [`Self::remove_device`]: every vault this
+    /// device holds and can open.
     /// A user-present act: `account` is the account's keys.
     ///
     /// With the recovery code, the replacement signs the backup generation
@@ -426,11 +422,11 @@ impl SyncService {
     /// This device re-keys only vaults it syncs on the document the account
     /// indexes them at (or, past an epoch the account identity key alone
     /// moved a vault to, which no device that remains holds, on the one
-    /// below it that it still syncs), and can't write off one a device that
-    /// remains may hold, at any epoch. So a vault the removed devices may hold that this device
-    /// doesn't sync, but another device that remains does, is refused
-    /// either way: offer to switch its sync on here and ask again once this
-    /// device holds it, or to run Lost or Stolen from that other device.
+    /// below it that it still syncs). Every other vault is left out of the
+    /// account, one given in `rekeyed` included: each device stops syncing it
+    /// as it follows, and the user adds it again. Show those first, from
+    /// [`crate::removal::FleetSuccession::vaults_left_out`] on the account
+    /// status's read.
     ///
     /// On `Ok` the move carries the new identity: name it
     /// ([`SyncService::set_account`] with the new identity, the move's key
@@ -450,11 +446,7 @@ impl SyncService {
     /// [`SyncRemovalRefused::BackupKeyNotVouched`] if, with it, `backup_key`
     /// doesn't vouch for `account` (set it up again from the code first);
     /// [`SyncRemovalRefused::NotTheAccount`] if `account` isn't the account
-    /// as named; [`SyncRemovalRefused::NotHeldByRemover`] for a re-keyed
-    /// vault this device doesn't sync on a document the move can be proven
-    /// from, and
-    /// [`SyncRemovalRefused::AnotherDeviceMayHold`] for a written-off one a
-    /// device that remains may hold (see above);
+    /// as named;
     /// [`SyncVerbError::NotEnrolled`] if `my_enrolment` isn't this device's
     /// under `account`.
     #[allow(clippy::too_many_arguments)]
@@ -467,7 +459,6 @@ impl SyncService {
         backup_key: Option<Arc<BackupKey>>,
         my_enrolment: Vec<u8>,
         rekeyed: Vec<SyncRekeyedVault>,
-        written_off: Vec<Vec<u8>>,
     ) -> Result<SyncFleetMove, SyncVerbError> {
         let account_recovery = account.inner.recovery_public_key();
         let refused = |reason| SyncVerbError::RemovalRefused { reason };
@@ -499,14 +490,6 @@ impl SyncService {
             rekeyed: rekeyed
                 .into_iter()
                 .map(SyncRekeyedVault::into_sync)
-                .collect::<Result<_, _>>()?,
-            written_off: written_off
-                .iter()
-                .map(|id| {
-                    vault_id(id).map_err(|_| SyncVerbError::InvalidId {
-                        kind: SyncIdKind::Vault,
-                    })
-                })
                 .collect::<Result<_, _>>()?,
         };
         Ok(self.inner.lost_or_stolen(request).await?.into())
