@@ -1305,6 +1305,7 @@ pub(crate) async fn fetch<T: Transport>(
     limits: FetchLimits,
     fetching: &mut Fetching,
 ) -> Result<Fetched, ReadFailure> {
+    fetching.turn_covered_at = None;
     fetching.clear_ended()?;
     fetching.over_allowance.clear();
     let mut held_whole = Vec::new();
@@ -1328,7 +1329,6 @@ pub(crate) async fn fetch<T: Transport>(
             });
         }
     }
-    fetching.turn_covered_at = None;
     if fetching.friendship {
         fetching.hold_back_turn(&mut waiting, &mut outstanding, limits);
     }

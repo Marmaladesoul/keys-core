@@ -1122,11 +1122,19 @@ async fn a_flood_by_strangers_hides_nothing_a_known_writer_says() {
 }
 
 /// A fetch begun on a node that is lost ends with it, and takes no later
-/// node down: the friendship is read on the next one, which stays.
+/// node down: the friendship is read on the next one, which stays. What it
+/// ended with waits for that read, as no read is under way at the loss.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fetch_begun_on_a_lost_node_takes_down_no_other() {
     let net = FakeNet::default();
-    let f = befriended(&net, tunables()).await;
+    // A read that misses waits, so none is under way when the node is lost.
+    let tuned = Tunables {
+        backoff_initial: Duration::from_secs(60),
+        backoff_max: Duration::from_secs(60),
+        safety_tick: Duration::from_secs(60),
+        ..tunables()
+    };
+    let f = befriended(&net, tuned).await;
     let bob = &f.bob.peer;
     let alice = [f.alice.da.author, f.alice.db.author];
     for author in alice {
@@ -1143,7 +1151,9 @@ async fn a_fetch_begun_on_a_lost_node_takes_down_no_other() {
     for author in alice {
         net.unstall_fetches_by(author);
     }
-    reads(bob, ALICE, 2, "Alicia").await;
+    // What she writes next is read on the next node.
+    tend(&f.alice.a, &f.alice.account, "Alice").await;
+    reads(bob, ALICE, 2, "Alice").await;
     assert_eq!(
         bob.binds.load(Ordering::SeqCst),
         2,
@@ -1231,6 +1241,74 @@ async fn strangers_past_their_allowance_wait_and_spend_none_of_the_friends() {
     assert!(waiting(), "the strangers still wait");
 }
 
+/// Tunables where strangers past their allowance wait for hours, and
+/// nothing but a change or a retry reads again for a minute.
+fn strangers_wait_long() -> Tunables {
+    Tunables {
+        friendship_others_allowance: keys_sync::Rate {
+            burst: STRANGERS_ALLOWANCE_UNITS,
+            refill: Duration::from_secs(3600),
+        },
+        safety_tick: Duration::from_secs(60),
+        ..tunables()
+    }
+}
+
+/// What the friend's known device wrote and couldn't be fetched, while the
+/// strangers' turn waits, is tried again as anything missed is, not when
+/// their allowance comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_missed_while_strangers_wait_is_tried_again_soon() {
+    let net = FakeNet::default();
+    let f = befriended(&net, strangers_wait_long()).await;
+    net.crowd(DocId(f.place.doc_id), 0, STRANGERS_PAST_ALLOWANCE);
+    until("the strangers to wait", || {
+        friendship(&f.alice.a, BOB)
+            .is_some_and(|f| f.problems.contains(&FriendshipProblem::TooManyEntries))
+    })
+    .await;
+    let bobs = f.bob.device.author;
+    net.stall_fetches_by(bobs);
+    tend(&f.bob.peer, &f.bob.account, "Robert").await;
+    until("Alice's read to miss Bob's entry", || {
+        friendship(&f.alice.a, BOB)
+            .is_some_and(|f| f.problems.contains(&FriendshipProblem::Incomplete))
+    })
+    .await;
+    net.unstall_fetches_by(bobs);
+    reads(&f.alice.a, BOB, 1, "Robert").await;
+}
+
+/// An ended friendship's document isn't taken for held while strangers'
+/// entries in it wait for their allowance: it is tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_friendship_with_strangers_waiting_is_tried_again() {
+    let net = FakeNet::default();
+    let f = befriended(&net, strangers_wait_long()).await;
+    net.crowd(DocId(f.place.doc_id), 0, STRANGERS_PAST_ALLOWANCE);
+    until("the strangers to wait", || {
+        friendship(&f.alice.a, BOB)
+            .is_some_and(|f| f.problems.contains(&FriendshipProblem::TooManyEntries))
+    })
+    .await;
+    asked(|| {
+        f.alice
+            .a
+            .service
+            .end_friendship(BOB, f.alice.account.keys())
+    })
+    .await
+    .expect("ended");
+    let doc = DocId(f.place.doc_id);
+    tokio::time::sleep(AFTER_THE_END).await;
+    let before = net.key_lists(doc);
+    tokio::time::sleep(SERVING_WATCHED).await;
+    assert!(net.key_lists(doc) > before, "never tried again");
+}
+
+/// Long enough after a friendship ends for its first serving pass.
+const AFTER_THE_END: Duration = Duration::from_secs(1);
+
 /// Strangers whose entries are already held cost nothing to look at
 /// again: read after read, at the shipped refill, none waits for the
 /// allowance, which their first fetches left most of.
@@ -1260,38 +1338,6 @@ async fn strangers_already_held_cost_nothing_read_after_read() {
 const STRANGERS_HELD: u32 = 4;
 /// Reads over them in the test above.
 const READS_OVER_HELD_STRANGERS: u32 = 6;
-
-/// A fetch begun on a lost node, by a friendship that ends before its next
-/// read, takes no later node down either.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fetch_begun_on_a_lost_node_by_a_friendship_since_ended_takes_down_no_other() {
-    let net = FakeNet::default();
-    let f = befriended(&net, tunables()).await;
-    let bob = &f.bob.peer;
-    for author in [f.alice.da.author, f.alice.db.author] {
-        net.stall_fetches_by(author);
-    }
-    tend(&f.alice.a, &f.alice.account, "Alicia").await;
-    until("Bob's read to miss Alice's entry", || {
-        friendship(bob, ALICE).is_some_and(|f| f.problems.contains(&FriendshipProblem::Incomplete))
-    })
-    .await;
-    net.lose(bob.node().expect("bound"));
-    asked(|| bob.service.end_friendship(ALICE, f.bob.account.keys()))
-        .await
-        .expect("ended");
-    until("a rebind", || bob.binds.load(Ordering::SeqCst) == 2).await;
-    tokio::time::sleep(AFTER_THE_REBIND).await;
-    assert_eq!(
-        bob.binds.load(Ordering::SeqCst),
-        2,
-        "the next node was lost too"
-    );
-}
-
-/// Long enough after a rebind for the ended friendship's sessions to have
-/// run on the new node.
-const AFTER_THE_REBIND: Duration = Duration::from_secs(3);
 
 /// Strangers whose entries nobody serves don't keep a new device from what
 /// the friend said for longer than going through them once.

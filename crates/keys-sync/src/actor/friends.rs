@@ -779,9 +779,18 @@ impl<B: TransportBinder> Actor<B> {
         session.read_not_before = session.read_not_before.max(Some(rested));
         let (got_to, roll) = (outcome.got_to, outcome.roll);
         if let Some(covered_at) = outcome.unfunded {
-            // Only the writers it doesn't know wait; a change still reads.
+            // Only the writers it doesn't know wait; a change still reads,
+            // and what was missed is tried again as it would be.
             session.sweep.unfunded(roll);
-            session.read_retry_at = session.read_not_before.max(Some(covered_at));
+            if new {
+                session.sweep.changed();
+            }
+            let again = if outcome.incomplete {
+                covered_at.min(session.back_off(&tunables))
+            } else {
+                covered_at
+            };
+            session.read_retry_at = session.read_not_before.max(Some(again));
         } else {
             match session.sweep.read(got_to, roll, outcome.incomplete, new) {
                 ReadAgain::No => session.attempt = 0,
