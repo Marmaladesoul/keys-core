@@ -848,6 +848,27 @@ pub(super) fn next_epoch(old: &FleetView, vault: &FleetVault) -> Option<u64> {
         .checked_add(1)
 }
 
+/// Whether Lost or Stolen, keeping the devices that `remains`, can re-key the
+/// vault `vault_id` from the document `from_doc`, where the device running it
+/// holds it, as `old` has the vault: `old` indexes it, no remaining device
+/// would be stranded ([`check_proven_from`]), and its epoch can go higher.
+/// The one answer to which vaults go over, before a run as in it.
+pub(super) fn can_rekey(
+    old: &FleetView,
+    vault_id: &VaultId,
+    from_doc: &[u8; DOC_ID_BYTES],
+    remains: impl Fn(&DeviceId) -> bool,
+) -> bool {
+    old.vaults
+        .iter()
+        .find(|vault| vault.vault_id == *vault_id)
+        .is_some_and(|vault| {
+            let strands = vault.doc_id != *from_doc
+                && may_hold_at_epoch(vault, Counted::OnlyRemaining, remains);
+            !strands && next_epoch(old, vault).is_some()
+        })
+}
+
 /// A re-keyed vault's records in the new document: its next epoch, signed
 /// by `account`, and its secrets sealed by `by` to each chosen member, each
 /// one of the `remaining` devices.

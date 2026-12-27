@@ -579,7 +579,8 @@ impl FleetSuccession {
 
     /// The vaults Lost or Stolen would leave out of the account, in ascending
     /// order of id, run by the device `me` re-keying the vaults `rekeyed`
-    /// (those it holds and can open) and keeping the devices `survivors`,
+    /// (those it holds and can open, each on the document it syncs it on
+    /// now) and keeping the devices `survivors`,
     /// as this read has it. Each stops syncing on every device, its file
     /// staying where it is, until the user adds it to the account again.
     ///
@@ -593,13 +594,17 @@ impl FleetSuccession {
     pub fn vaults_left_out(
         &self,
         me: Arc<DeviceSyncKeys>,
-        rekeyed: Vec<Vec<u8>>,
+        rekeyed: Vec<FleetVaultHere>,
         survivors: Vec<Vec<u8>>,
     ) -> Result<Vec<FleetLeftOutVault>, AccountFfiError> {
         let rekeyed = rekeyed
             .iter()
-            .map(|id| vault_id(id))
-            .collect::<Result<_, _>>()?;
+            .map(|vault| {
+                let doc_id = <[u8; DOC_ID_BYTES]>::try_from(vault.doc_id.as_slice())
+                    .map_err(|_| AccountFfiError::InvalidKeyLength)?;
+                Ok((vault_id(&vault.vault_id)?, doc_id))
+            })
+            .collect::<Result<_, AccountFfiError>>()?;
         let mut kept: BTreeSet<DeviceId> = ids(&survivors)?.into_iter().collect();
         kept.insert(me.inner.device_id());
         Ok(fleet::vaults_left_out(&self.view, &rekeyed, &kept)
@@ -1094,6 +1099,16 @@ pub struct FleetUnindexedVault {
     /// sealed it, are carried for it, or say they hold its secrets),
     /// ascending: what a client tells the user before writing it off.
     pub names: Vec<Vec<u8>>,
+}
+
+/// A vault as this device holds it, for [`FleetSuccession::vaults_left_out`].
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct FleetVaultHere {
+    /// The vault's id in the account.
+    pub vault_id: Vec<u8>,
+    /// The document this device syncs it on, which may be one the account
+    /// has since moved it off.
+    pub doc_id: Vec<u8>,
 }
 
 /// A vault Lost or Stolen leaves out of the account

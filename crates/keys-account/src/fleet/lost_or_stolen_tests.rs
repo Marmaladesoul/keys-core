@@ -1051,7 +1051,7 @@ fn a_vault_the_old_key_put_at_the_highest_epoch_is_left_out() {
         // As the client is told before it starts.
         let before = vaults_left_out(
             &read,
-            &BTreeSet::from([SHARED, MINE]),
+            &BTreeMap::from([(SHARED, SHARED_DOC), (MINE, MINE_DOC)]),
             &BTreeSet::from([w.alice.id(), w.bob.id()]),
         );
         assert_eq!(before, plan.left_out);
@@ -1390,9 +1390,15 @@ fn lost_or_stolen_rekeys_from_below_an_epoch_only_the_old_key_signed() {
         assert!(proven_back(&plan.new_doc, 2));
     }
     let bob_holds = || vec![w.holds_shared(&w.bob, 1, NOBODY_SYNCS_DOC)];
-    let plan = w
-        .plan_lost(&w.moved_off(&moved_off, bob_holds), &replaced)
-        .expect("plans");
+    let old = w.moved_off(&moved_off, bob_holds);
+    let plan = w.plan_lost(&old, &replaced).expect("plans");
+    // As the client is told before it starts.
+    let before = vaults_left_out(
+        &w.read_old(&old).view,
+        &BTreeMap::from([(SHARED, SHARED_DOC), (MINE, MINE_DOC)]),
+        &BTreeSet::from([w.alice.id(), w.bob.id()]),
+    );
+    assert_eq!(before, plan.left_out);
     assert_eq!(
         plan.left_out,
         [LeftOutVault {
@@ -1468,11 +1474,11 @@ fn a_replacement_takes_only_the_remaining_devices_word() {
 #[test]
 fn the_vaults_a_replacement_would_leave_out_name_who_holds_them() {
     let w = World::new();
+    let docs = BTreeMap::from([(SHARED, SHARED_DOC), (MINE, MINE_DOC)]);
     let left_out = |old: &[FleetEntry], rekeyed: &[VaultId], kept: &[DeviceId]| {
-        let rekeyed = rekeyed.iter().copied().collect();
         vaults_left_out(
             &w.read_old(old).view,
-            &rekeyed,
+            &rekeyed.iter().map(|id| (*id, docs[id])).collect(),
             &kept.iter().copied().collect(),
         )
     };
