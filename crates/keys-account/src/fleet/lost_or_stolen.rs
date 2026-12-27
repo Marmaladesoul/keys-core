@@ -54,7 +54,8 @@ use keys_pairing::AccountKeys;
 use super::read::FleetView;
 use super::record::{DeviceId, FleetRecord, RecordError, VaultId};
 use super::removal::{
-    Counted, NewFleet, RekeyedVault, RemovalRefused, Remover, check_new_document, rekey, settable,
+    Counted, NewFleet, RekeyedVault, RemovalRefused, Remover, check_new_document, next_epoch,
+    rekey, settable,
 };
 use super::replacement::{
     AccountReplacement, CodeAuthority, REPLACEMENT_EPOCH, ReplacementAuthority, ReplacementSigner,
@@ -98,9 +99,9 @@ pub struct LostOrStolenPlan {
 /// chose to remain `survivors` (`by` remains whether named or not), the new
 /// fleet document `new_fleet` and the vaults re-keyed for it, `rekeyed`.
 /// Every other vault of `old`'s is left out, as is one of `rekeyed` that
-/// `old` doesn't let `by` re-key: one it doesn't index, one it says is at an
-/// epoch `by` can't prove the move from, or one whose epoch can't go higher.
-/// The old identity key can bring any of those about, so none stops the
+/// `old` doesn't let `by` re-key: one it doesn't index, one another
+/// remaining device holds past where `by` does, or one whose epoch can't go higher.
+/// The old identity key can bring some of those about, so none stops the
 /// replacement ([`LostOrStolenPlan::left_out`]).
 /// `write_access` reads a ticket: what it gives, if it is a write ticket.
 ///
@@ -227,6 +228,14 @@ pub fn vaults_left_out(
             .into_iter()
             .collect()
     };
+    // No re-key can go above the highest epoch, so asking for one keeps no
+    // vault that is at it.
+    let at_highest: BTreeSet<VaultId> = old
+        .vaults
+        .iter()
+        .filter(|vault| next_epoch(old, vault).is_none())
+        .map(|vault| vault.vault_id)
+        .collect();
     let indexed = old.vaults.iter().map(|vault| LeftOutVault {
         vault_id: vault.vault_id,
         held_by: held_by(
@@ -246,7 +255,7 @@ pub fn vaults_left_out(
         })
         .filter(|vault| !vault.held_by.is_empty());
     let mut left_out: Vec<LeftOutVault> = indexed
-        .filter(|vault| !rekeyed.contains(&vault.vault_id))
+        .filter(|vault| !rekeyed.contains(&vault.vault_id) || at_highest.contains(&vault.vault_id))
         .chain(unindexed)
         .collect();
     left_out.sort_unstable_by_key(|vault| vault.vault_id);
@@ -362,7 +371,6 @@ fn new_document(
             Err(
                 RemovalRefused::UnknownVault(_)
                 | RemovalRefused::NotHeldByRemover(_)
-                | RemovalRefused::MoveUnproven(_)
                 | RemovalRefused::VaultEpochExhausted(_),
             ) => {}
             Err(refused) => return Err(refused),

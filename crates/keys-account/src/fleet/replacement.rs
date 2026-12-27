@@ -626,7 +626,9 @@ impl AccountReplacement {
     /// Whether `secrets` are what the remover (`sealer`) sealed, for this
     /// replacement's successor, for a device it names.
     pub(super) fn sealed_by_remover(&self, sealer: &DeviceId, secrets: &SuccessorSecrets) -> bool {
-        *sealer == self.remover.device_id() && self.for_named(secrets)
+        *sealer == self.remover.device_id()
+            && secrets.is_for(&self.successor)
+            && self.names(&secrets.member())
     }
 
     /// Whether `secrets` are the remover's ([`Self::sealed_by_remover`]) and
@@ -637,16 +639,10 @@ impl AccountReplacement {
             && self.sealed_by_remover(sealer, secrets)
     }
 
-    /// Whether `secrets`, by whichever sealer, are for a device this
-    /// replacement reinstates: only under the recovery key.
-    pub(super) fn reinstates_member(&self, secrets: &SuccessorSecrets) -> bool {
-        self.authority() == ReplacementAuthority::Recovery && self.for_named(secrets)
-    }
-
-    /// Whether `secrets` are for this replacement's successor and a device it
-    /// names.
-    fn for_named(&self, secrets: &SuccessorSecrets) -> bool {
-        secrets.is_for(&self.successor) && self.names(&secrets.member())
+    /// Whether it keeps `device` in the account even where the old identity
+    /// key has tombstoned it: only under the recovery key.
+    pub(super) fn reinstates_device(&self, device: &DeviceId) -> bool {
+        self.authority() == ReplacementAuthority::Recovery && self.names(device)
     }
 
     /// The record's subject within its kind: all of it but its own

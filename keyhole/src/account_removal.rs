@@ -1329,18 +1329,15 @@ pub async fn follow(
         last_sequence: None,
     };
     let me_id = me.device_id().to_vec();
-    // A device the old identity key tombstoned is carried for no vault.
-    let reinstated = old_read.removed.contains(&me_id);
     let (identity, recovery) = (new.identity.clone(), new.recovery.clone());
     let new_read = read_until(&me, &mut new, &names, "the new document", |view| {
         view.epoch == Some(followed.epoch)
             && view.devices.iter().any(|d| d.enrolment.device_id == me_id)
             && view.vaults.len() + written_off.len() == old_read.vaults.len()
-            && (reinstated
-                || view
-                    .vaults
-                    .iter()
-                    .all(|v| !v.members.is_empty() || !v.carried.is_empty()))
+            && view
+                .vaults
+                .iter()
+                .all(|v| !v.members.is_empty() || !v.carried.is_empty())
             && (locked
                 || new_encryption.as_ref().is_none_or(|encryption| {
                     view.succession
@@ -1362,9 +1359,6 @@ pub async fn follow(
         now_micros()?,
     )?;
     write_batch(&me, &mut new, carried).await?;
-    if reinstated {
-        new.write(&me, info_record()).await?;
-    }
     if new_encryption.is_some() && (locked || !take_up(dir, &me, &new_read, &new, &my_key)?) {
         println!("{who}: account keys not taken up");
     }

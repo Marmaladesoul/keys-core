@@ -766,10 +766,14 @@ fn check_proven_from(
     if from.access.doc_id == vault.doc_id {
         // From the current epoch: under the key the account committed to
         // there, or the proof would prove nothing to its other holders.
-        return if vault.commits_to(from.keyfile_key) {
-            Ok(())
-        } else {
-            Err(RemovalRefused::MoveUnproven(vault.vault_id))
+        // Under Lost or Stolen that commitment is the old identity key's
+        // word, which can name any key: the other holders check the proof
+        // against the one they hold the vault with.
+        return match counted {
+            Counted::Every if !vault.commits_to(from.keyfile_key) => {
+                Err(RemovalRefused::MoveUnproven(vault.vault_id))
+            }
+            Counted::Every | Counted::OnlyRemaining => Ok(()),
         };
     }
     if let Counted::Every = counted {
