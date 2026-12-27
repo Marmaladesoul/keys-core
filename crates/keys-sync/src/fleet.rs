@@ -790,7 +790,18 @@ struct Flight {
 struct Charge {
     cost: u64,
     rate: Rate,
-    to_others: bool,
+    pool: Pool,
+}
+
+/// Whose allowance a writer's fetches draw on.
+#[derive(Clone, Copy)]
+enum Pool {
+    /// Its own.
+    Writer(AuthorId),
+    /// The one the known writers share.
+    Known,
+    /// The one the unknown writers share.
+    Others,
 }
 
 /// The fetches under way from one document, and whose turn is next. It
@@ -820,6 +831,13 @@ pub(crate) struct Fetching {
     allowances: BTreeMap<AuthorId, Budget>,
     /// The unknown writers', together.
     others_allowance: Option<Budget>,
+    /// Whether the known writers share one allowance, rather than have one
+    /// each. Fixed when made.
+    known_together: bool,
+    /// The known writers', together, should they share one.
+    known_allowance: Option<Budget>,
+    /// The writers whose fetches are never charged nor held back.
+    pub(crate) exempt: BTreeSet<AuthorId>,
     /// The writers with an entry the last fetching left waiting because
     /// their allowance couldn't cover it.
     pub(crate) over_allowance: BTreeSet<AuthorId>,
@@ -849,9 +867,21 @@ impl Fetching {
             unknown: BTreeSet::new(),
             allowances: BTreeMap::new(),
             others_allowance: None,
+            known_together: false,
+            known_allowance: None,
+            exempt: BTreeSet::new(),
             over_allowance: BTreeSet::new(),
             arrived: Arc::default(),
             on_arrival: Arc::new(on_arrival),
+        }
+    }
+
+    /// Fetches whose known writers share one allowance, and that tell no one
+    /// as entries arrive.
+    pub(crate) fn known_together() -> Self {
+        Self {
+            known_together: true,
+            ..Self::default()
         }
     }
 
@@ -876,11 +906,11 @@ impl Fetching {
     }
 
     /// Gives back what a fetch that came to nothing was charged.
-    fn give_back(&mut self, author: AuthorId, charge: Charge) {
-        let budget = if charge.to_others {
-            self.others_allowance.as_mut()
-        } else {
-            self.allowances.get_mut(&author)
+    fn give_back(&mut self, charge: Charge) {
+        let budget = match charge.pool {
+            Pool::Writer(author) => self.allowances.get_mut(&author),
+            Pool::Known => self.known_allowance.as_mut(),
+            Pool::Others => self.others_allowance.as_mut(),
         };
         if let Some(budget) = budget {
             budget.give_back(charge.rate, charge.cost);
@@ -992,38 +1022,55 @@ impl Fetching {
         Some(first.0)
     }
 
-    /// The allowance `author`'s fetches draw on.
+    /// Whose allowance `author`'s fetches draw on, if any.
+    fn pool(&self, author: AuthorId) -> Option<Pool> {
+        if self.exempt.contains(&author) {
+            None
+        } else if self.unknown.contains(&author) {
+            Some(Pool::Others)
+        } else if self.known_together {
+            Some(Pool::Known)
+        } else {
+            Some(Pool::Writer(author))
+        }
+    }
+
+    /// The allowance `pool` is, and its rate.
     fn allowance(
         &mut self,
-        author: AuthorId,
+        pool: Pool,
         allowances: Allowances,
         now: Instant,
     ) -> (&mut Budget, Rate) {
-        if self.unknown.contains(&author) {
-            let rate = allowances.others;
-            (
-                self.others_allowance
-                    .get_or_insert_with(|| Budget::new(rate, now)),
-                rate,
-            )
-        } else {
-            let rate = allowances.writer;
-            (
-                self.allowances
-                    .entry(author)
-                    .or_insert_with(|| Budget::new(rate, now)),
-                rate,
-            )
-        }
+        let rate = match pool {
+            Pool::Writer(_) | Pool::Known => allowances.writer,
+            Pool::Others => allowances.others,
+        };
+        let fresh = || Budget::new(rate, now);
+        let budget = match pool {
+            Pool::Writer(author) => self.allowances.entry(author).or_insert_with(fresh),
+            Pool::Known => self.known_allowance.get_or_insert_with(fresh),
+            Pool::Others => self.others_allowance.get_or_insert_with(fresh),
+        };
+        (budget, rate)
+    }
+
+    /// Charges `entry`'s cost to its writer's allowance, if it has one.
+    fn charge(&mut self, entry: &Entry, limits: FetchLimits, now: Instant) -> Option<Charge> {
+        let (allowances, pool) = limits.allowances.zip(self.pool(entry.author))?;
+        let cost = cost(entry, limits);
+        let (budget, rate) = self.allowance(pool, allowances, now);
+        budget.take_some(rate, now, cost);
+        Some(Charge { cost, rate, pool })
     }
 
     /// Whether `entry`'s writer can afford it, noting the writer if not.
     fn affords(&mut self, entry: &Entry, limits: FetchLimits, now: Instant) -> bool {
-        let Some(allowances) = limits.allowances else {
+        let (Some(allowances), Some(pool)) = (limits.allowances, self.pool(entry.author)) else {
             return true;
         };
         let cost = cost(entry, limits);
-        let (budget, rate) = self.allowance(entry.author, allowances, now);
+        let (budget, rate) = self.allowance(pool, allowances, now);
         let affords = budget.affords(rate, now, cost);
         if !affords {
             self.over_allowance.insert(entry.author);
@@ -1054,16 +1101,7 @@ impl Fetching {
         limits: FetchLimits,
     ) {
         let (reference, hash, max) = (entry_ref(entry), entry.hash, max_bytes(entry, limits));
-        let charged = limits.allowances.map(|allowances| {
-            let (now, cost) = (Instant::now(), cost(entry, limits));
-            let (budget, rate) = self.allowance(entry.author, allowances, now);
-            budget.take_some(rate, now, cost);
-            Charge {
-                cost,
-                rate,
-                to_others: self.unknown.contains(&entry.author),
-            }
-        });
+        let charged = self.charge(entry, limits, Instant::now());
         let transport = Arc::clone(transport);
         let arrived = Arc::clone(&self.arrived);
         let on_arrival = Arc::clone(&self.on_arrival);
@@ -1127,7 +1165,7 @@ impl Fetching {
         }
         let flight = self.flights.remove(&id)?;
         if let Some(charge) = flight.charged.filter(|_| !landed) {
-            self.give_back(flight.entry.0, charge);
+            self.give_back(charge);
         }
         let entry = flight.entry;
         // (One over the cap is never a record, and no fault in fetching.)
@@ -2245,15 +2283,7 @@ mod tests {
             let entry = waiting.remove(index);
             started.push(entry.author.0[0]);
             let task = fetching.running.spawn(std::future::pending());
-            let charged = limits.allowances.map(|allowances| {
-                let (budget, rate) = fetching.allowance(entry.author, allowances, now);
-                assert!(budget.take_some(rate, now, cost(&entry, limits)));
-                Charge {
-                    cost: cost(&entry, limits),
-                    rate,
-                    to_others: false,
-                }
-            });
+            let charged = fetching.charge(&entry, limits, now);
             fetching.under_way(&entry, PATIENCE, &task, charged);
         }
         started.sort_unstable();
@@ -2282,12 +2312,18 @@ mod tests {
             result: Err(TransportError::ContentUnavailable),
             landed: true,
         };
-        let (budget, rate) =
-            fetching.allowance(author_of, metered(2).allowances.expect("metered"), now);
+        let (budget, rate) = fetching.allowance(
+            Pool::Writer(author_of),
+            metered(2).allowances.expect("metered"),
+            now,
+        );
         let before = budget.affords(rate, now, 2);
         assert!(fetching.settle(Ok((id, landed))).is_some());
-        let (budget, rate) =
-            fetching.allowance(author_of, metered(2).allowances.expect("metered"), now);
+        let (budget, rate) = fetching.allowance(
+            Pool::Writer(author_of),
+            metered(2).allowances.expect("metered"),
+            now,
+        );
         assert_eq!(budget.affords(rate, now, 2), before);
         assert!(charge.is_some());
     }

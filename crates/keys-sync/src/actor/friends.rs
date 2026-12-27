@@ -22,7 +22,7 @@ use super::moving::LetGo;
 use super::{AccountRecord, Actor, Input, OwnWrites, Reply, SealedFleetWrite, answer};
 use crate::budget::backoff;
 use crate::config::LISTING_REST_FACTOR;
-use crate::fleet::ReadFailure;
+use crate::fleet::{Allowances, Fetching, ReadFailure};
 use crate::friends::{
     self, FriendDoc, FriendReadInput, FriendReadOutcome, FriendshipPhase, FriendshipProblem,
     FriendshipRefused, FriendshipStatus, PersonEnded, ReadAgain, Sweep, Tended,
@@ -98,6 +98,9 @@ struct Session {
     own_writes: OwnWrites,
     /// Held by each write under way.
     writes: Arc<()>,
+    /// Its fetches and their allowances, from read to read and on to
+    /// serving it once it ends.
+    fetching: Arc<tokio::sync::Mutex<Fetching>>,
 }
 
 impl Session {
@@ -119,6 +122,7 @@ impl Session {
             // The first read lists whatever an earlier run wrote.
             own_writes: OwnWrites::Read,
             writes: Arc::default(),
+            fetching: Arc::new(tokio::sync::Mutex::new(Fetching::known_together())),
         }
     }
 
@@ -478,17 +482,20 @@ impl<B: TransportBinder> Actor<B> {
             .map(|(person, r)| (*person, r.doc))
             .collect();
         for (person, doc) in ended {
-            let last = match self.friends.sessions.get(&person) {
+            let (last, fetching) = match self.friends.sessions.get(&person) {
                 Some(session) => match &session.purpose {
                     Purpose::Serve(_) => continue,
-                    Purpose::Read(_) => session.read.clone(),
+                    // Its allowances go on, not afresh.
+                    Purpose::Read(_) => (session.read.clone(), Some(Arc::clone(&session.fetching))),
                 },
-                None => None,
+                None => (None, None),
             };
             let generation = self.next_generation();
-            self.friends
-                .sessions
-                .insert(person, Session::new(doc, Purpose::Serve(last), generation));
+            let mut serving = Session::new(doc, Purpose::Serve(last), generation);
+            if let Some(fetching) = fetching {
+                serving.fetching = fetching;
+            }
+            self.friends.sessions.insert(person, serving);
             self.account_version += 1;
         }
     }
@@ -625,6 +632,10 @@ impl<B: TransportBinder> Actor<B> {
             tunables.friendship_read_deadline,
         );
         let interval = tunables.fleet_read_interval;
+        let allowances = Allowances {
+            writer: tunables.friendship_friend_allowance,
+            others: tunables.friendship_others_allowance,
+        };
         let me = self.me.clone();
         let Some(session) = self.friends.sessions.get_mut(&person) else {
             return;
@@ -645,7 +656,7 @@ impl<B: TransportBinder> Actor<B> {
                 OwnWrites::Unread
             };
         }
-        let doc = session.doc;
+        let (doc, fetching) = (session.doc, Arc::clone(&session.fetching));
         match &session.purpose {
             Purpose::Read(friend) => {
                 let input = FriendReadInput {
@@ -657,6 +668,8 @@ impl<B: TransportBinder> Actor<B> {
                     call_timeout,
                     patience,
                     deadline,
+                    fetching,
+                    allowances,
                 };
                 tokio::spawn(async move {
                     let result = friends::read(transport, input)
@@ -685,6 +698,8 @@ impl<B: TransportBinder> Actor<B> {
                         call_timeout,
                         patience,
                         deadline,
+                        fetching,
+                        allowances,
                     );
                     let result = held.await.map(|()| Box::new(None));
                     Self::send(
