@@ -1315,7 +1315,7 @@ pub async fn follow(
     let identity = match &followed.new_identity {
         Some(identity) => {
             println!("{who}: follows new account keys");
-            carry_backup_key(dir, who, &old_read, &old)?;
+            crate::backup::carry(dir, who, &old_read.succession, &old.recovery)?;
             identity.clone()
         }
         None => old.identity.clone(),
@@ -1367,31 +1367,6 @@ pub async fn follow(
     store_fleet(dir, &new, followed.epoch)?;
     print_view(who, &view, &names, me.device_id());
     finish(&me, rendezvous, serving).await
-}
-
-/// Locked or not, the backup key follows the replacement `old_read` shows,
-/// and vouches for the new keys once they are taken up. One out of step with
-/// the code's replacement stays as it is until the code sets it up again
-/// (`backup-setup`).
-fn carry_backup_key(dir: &Path, who: &str, old_read: &FleetReadResult, old: &Fleet) -> Result<()> {
-    let Some(key) = crate::backup::stored(dir)? else {
-        return Ok(());
-    };
-    match old_read
-        .succession
-        .carry_backup_key(key, old.recovery.clone())
-    {
-        Ok(Some(carried)) => {
-            write_whole(dir, crate::backup::BACKUP_KEY_FILE, &carried.stored_form())?;
-            println!("{who}: backup-key carried");
-        }
-        Ok(None) => {}
-        Err(keys_ffi::BackupFfiError::BackupKeyOutOfStep) => {
-            println!("{who}: backup-key out-of-step");
-        }
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
 }
 
 /// Keeps the new account encryption key a followed replacement signed until
