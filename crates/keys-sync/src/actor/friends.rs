@@ -1326,7 +1326,7 @@ async fn join<T: Transport>(
         return Err(TransportError::InvalidTicket);
     }
     let ticket = String::from_utf8(ticket.to_vec()).map_err(|_| TransportError::InvalidTicket)?;
-    tokio::time::timeout(timeout, transport.join_doc(ticket))
+    tokio::time::timeout(timeout, transport.join_doc(ticket, Vec::new()))
         .await
         .unwrap_or(Err(TransportError::Failed))
         .map(|_| ())

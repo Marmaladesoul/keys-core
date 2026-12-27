@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
-use iroh::{PublicKey, SecretKey};
+use iroh::{EndpointAddr, PublicKey, SecretKey};
 use iroh_docs::store::{Query, SortBy, SortDirection};
 use iroh_docs::{AuthorId as IrohAuthorId, DocTicket, NamespaceId, engine::LiveEvent};
 use keys_sync::{
@@ -316,11 +316,21 @@ impl Transport for IrohTransport {
         Ok(DocId(*namespace.as_bytes()))
     }
 
-    async fn join_doc(&self, ticket: String) -> Result<DocId, TransportError> {
+    async fn join_doc(&self, ticket: String, also: Vec<NodeId>) -> Result<DocId, TransportError> {
         self.up()?;
         let ticket = Zeroizing::new(ticket);
-        let parsed: DocTicket = ticket.parse().map_err(|_| TransportError::InvalidTicket)?;
+        let mut parsed: DocTicket = ticket.parse().map_err(|_| TransportError::InvalidTicket)?;
         let namespace = parsed.capability.id();
+        // One that isn't a key can't be dialled, and so isn't.
+        for id in also
+            .iter()
+            .filter_map(|peer| PublicKey::from_bytes(&peer.0).ok())
+        {
+            if !parsed.nodes.iter().any(|node| node.id == id) {
+                parsed.nodes.push(EndpointAddr::new(id));
+            }
+        }
+        let ticket = Zeroizing::new(parsed.to_string());
         drop(parsed);
         let (_, events) = self
             .node
@@ -758,7 +768,11 @@ mod tests {
         let b = node().await;
         let doc = a.transport.create_doc().await.expect("create");
         let ticket = a.transport.share_ticket(doc).await.expect("ticket");
-        let joined = b.transport.join_doc(ticket).await.expect("join");
+        let joined = b
+            .transport
+            .join_doc(ticket, Vec::new())
+            .await
+            .expect("join");
         assert_eq!(joined, doc);
         (a, b, doc)
     }
@@ -1037,7 +1051,9 @@ mod tests {
     async fn a_ticket_that_isnt_one_is_refused() {
         let a = node().await;
         assert_eq!(
-            a.transport.join_doc("not a ticket".to_owned()).await,
+            a.transport
+                .join_doc("not a ticket".to_owned(), Vec::new())
+                .await,
             Err(TransportError::InvalidTicket)
         );
     }

@@ -361,6 +361,9 @@ struct NetState {
     next_doc: u64,
     clock: u64,
     forgotten: Vec<(NodeId, DocId, NodeId)>,
+    /// Every join: the document, and the endpoints it was to dial besides
+    /// its ticket's.
+    joins: Vec<(DocId, Vec<NodeId>)>,
     network_changes: u64,
     rounds_held: bool,
     drops_started: Vec<(NodeId, DocId)>,
@@ -734,6 +737,14 @@ impl FakeNet {
         lock(&self.0).forgotten.clone()
     }
 
+    /// The endpoints each join of `doc` was to dial besides its ticket's.
+    pub fn joins_of(&self, doc: DocId) -> Vec<Vec<NodeId>> {
+        (lock(&self.0).joins.iter())
+            .filter(|(joined, _)| *joined == doc)
+            .map(|(_, also)| also.clone())
+            .collect()
+    }
+
     /// Tells every bound node its transport died.
     pub fn lose(&self, node: NodeId) {
         let sink = {
@@ -891,7 +902,7 @@ impl Transport for FakeTransport {
         Ok(doc)
     }
 
-    async fn join_doc(&self, ticket: String) -> Result<DocId, TransportError> {
+    async fn join_doc(&self, ticket: String, also: Vec<NodeId>) -> Result<DocId, TransportError> {
         self.up()?;
         hang_while(&self.faults.hang_pairing).await;
         let hex = ticket
@@ -903,6 +914,7 @@ impl Transport for FakeTransport {
             .copied()
             .find(|d| hex_of(&d.0) == hex)
             .ok_or(TransportError::InvalidTicket)?;
+        lock(&self.net.0).joins.push((doc, also));
         self.open(doc);
         Ok(doc)
     }

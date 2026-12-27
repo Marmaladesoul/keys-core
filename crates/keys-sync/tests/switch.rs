@@ -124,6 +124,12 @@ async fn a_vault_switched_on_for_another_device_is_taken_up_there() {
         once_read(|| p.b.service.take_up_switch_on(b_takes_up(&p, &v))).await,
         Ok(doc)
     );
+    // The join dials the vault's other holders besides the ticket's peers,
+    // as a ticket names only the device that made it.
+    assert_eq!(
+        net.joins_of(doc),
+        vec![vec![NodeId(p.da.enrolment.endpoint_id())]]
+    );
     // Until the client records it, the core names the document the
     // take-up put the vault on (b's list names none).
     assert_eq!(p.b.service.doc_of(v.clone()).await, Ok(Some(doc)));

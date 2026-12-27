@@ -395,12 +395,15 @@ pub trait Transport: Send + Sync + 'static {
     /// Joins the document a ticket describes, with nothing downloaded by
     /// default, and returns its id once a first sync round has succeeded;
     /// fails if none does in time (a failed round, such as a dial of an
-    /// offline ticket peer, doesn't count). A ticket naming only this node,
-    /// for a document it holds, has no peer to wait for: its join returns
-    /// once the document syncs.
+    /// offline ticket peer, doesn't count). It dials `also` as well as the
+    /// ticket's peers: a ticket names only the nodes of the device that made
+    /// it. A ticket naming only this node, with nothing in `also`, for a
+    /// document it holds, has no peer to wait for: its join returns once the
+    /// document syncs.
     fn join_doc(
         &self,
         ticket: String,
+        also: Vec<NodeId>,
     ) -> impl Future<Output = Result<DocId, TransportError>> + Send;
 
     /// Opens a document already in the local store and starts syncing it.

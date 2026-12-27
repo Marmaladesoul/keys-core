@@ -3721,6 +3721,26 @@ impl<B: TransportBinder> Actor<B> {
 
     /// The account's latest fleet read, whatever it missed: what the room
     /// left in the account is counted from ([`room_in`]).
+    /// The endpoints of the other current devices that may hold `doc` as a
+    /// vault's document, by the latest fleet read ([`FleetVault::holders`]): a
+    /// vault join dials them as well as its ticket's peers, as a ticket names
+    /// only the device that made it, which may be this one. None for a
+    /// document no vault in the read syncs through, or before a read.
+    fn may_hold_doc(&self, doc: Option<DocId>) -> Vec<NodeId> {
+        let (Some(read), Some((_, me))) = (self.latest_read(), self.enrolled()) else {
+            return Vec::new();
+        };
+        let mut holders: BTreeSet<FleetDeviceId> = (read.view.vaults.iter())
+            .filter(|vault| doc.is_some_and(|doc| vault.doc_id == doc.0))
+            .flat_map(FleetVault::holders)
+            .collect();
+        holders.remove(&me.device_id());
+        (read.view.devices.iter())
+            .filter(|device| holders.contains(&device.enrolment.device_id()))
+            .map(|device| NodeId(device.enrolment.endpoint_id()))
+            .collect()
+    }
+
     fn latest_read(&self) -> Option<&FleetRead> {
         self.account
             .as_ref()
@@ -3954,16 +3974,19 @@ impl<B: TransportBinder> Actor<B> {
                 joined_for,
                 pairing,
                 reply,
-            } => Self::spawn_pairing(
-                me,
-                timeout,
-                self.keyfile_keys(),
-                async move { transport.join_doc(ticket).await },
-                vault,
-                Arrival::Joined(joined_for),
-                pairing,
-                reply,
-            ),
+            } => {
+                let also = self.may_hold_doc(transport.write_ticket_document(ticket.as_bytes()));
+                Self::spawn_pairing(
+                    me,
+                    timeout,
+                    self.keyfile_keys(),
+                    async move { transport.join_doc(ticket, also).await },
+                    vault,
+                    Arrival::Joined(joined_for),
+                    pairing,
+                    reply,
+                );
+            }
             Request::Share { vault, reply } => self.share(transport, vault, reply),
             Request::Orphans { reply } => {
                 // A move's new document may not be named here yet: not while
@@ -3992,7 +4015,8 @@ impl<B: TransportBinder> Actor<B> {
             }
             Request::JoinFleet { ticket, reply } => {
                 tokio::spawn(async move {
-                    let _ = reply.send(answer(timeout, transport.join_doc(ticket)).await);
+                    let _ =
+                        reply.send(answer(timeout, transport.join_doc(ticket, Vec::new())).await);
                 });
             }
             Request::ShareFleet { reply } => {

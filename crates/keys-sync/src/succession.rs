@@ -1010,7 +1010,7 @@ pub(crate) async fn follow<T: Transport>(
         .map_err(|_| VerbError::Transport(TransportError::InvalidTicket))?;
     let doc = within(
         ctx.tunables.transport_call_timeout,
-        ctx.transport.join_doc(ticket),
+        ctx.transport.join_doc(ticket, Vec::new()),
     )
     .await?;
     if doc.0 != doc_id {
