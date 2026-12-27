@@ -26,7 +26,7 @@
 //!    rides as ordinary protected entry data that step 2 already set.
 //! 4. Reconcile timestamps and re-ingest the merged [`Vault`] into
 //!    `SQLite` in a single transaction, which lands only if the mirror's
-//!    `mutation_seq` hasn't moved since the stash: the merged vault is a
+//!    `mutation_seq` hasn't moved since the projection it was merged from: that is a
 //!    whole-vault snapshot and would discard whatever moved it. In the
 //!    same transaction, drop only the owner (`conflict_*`) rows the
 //!    resolver read — the surfaced row and any other owner's row with the
