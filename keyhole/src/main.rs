@@ -33,6 +33,7 @@ mod account_vault_secrets;
 mod adapters;
 mod backup;
 mod durability;
+mod fleet_content;
 mod kdf;
 mod pairing;
 mod pairing_frames;
@@ -1652,6 +1653,10 @@ enum Command {
         #[arg(long)]
         hash: Option<String>,
     },
+    /// Read only: list each entry of the fleet document of the stopped
+    /// device kept in `dir` that its own store holds no content for, by
+    /// author, key, hash, size and time, never content.
+    FleetMissingContent { dir: PathBuf },
     /// Adversarial: write `--count` entries into the fleet document as the
     /// stopped device kept in `dir`, keeping their content where the device
     /// never serves it, and print the device's document author.
@@ -2286,6 +2291,9 @@ async fn main() -> Result<()> {
         }
         Command::DurableCheck { dir, doc, hash } => {
             return durability::check(dir, doc.as_deref(), hash.as_deref()).await;
+        }
+        Command::FleetMissingContent { dir } => {
+            return fleet_content::report(dir).await;
         }
         Command::AccountFleetWriteUnserved { dir, count } => {
             return account_pair::fleet_write_unserved(dir, *count).await;
@@ -3386,6 +3394,7 @@ async fn main() -> Result<()> {
         | Command::AccountFleetCreate { .. }
         | Command::DurableWrite { .. }
         | Command::DurableCheck { .. }
+        | Command::FleetMissingContent { .. }
         | Command::AccountFleetWriteUnserved { .. }
         | Command::AccountFleetKeepReplacing { .. }
         | Command::AccountPairTrusted { .. }
