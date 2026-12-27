@@ -1,0 +1,24 @@
+(* One: a Person counts only on the word of a device in the account that
+   verified those keys for that account, whatever the account's own keys have
+   signed, unless that device is itself the attacker's. Two: a Person's id has
+   one set of keys, whoever verified them, a hostile device still in the
+   account included. Three: a friendship's place is taken only from a device
+   in the account that made it. Four: nobody counts once they have been
+   removed, whatever document the account has moved to since and whoever
+   writes the old word there. The last two are sanity, and must be false: a
+   Person does count, and a place is taken. *)
+
+query me: spkey, d: spkey, id: bitstring, keys: bitstring;
+  event(Counted(me, d, id, keys)) ==> event(Verified(me, d, keys)) || event(Hostile(d)).
+query me: spkey, d: spkey, d1: spkey, id: bitstring, keys: bitstring, keys1: bitstring;
+  event(Counted(me, d, id, keys)) && event(Counted(me, d1, id, keys1)) ==> keys = keys1.
+query me: spkey, d: spkey, person: bitstring, place: bitstring;
+  event(TookPlace(me, d, person, place)) ==> event(Placed(me, d, person, place)) || event(Hostile(d)).
+query me: spkey, d: spkey, id: bitstring;
+  event(CountedOnceRemoved(me, d, id)) ==> false.
+query me: spkey, d: spkey, id: bitstring, keys: bitstring;
+  event(Counted(me, d, id, keys)) && event(Verified(me, d, keys)) ==> false.
+query me: spkey, d: spkey, person: bitstring, place: bitstring;
+  event(TookPlace(me, d, person, place)) && event(Placed(me, d, person, place)) ==> false.
+
+process ClassicalIntact | PeopleWorld

@@ -11,3 +11,6 @@ letfun successorHolds(a: spkey, statement: bitstring, sig: bitstring) = verify(a
 letfun changeAuthority(recovery: spkey, identity: spkey) = identity.
 letfun holdsNew(newIdentity: spkey, statement: bitstring, sig: bitstring) = verify(newIdentity, statement, sig).
 letfun deviceSigned(device: spkey, cert: bitstring, sig: bitstring) = verify(device, cert, sig).
+letfun verifierSigned(device: spkey, word: bitstring, sig: bitstring) = verify(device, word, sig).
+letfun idOfKeys(id: bitstring, salt: bitstring, keys: bitstring) = (id = personId(salt, keys)).
+letfun endCarried(end: bitstring) = end.

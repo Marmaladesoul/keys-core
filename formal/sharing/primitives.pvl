@@ -116,7 +116,22 @@ fun keyAndTicket(bitstring, bitstring): bitstring [data].
    the account to, the new identity key and the new encryption key. *)
 fun identityChange(spkey, bitstring, spkey, kempk): bitstring [data].
 
+(* A Person's keys, as a verification gives them: identity, recovery and
+   encryption. Their id in the account that verified them is a hash of the
+   three and a salt. *)
+fun personKeys(spkey, spkey, kempk): bitstring [data].
+fun personId(bitstring, bitstring): bitstring.
+(* What a device says of a Person it verified, and of the friendship it made
+   with one: the account by its recovery key, which never changes; then the
+   salt and the keys, or the Person's id and the document's place. *)
+fun verifiedWord(spkey, bitstring, bitstring): bitstring [data].
+fun linkedWord(spkey, bitstring, bitstring): bitstring [data].
+
 const nothingBound: bitstring.
+
+(* What a fleet document holds of a Person's end: their removal, or nothing. *)
+const personRemoved: bitstring.
+const noEnd: bitstring.
 
 (* ─── the classical break ─────────────────────────────────────────────── *)
 

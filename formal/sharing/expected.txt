@@ -33,6 +33,9 @@ friendship-witness      docs current        - false false false false false
 friendship-harvest      docs current        - true true true
 friendship-broken       docs current        - true true true true true true true true
 
+# ─── whom an account has verified ───
+people                  docs current        - true true true true false false
+
 # ─── a changed identity ───
 identity                docs current        - true true true true true true true true true false false
 identity-broken         docs current        - true true true true true true true true true
@@ -88,3 +91,15 @@ identity                docs oldidentity    - false true true true true true tru
 # else the friend knows takes the account's new identity as theirs, with an
 # encryption key of their own, and reads what is sealed to it.
 identity                docs nopossession   - true false true true true false false true false false false
+
+# The signature of the device whose word a Person or a place is, not checked:
+# anyone's counts.
+people                  docs noverifier     - false true false true false false
+
+# A Person's id not checked against their keys: a hostile device gives one it
+# knows another set of keys.
+people                  docs anyid          - true false true true false false
+
+# A removal of a Person left behind by a move while the device that verified
+# them remains: its old word counts again.
+people                  docs leftbehind     - true true true false false false

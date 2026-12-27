@@ -5,7 +5,10 @@
    signature; a replaced friendship document counts only under the
    other account's signature; a changed identity only under the pinned
    recovery key, and only signed by the new identity too; a device only with
-   its own signature on its enrolment. *)
+   its own signature on its enrolment; a Person, and a friendship's place,
+   only on the signature of a device in the account, and a Person only under
+   the id their keys give; a removal of a Person goes along to each new
+   document while the device that verified them is in the account. *)
 
 letfun shareAad(header: bitstring) = header.
 letfun friendAad(bound: bitstring) = bound.
@@ -18,3 +21,6 @@ letfun successorHolds(a: spkey, statement: bitstring, sig: bitstring) = verify(a
 letfun changeAuthority(recovery: spkey, identity: spkey) = recovery.
 letfun holdsNew(newIdentity: spkey, statement: bitstring, sig: bitstring) = verify(newIdentity, statement, sig).
 letfun deviceSigned(device: spkey, cert: bitstring, sig: bitstring) = verify(device, cert, sig).
+letfun verifierSigned(device: spkey, word: bitstring, sig: bitstring) = verify(device, word, sig).
+letfun idOfKeys(id: bitstring, salt: bitstring, keys: bitstring) = (id = personId(salt, keys)).
+letfun endCarried(end: bitstring) = end.
