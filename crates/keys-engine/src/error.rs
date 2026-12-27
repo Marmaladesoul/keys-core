@@ -267,8 +267,10 @@ pub enum EngineError {
     /// `KeepBoth` on an attachment that isn't `BothDiffer`. The exact
     /// `keepass-merge` validation message is carried verbatim.
     ///
-    /// Also raised when the mirror has changed since the resolver opened, as
-    /// applying would discard that change. Nothing was applied and the conflict
+    /// Also raised when the mirror has changed since the resolver opened, and
+    /// the entry in conflict, or the version held against it, is no longer as
+    /// shown, as the choice was made without seeing that; or when the mirror
+    /// kept changing while the choice was applied. Nothing was applied and the conflict
     /// stays held: rebuild the resolver with
     /// [`crate::Engine::held_conflict_payload`] and ask again. And raised by
     /// that call itself if the mirror kept changing while it settled the held

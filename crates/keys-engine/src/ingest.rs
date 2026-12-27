@@ -2806,7 +2806,7 @@ pub(crate) fn drop_archived_copy_of_live(
 
 /// Point `entry`'s attachments, which index `from`, at `pool`, adding what it
 /// lacks. One that indexes nothing is dropped, as a merge does.
-fn rebind_attachments(
+pub(crate) fn rebind_attachments(
     entry: &mut Entry,
     from: &[Binary],
     pool: &mut Vec<Binary>,

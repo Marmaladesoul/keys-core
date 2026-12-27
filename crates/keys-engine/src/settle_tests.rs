@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    AttachmentEdits, ConflictResolution, ConflictSide, DbKey, Engine, EntrySave, EntryUpdate,
-    IconRef, KdfCeiling, KdfCost, KeyProvider, KeyProviderError,
+    AttachmentEdits, ConflictPayload, ConflictResolution, ConflictSide, DbKey, Engine, EntrySave,
+    EntryUpdate, IconRef, KdfCeiling, KdfCost, KeyProvider, KeyProviderError,
 };
 use keepass_core::CompositeKey;
 use keepass_core::format::KdfParams;
@@ -321,6 +321,22 @@ fn set_username(f: &mut Fixture, username: &str) {
         .expect("local edit");
 }
 
+/// The choice of `side` for every field `payload` asks about.
+fn choosing(payload: &ConflictPayload, side: ConflictSide) -> ConflictResolution {
+    let mut resolution = ConflictResolution::default();
+    for conflict in &payload.entry_conflicts {
+        resolution.entry_field_choices.insert(
+            conflict.entry_id,
+            conflict
+                .field_deltas
+                .iter()
+                .map(|d| (d.key.clone(), side))
+                .collect(),
+        );
+    }
+    resolution
+}
+
 fn seed_title(f: &Fixture) -> String {
     f.engine
         .entry(f.seed)
@@ -417,17 +433,7 @@ fn resolver_open_surfaces_a_live_owner_behind_a_dissolved_one() {
 
     // Resolving b's clash consumes b's row only. a's row still carries a
     // title local lacks, so dropping it with b's would lose that change.
-    let mut resolution = ConflictResolution::default();
-    for conflict in &payload.entry_conflicts {
-        resolution.entry_field_choices.insert(
-            conflict.entry_id,
-            conflict
-                .field_deltas
-                .iter()
-                .map(|d| (d.key.clone(), ConflictSide::Local))
-                .collect(),
-        );
-    }
+    let resolution = choosing(&payload, ConflictSide::Local);
     f.engine
         .apply_conflict_resolution(payload.id, &resolution)
         .expect("resolve b");
@@ -848,17 +854,7 @@ fn a_resolution_answers_every_owner_parking_the_same_value() {
         .held_conflict_payload(&f.kdbx_path, &composite(), Some(f.seed))
         .expect("held payload")
         .expect("a clash to resolve");
-    let mut resolution = ConflictResolution::default();
-    for conflict in &payload.entry_conflicts {
-        resolution.entry_field_choices.insert(
-            conflict.entry_id,
-            conflict
-                .field_deltas
-                .iter()
-                .map(|d| (d.key.clone(), ConflictSide::Local))
-                .collect(),
-        );
-    }
+    let resolution = choosing(&payload, ConflictSide::Local);
     f.engine
         .apply_conflict_resolution(payload.id, &resolution)
         .expect("resolve");
@@ -867,6 +863,184 @@ fn a_resolution_answers_every_owner_parking_the_same_value() {
         vec!["d".to_owned()],
         "the choice answered b and c alike, and nothing else"
     );
+}
+
+// --- A choice applied after the vault moved under the resolver ---
+
+/// The clash on `seed`'s username, open in a resolver: `u-local` here,
+/// `u-peer` held from `peer`.
+fn open_clash(f: &mut Fixture) -> ConflictPayload {
+    let held = peer(f, "seed", "u-peer");
+    open_clash_with(f, &held)
+}
+
+/// [`open_clash`] with `held` as the peer's copy of the vault.
+fn open_clash_with(f: &mut Fixture, held: &Vault) -> ConflictPayload {
+    set_username(f, "u-local");
+    f.engine.ingest_peer("peer", held).expect("ingest peer");
+    f.engine
+        .held_conflict_payload(&f.kdbx_path, &composite(), Some(f.seed))
+        .expect("held payload")
+        .expect("a clash to resolve")
+}
+
+fn notes_and_username(f: &Fixture, uuid: Uuid) -> (String, String) {
+    let entry = f.engine.entry(uuid).expect("entry").expect("present");
+    (entry.notes, entry.username)
+}
+
+/// Another entry changing just as a choice lands costs a second try, not the
+/// choice or the change.
+#[test]
+fn a_choice_lands_over_another_entry_changed_as_it_lands() {
+    let mut f = fixture();
+    let payload = open_clash(&mut f);
+    // Copying a value from the entry in conflict isn't a change to it.
+    sidecar(&f.db_path).touch_entry(f.seed).expect("touch");
+    f.hook
+        .arm(0, edit_other(f.db_path.clone(), f.other, "meanwhile"));
+    f.engine
+        .apply_conflict_resolution(payload.id, &choosing(&payload, ConflictSide::Remote))
+        .expect("the choice lands");
+    assert!(f.hook.fired(), "the second engine never wrote");
+    assert_eq!(notes_and_username(&f, f.seed).1, "u-peer");
+    assert_eq!(notes_and_username(&f, f.other).0, "meanwhile");
+    assert_eq!(
+        f.engine.conflict_owners(f.seed).expect("owners"),
+        Vec::<String>::new()
+    );
+}
+
+/// A sync parks a version still held again, though it is the one already held.
+/// That is no change to it, nor is the other app having shown it since.
+#[test]
+fn a_choice_lands_over_a_sync_that_brought_the_same_version_again() {
+    let mut f = fixture();
+    let mut held = peer(&f, "seed", "u-peer");
+    let payload = open_clash_with(&mut f, &held);
+    for entry in &mut held.root.entries {
+        entry.times.last_access_time = Some(chrono::Utc::now());
+        entry.times.usage_count += 1;
+    }
+    sidecar(&f.db_path)
+        .ingest_peer("peer", &held)
+        .expect("sync again");
+    edit_other(f.db_path.clone(), f.other, "meanwhile")();
+    f.engine
+        .apply_conflict_resolution(payload.id, &choosing(&payload, ConflictSide::Remote))
+        .expect("the choice lands");
+    assert_eq!(notes_and_username(&f, f.seed).1, "u-peer");
+    assert_eq!(notes_and_username(&f, f.other).0, "meanwhile");
+    assert_eq!(
+        f.engine.conflict_owners(f.seed).expect("owners"),
+        Vec::<String>::new(),
+        "the row parked again was left behind"
+    );
+}
+
+/// A choice gives up on a mirror that never settles, with nothing applied.
+#[test]
+fn a_choice_over_a_mirror_that_keeps_moving_is_refused() {
+    let mut f = fixture();
+    let payload = open_clash(&mut f);
+    arm_each_mirror_move(&f.hook, f.db_path.clone(), f.other, 0);
+    let refused = f
+        .engine
+        .apply_conflict_resolution(payload.id, &choosing(&payload, ConflictSide::Remote));
+    // Break the Arc cycle the still-armed re-arm holds before anything reads.
+    f.hook.disarm();
+    assert!(
+        matches!(refused, Err(crate::EngineError::ResolutionMismatch { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(notes_and_username(&f, f.seed).1, "u-local");
+    assert_eq!(
+        f.engine.conflict_owners(f.seed).expect("owners"),
+        vec!["peer".to_owned()]
+    );
+}
+
+/// The peer's version the user chose against was replaced by a newer one
+/// before the choice was applied again: the newer one was never shown, so the
+/// choice is refused.
+#[test]
+fn a_choice_is_refused_once_the_version_held_was_replaced() {
+    let mut f = fixture();
+    let payload = open_clash(&mut f);
+    let newer = peer(&f, "seed", "u-peer-2");
+    sidecar(&f.db_path)
+        .ingest_peer("peer", &newer)
+        .expect("park the newer version");
+    edit_other(f.db_path.clone(), f.other, "meanwhile")();
+
+    let refused = f
+        .engine
+        .apply_conflict_resolution(payload.id, &choosing(&payload, ConflictSide::Remote));
+    assert!(
+        matches!(refused, Err(crate::EngineError::ResolutionMismatch { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(notes_and_username(&f, f.seed).1, "u-local");
+    assert_eq!(notes_and_username(&f, f.other).0, "meanwhile");
+    let reopened = f
+        .engine
+        .held_conflict_payload(&f.kdbx_path, &composite(), Some(f.seed))
+        .expect("held payload")
+        .expect("the newer version still clashes");
+    assert_eq!(reopened.entry_conflicts[0].remote.username, "u-peer-2");
+}
+
+/// Attachments are numbered across the vault, so one added to another entry
+/// can renumber the entry in conflict's own. That is no change to it; other
+/// bytes under the same name are.
+#[test]
+fn a_choice_goes_by_an_attachments_bytes_not_its_number() {
+    const NAME: &str = "doc.txt";
+    for (changed, lands) in [(false, true), (true, false)] {
+        let mut f = fixture();
+        // They are numbered in the order the entries were added, so the clash
+        // is on the later one.
+        std::mem::swap(&mut f.seed, &mut f.other);
+        f.engine
+            .set_attachment(f.seed, NAME, b"shown")
+            .expect("attach");
+        let payload = open_clash(&mut f);
+        let mut meanwhile = sidecar(&f.db_path);
+        meanwhile
+            .set_attachment(f.other, "new.txt", b"new")
+            .expect("attach to an entry before it");
+        if changed {
+            meanwhile
+                .set_attachment(f.seed, NAME, b"other")
+                .expect("replace the attachment");
+        }
+        let applied = f
+            .engine
+            .apply_conflict_resolution(payload.id, &choosing(&payload, ConflictSide::Local));
+        assert_eq!(applied.is_ok(), lands, "{applied:?}");
+        assert_eq!(
+            f.engine.attachment_bytes(f.seed, NAME).expect("bytes"),
+            if changed { b"other" } else { b"shown" }
+        );
+    }
+}
+
+/// An entry deleted while the resolver was open stays deleted.
+#[test]
+fn a_choice_doesnt_bring_back_an_entry_deleted_meanwhile() {
+    let mut f = fixture();
+    let payload = open_clash(&mut f);
+    sidecar(&f.db_path)
+        .delete_entry(f.seed)
+        .expect("delete meanwhile");
+    let refused = f
+        .engine
+        .apply_conflict_resolution(payload.id, &choosing(&payload, ConflictSide::Remote));
+    assert!(
+        matches!(refused, Err(crate::EngineError::ResolutionMismatch { .. })),
+        "{refused:?}"
+    );
+    assert!(f.engine.entry(f.seed).expect("entry").is_none());
 }
 
 // --- The merge retry loop, and the projection's single snapshot ---

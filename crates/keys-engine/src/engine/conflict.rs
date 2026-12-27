@@ -36,8 +36,10 @@ use crate::util::tree::find_entry_parent_group;
 /// re-projection and a lock acquisition), but the mirror
 /// can't move forever: a small bound keeps a pathological writer from spinning
 /// the merge indefinitely, after which it refuses with
-/// [`EngineError::MirrorChangedMeanwhile`] rather than merge a stale view.
-const MERGE_REPROJECT_ATTEMPTS: u32 = 3;
+/// [`EngineError::MirrorChangedMeanwhile`] rather than merge a stale view. A
+/// conflict choice is applied again as often, then refused with
+/// [`EngineError::ResolutionMismatch`].
+pub(crate) const MERGE_REPROJECT_ATTEMPTS: u32 = 3;
 
 impl Engine {
     /// Peek a stashed conflict payload by `id` without consuming it.
@@ -233,7 +235,13 @@ impl Engine {
     ///   `id` (typo, already-consumed, or evicted by engine drop).
     /// - [`EngineError::ResolutionMismatch`] if the resolution
     ///   doesn't cover the stashed conflict's buckets — `keepass-
-    ///   merge`'s read-only validation pass fired before any mutation.
+    ///   merge`'s read-only validation pass fired before any mutation. Also
+    ///   if the vault has changed since the resolver opened, and the entry in
+    ///   conflict, or the version held against it, is no longer as shown:
+    ///   nothing was applied and the conflict stays held. A change to anything
+    ///   else in the vault is kept, and the choice applied over it. A newer
+    ///   version held, with the vault unchanged, stays held as a conflict of
+    ///   its own.
     /// - [`EngineError::Ingest`] / [`EngineError::Sqlite`] for
     ///   apply-step failures; `SQLite` rolls back and the engine
     ///   state is unchanged. The stash is still consumed in this

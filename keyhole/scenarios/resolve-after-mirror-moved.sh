@@ -3,19 +3,20 @@
 # Scenario: THE MIRROR MOVES WHILE THE RESOLVER IS OPEN. Opening the resolver
 # stashes a snapshot of the vault, and nothing stops the mirror changing while
 # the user decides. Applying the choice over that snapshot would discard the
-# change, so the apply is refused and the user goes back through the resolver.
+# change. So the choice is applied to the vault as it now is, if the entry in
+# conflict is still as the resolver showed it, and refused if it isn't.
 #
 # keyhole's `resolve` holds the resolver open across `--while-open-create` and
 # `--while-open-notes`. Every data assertion reads from a fresh ingest of the
 # file (`rm -rf "$VAULT.mirror"`), because surviving in the mirror proves
 # nothing about surviving on disk.
 #
-# Assertions, for another entry saved meanwhile and for the entry in conflict
-# changing meanwhile:
-#   1. REFUSED → `ResolutionMismatch`, the conflict stays held, and the change
-#      that moved the mirror survives in the file.
-#   2. NOT STUCK → reopening the resolver and choosing again works, clears the
-#      conflict, lands the choice and keeps that change.
+# Assertions:
+#   1. ANOTHER ENTRY SAVED MEANWHILE → the choice lands the first time, clears
+#      the conflict, and both it and that entry are in the file.
+#   2. THE ENTRY IN CONFLICT CHANGED MEANWHILE → `ResolutionMismatch`, the
+#      conflict stays held, and the change survives in the file. Choosing again
+#      in a fresh resolver works, and keeps that change.
 #
 # Self-contained: keyhole's own verbs; throwaway vaults.
 
@@ -60,15 +61,11 @@ assert_refused() {
 # ── Another entry saved while the resolver is open ────────────────────────
 A="$TMP/a.kdbx"
 park_notes_conflict "$A" "$TMP/a-peer.kdbx"
-out="$("$KEYHOLE" resolve "$A" --entry "$uuid" --choose remote \
-    --while-open-create "Saved meanwhile" 2>&1)"
-assert_refused $? "$out"
-"$KEYHOLE" list-conflicts "$A" | grep "$uuid" >/dev/null \
-    || fail "a refused resolution must leave the conflict held"
-"$KEYHOLE" resolve "$A" --entry "$uuid" --choose remote >/dev/null \
-    || fail "the conflict can't be resolved after a refusal"
+"$KEYHOLE" resolve "$A" --entry "$uuid" --choose remote \
+    --while-open-create "Saved meanwhile" >/dev/null \
+    || fail "a choice was refused over a change to another entry"
 "$KEYHOLE" list-conflicts "$A" | grep '(no held conflicts)' >/dev/null \
-    || fail "the conflict should have cleared on the second try"
+    || fail "the conflict should have cleared"
 rm -rf "$A.mirror"
 "$KEYHOLE" list "$A" | grep "Saved meanwhile" >/dev/null \
     || fail "the entry saved while the resolver was open was lost"
@@ -89,4 +86,4 @@ file_holds "$B" newernotes || fail "the newer edit didn't survive the refusal"
     || fail "the conflict should have cleared on the second try"
 file_holds "$B" newernotes || fail "the newer edit didn't survive the second try"
 
-echo "PASS: a resolution is refused if the mirror moved after the resolver opened"
+echo "PASS: a choice lands over a change to another entry, and is refused over one to its own"

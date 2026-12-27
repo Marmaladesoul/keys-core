@@ -175,11 +175,11 @@ fn title_resolution(seed_uuid: Uuid, side: ConflictSide) -> ConflictResolution {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────
-/// The stash is a whole-vault snapshot, so applying over a mirror that moved
-/// after the resolver opened would discard the move. It's refused with nothing
-/// changed, and a fresh resolver applies with the move intact.
+/// The entry in conflict changed after the resolver opened, so the choice was
+/// made without seeing that. It's refused with nothing changed, and a fresh
+/// resolver applies with the change intact.
 #[test]
-fn apply_refuses_when_the_mirror_moved_after_the_resolver_opened() {
+fn apply_refuses_when_the_entry_changed_after_the_resolver_opened() {
     let mut f = fixture();
     let stale_id = drive_title_conflict(&mut f, "local-title", "disk-title");
     let saved_meanwhile = "saved meanwhile";
@@ -199,7 +199,7 @@ fn apply_refuses_when_the_mirror_moved_after_the_resolver_opened() {
             stale_id,
             &title_resolution(f.seed_uuid, ConflictSide::Remote),
         )
-        .expect_err("the mirror moved");
+        .expect_err("the entry changed");
     assert!(
         matches!(err, EngineError::ResolutionMismatch { .. }),
         "{err:?}"

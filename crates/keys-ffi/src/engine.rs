@@ -1808,10 +1808,13 @@ impl Engine {
 
     /// Apply a user-resolved conflict.
     ///
-    /// Refused with [`EngineError::ResolutionMismatch`] if anything has changed
-    /// the mirror since the resolver opened: nothing is applied and the
-    /// conflict stays held. Reopen the resolver with
-    /// [`Self::held_conflict_payload`] and ask again.
+    /// Refused with [`EngineError::ResolutionMismatch`] if the vault has changed
+    /// since the resolver opened, and the entry in conflict, or the version held
+    /// against it, is no longer as shown: nothing is applied and the conflict
+    /// stays held. Reopen the resolver with [`Self::held_conflict_payload`] and
+    /// ask again. A change to anything else in the vault is kept, and the choice
+    /// applied over it. A newer version held, with the vault unchanged, stays
+    /// held as a conflict of its own.
     ///
     /// Marked `async` for symmetry with the other slow ops even though
     /// the body is currently sync — the validation pass + apply walk
