@@ -60,7 +60,7 @@ use std::time::Duration;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    CodeAuthority, DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord,
+    CodeAuthority, DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord, FleetView,
     FollowedSuccessor, MovedFrom, NewAccount, NewFleet, ReadCompleteness, RekeyedVault,
     RemovalRefused, Remover, ReplacedBy, ReplacementAuthority, VaultId as FleetVaultId, carry_over,
     plan_lost_or_stolen, plan_removal,
@@ -613,15 +613,16 @@ fn known_writers<T: Transport>(ctx: &Ctx<T>, old: &FleetRead) -> BTreeSet<Author
         .collect()
 }
 
-/// The accepted epoch keys-account takes for a device that has accepted
-/// no move: the account's first document's, which keys-account counts as
-/// epoch 0, so only that document is in step with it and any successor is
-/// above it.
-const NO_EPOCH_ACCEPTED: u64 = 0;
+/// The epoch keys-account counts the account's first document as, which no
+/// move led to.
+const FIRST_DOCUMENT_EPOCH: u64 = 0;
 
-/// The accepted epoch as keys-account takes it.
-pub(crate) fn epoch_floor(accepted: Option<u64>) -> u64 {
-    accepted.unwrap_or(NO_EPOCH_ACCEPTED)
+/// The epoch keys-account takes this device to have accepted for the
+/// document read as `view`: that of the move it took up to get there or, if
+/// it took none up, the document's own. A device paired after a move joined
+/// the account at that document, so there is no earlier one to hold it to.
+pub(crate) fn epoch_at(view: &FleetView, accepted: Option<u64>) -> u64 {
+    accepted.or(view.epoch).unwrap_or(FIRST_DOCUMENT_EPOCH)
 }
 
 /// A removal from the old document, as read.
@@ -857,7 +858,7 @@ fn plan_asked(
         Asked::Remove(request) => {
             let plan = plan_removal(
                 &old.view,
-                epoch_floor(*accepted_epoch),
+                epoch_at(&old.view, *accepted_epoch),
                 &request.removed,
                 &Remover {
                     account: &request.account,
@@ -877,7 +878,7 @@ fn plan_asked(
         Asked::LostOrStolen(request) => {
             let plan = plan_lost_or_stolen(
                 &old.view,
-                epoch_floor(*accepted_epoch),
+                epoch_at(&old.view, *accepted_epoch),
                 &Remover {
                     account: &request.account,
                     enrolment: me,

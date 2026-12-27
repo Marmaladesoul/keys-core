@@ -2925,3 +2925,85 @@ async fn a_writer_over_its_allowance_is_logged_once_and_strangers_together() {
     assert_eq!(over(true), 1, "the device, by name, once");
     assert_eq!(over(false), 1, "every stranger, in one line");
 }
+
+/// An account of three whose first device removed the third, with a fourth
+/// paired since: index 3, which took no move up.
+async fn paired_after_a_move(net: &FakeNet) -> Fleet {
+    let mut fleet = Fleet::of(net, 3).await;
+    let moved = fleet.remove(0, 2).await.expect("removed");
+    let named = fleet.config_of(&moved);
+    for peer in &fleet.peers[..2] {
+        until("the move to wait", || waiting_move(peer).is_some()).await;
+        peer.service
+            .set_account(Some(named.clone()))
+            .await
+            .expect("named");
+    }
+    until("the new document to be read", || {
+        fleet.peers[0]
+            .service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.doc_id == moved.doc.0)
+    })
+    .await;
+    let device = fleet.account.device();
+    let peer = Peer::start(net, &device);
+    peer.service.set_desired(Vec::new()).await.expect("desired");
+    let ticket = fleet.peers[0].service.share_fleet().await.expect("ticket");
+    assert_eq!(peer.service.join_fleet(ticket).await, Ok(moved.doc));
+    peer.service.set_account(Some(named)).await.expect("named");
+    peer.service
+        .write_fleet(FleetRecord::Enrolment(device.enrolment.clone()))
+        .await
+        .expect("enrolment");
+    fleet.devices.push(device);
+    fleet.peers.push(peer);
+    for index in [0, 1, 3] {
+        until("the three devices to be read", || {
+            fleet.peers[index]
+                .service
+                .account_status()
+                .read
+                .is_some_and(|r| r.view.devices.len() == 3)
+        })
+        .await;
+    }
+    fleet
+}
+
+/// A device paired after a move counts on from the document it joined, so
+/// its own moves are ones the others follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_paired_after_a_move_makes_moves_the_others_follow() {
+    let net = FakeNet::default();
+    let fleet = paired_after_a_move(&net).await;
+    let removal = fleet.remove_once_read(3, 1).await;
+    assert_eq!(removal.epoch, 2);
+    until("the first device to follow the removal", || {
+        waiting_move(&fleet.peers[0]).is_some_and(|m| same_move(&m, &removal))
+    })
+    .await;
+
+    let net = FakeNet::default();
+    let fleet = paired_after_a_move(&net).await;
+    let replacement = lost_or_stolen_once_read(&fleet, 3, &[0], &replaced(&fleet)).await;
+    assert_eq!(replacement.epoch, 2);
+    until("the first device to follow the replacement", || {
+        waiting_move(&fleet.peers[0]).is_some_and(|m| same_move(&m, &replacement))
+    })
+    .await;
+}
+
+/// It follows the others' moves as any device does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_paired_after_a_move_follows_the_next() {
+    let net = FakeNet::default();
+    let fleet = paired_after_a_move(&net).await;
+    let removal = fleet.remove_once_read(0, 1).await;
+    assert_eq!(removal.epoch, 2);
+    until("the paired device to follow", || {
+        waiting_move(&fleet.peers[3]).is_some_and(|m| same_move(&m, &removal))
+    })
+    .await;
+}
