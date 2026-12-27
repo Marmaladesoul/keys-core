@@ -20,6 +20,7 @@
 #   5. the normal mutating-verb save tail settles the watermark.
 
 set -euo pipefail
+. "$(dirname "$0")/file-stat.inc"
 
 KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 PW="keyhole-scenario-pw"
@@ -79,11 +80,11 @@ s="$(state)"
 #    reconcile ping-pong between two watching clients).
 PEER="$TMP/identical-peer.kdbx"
 cp "$VAULT" "$PEER"
-before_stat="$(stat -f '%m %z' "$VAULT" 2>/dev/null || stat -c '%Y %s' "$VAULT")"
+before_stat="$(file_stat "$VAULT")"
 out="$("$KEYHOLE" ingest-peer "$VAULT" "$PEER" --owner twin)"
 [[ "$out" == *"no local advance — nothing to save"* ]] \
     || fail "identical-peer ingest should report nothing to save, got: $out"
-after_stat="$(stat -f '%m %z' "$VAULT" 2>/dev/null || stat -c '%Y %s' "$VAULT")"
+after_stat="$(file_stat "$VAULT")"
 [ "$before_stat" = "$after_stat" ] \
     || fail "identical-peer ingest rewrote the KDBX ($before_stat -> $after_stat) — mtime churn is the sync ping-pong class"
 
@@ -105,9 +106,9 @@ grep -q "write-back not needed" "$TMP/sync.err" \
     || fail "one-way external edit should be digest-equal after adoption: $(cat "$TMP/sync.err")"
 [[ "$s" == *"dirty=false"* ]] \
     || fail "digest-equal adoption must settle the watermark below the seam, got: $s"
-adopted_stat="$(stat -f '%m %z' "$VAULT" 2>/dev/null || stat -c '%Y %s' "$VAULT")"
+adopted_stat="$(file_stat "$VAULT")"
 "$KEYHOLE" list "$VAULT" >/dev/null 2>&1
-final_stat="$(stat -f '%m %z' "$VAULT" 2>/dev/null || stat -c '%Y %s' "$VAULT")"
+final_stat="$(file_stat "$VAULT")"
 [ "$adopted_stat" = "$final_stat" ] \
     || fail "a read verb rewrote the file after a digest-equal adoption ($adopted_stat -> $final_stat)"
 
