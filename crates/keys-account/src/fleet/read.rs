@@ -1705,7 +1705,9 @@ fn counts(
 ) -> Result<(), FleetRefused> {
     match &o.record {
         // The replacement's remover seals the new fleet key for the devices
-        // it names, which count even if the old identity key tombstoned it.
+        // it names, which count even where the read doesn't have the remover as a
+        // current device: the replacement carries its enrolment, and under
+        // the recovery key that is enough.
         FleetRecord::SuccessorSecrets(secrets)
             if replacing.is_some_and(|r| {
                 r.reinstates(&o.signer, secrets) && r.remover().author_id() == o.entry.author
@@ -2022,7 +2024,8 @@ fn successor_view(
     let previous = own.as_ref().map(FleetSuccessor::previous);
     // A replacement outranks any plain successor, and only its remover's
     // secrets count for it: from a current remover, or under the recovery
-    // key from a remover the old identity key tombstoned.
+    // key from one the read doesn't have as current (its enrolment is
+    // missing here, or clashes).
     let successor = replacing.map(AccountReplacement::successor).or_else(|| {
         all_successors()
             .filter(|successor| successor.leaves(doc_id))
