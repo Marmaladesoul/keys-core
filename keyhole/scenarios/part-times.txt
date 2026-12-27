@@ -184,6 +184,7 @@ sync-lifecycle-lost-or-stolen-replacing.sh 76
 sync-lifecycle-lost-or-stolen-unserved.sh 105
 sync-lifecycle-lost-or-stolen.sh 76
 sync-lifecycle-merge-killed.sh 32
+sync-lifecycle-records-gone.sh 75
 sync-lifecycle-rekey-again.sh 79
 sync-lifecycle-rekey-vault-twice-at-once.sh 74
 sync-lifecycle-rekey-vault.sh 83
