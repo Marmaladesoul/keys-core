@@ -361,6 +361,12 @@ impl SyncService {
     /// [`SyncRekeyRefused::MoveUnproven`] (above). `my_key` is this device's
     /// vault key (the app is unlocked).
     ///
+    /// Its devices also say where a password came from: where
+    /// [`Self::rekeyed_factors`] gives another password than this copy opens
+    /// with, one changed here since, ask this before
+    /// [`Self::take_up_rekey`], and tell the user which device's password
+    /// the vault now opens with, and that the one it had no longer does.
+    ///
     /// # Errors
     /// [`SyncVerbError::RekeyRefused`] ([`SyncRekeyRefused::NotMovedOn`], or
     /// [`SyncRekeyRefused::NotSealedHere`] if no other current device gave

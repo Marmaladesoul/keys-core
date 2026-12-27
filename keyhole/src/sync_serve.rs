@@ -1573,12 +1573,10 @@ async fn take_up_rekey(
     }
     let factors = keys.sealed(sealed)?;
     if keys.factors() != factors {
-        service.detach_engine(VAULT_ID.to_owned())?;
-        let open = session
-            .take()
-            .context("a re-key is taken up only while the vault is unlocked")?;
-        change_factors(serve, keys, open, factors).await?;
-        println!("serve: vault changed to the re-key's keyfile");
+        if keys.factors().password != factors.password {
+            say_whose_password(service, Arc::clone(&my_key)).await?;
+        }
+        change_to_rekey(serve, service, keys, session, factors).await?;
     }
     if serve.unjoined {
         println!("serve: re-key not joined");
@@ -1624,6 +1622,32 @@ async fn take_up_rekey(
             Ok(RekeyStep::Settled)
         }
     }
+}
+
+/// Says which device gave this one a re-key whose password isn't the one its
+/// copy opens with, for the user to be told before that changes.
+async fn say_whose_password(service: &SyncService, my_key: Arc<DeviceVaultKey>) -> Result<()> {
+    let offer = service.rekey_offer(VAULT_ID.to_owned(), my_key).await?;
+    let from: Vec<String> = offer.device_ids.iter().map(|id| hex(id)).collect();
+    println!("serve: the re-key's password is from {}", from.join(","));
+    Ok(())
+}
+
+/// Changes the open vault to a re-key's `factors`, the engine detached first.
+async fn change_to_rekey(
+    serve: &Serve,
+    service: &SyncService,
+    keys: &Keys,
+    session: &mut Option<Session>,
+    factors: Factors,
+) -> Result<()> {
+    service.detach_engine(VAULT_ID.to_owned())?;
+    let open = session
+        .take()
+        .context("a re-key is taken up only while the vault is unlocked")?;
+    change_factors(serve, keys, open, factors).await?;
+    println!("serve: vault changed to the re-key's keyfile");
+    Ok(())
 }
 
 /// Whether a re-key was refused because this device was sealed nothing at it.
