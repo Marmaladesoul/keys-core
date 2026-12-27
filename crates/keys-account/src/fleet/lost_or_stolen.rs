@@ -378,7 +378,8 @@ fn new_document(
             SealedAccountKeys::seal(new_doc_id, new_keys, &by.enrolment.device_id(), member)?,
         )));
     }
-    new_doc.extend(settable(old, remains, written_off));
+    // A removed device's word isn't taken, even where it is the latest.
+    new_doc.extend(settable(old, remains, remains, written_off));
     Ok(new_doc)
 }
 

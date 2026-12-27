@@ -191,7 +191,7 @@ fn assert_moved(w: &World, new: Vec<FleetEntry>, followed: &Followed, replaced: 
         sorted(ids(&view.devices)),
         sorted(vec![w.alice.id(), w.bob.id()])
     );
-    assert!(view.removed.is_empty());
+    assert_eq!(view.removed, []);
     assert_eq!(view.enrolled.len(), view.devices.len());
     for (vault, doc_id) in [(SHARED, SHARED_NEXT_DOC), (MINE, MINE_NEXT_DOC)] {
         let at = view
@@ -1419,4 +1419,45 @@ fn a_twin_replacement_doesnt_change_which_one_a_read_follows() {
     let second = super::read::highest_replacement([&twin, &replacement].into_iter());
     assert!(first.is_some());
     assert_eq!(first, second);
+}
+
+/// What any device may set goes over as a remaining device last wrote it:
+/// what the removed device wrote later, or alone, stays behind. A plain
+/// removal carries the latest, whoever wrote it.
+#[test]
+fn a_replacement_takes_only_the_remaining_devices_word() {
+    let w = World::new();
+    let setting = |name: &str, value: &[u8]| {
+        FleetRecord::Setting(Setting {
+            name: name.into(),
+            value: value.to_vec(),
+        })
+    };
+    let mut old = w.before();
+    old.push(w.old(&w.bob, &setting("shared", b"bob's")));
+    old.push(w.old(&w.carol, &setting("shared", b"carol's")));
+    old.push(w.old(&w.carol, &setting("hers", b"carol's")));
+    let settings = |new_doc: &[FleetRecord]| -> Vec<FleetRecord> {
+        new_doc
+            .iter()
+            .filter(|r| matches!(r, FleetRecord::Setting(_)))
+            .cloned()
+            .collect()
+    };
+    let replaced = w.account.replaced().expect("rng");
+    let lost = w.plan_lost(&old, &replaced).expect("plans");
+    assert_eq!(settings(&lost.new_doc), [setting("shared", b"bob's")]);
+    let removal = plan_removal(
+        &w.read_old(&old).view,
+        0,
+        &w.carol.id(),
+        &w.remover(),
+        &w.new_fleet(),
+        &[w.rekeyed_shared()],
+        &[],
+        write_access,
+    )
+    .expect("plans");
+    assert_eq!(settings(&removal.new_doc).len(), 2);
+    assert!(settings(&removal.new_doc).contains(&setting("shared", b"carol's")));
 }

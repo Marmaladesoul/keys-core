@@ -51,11 +51,10 @@ use keys_pairing::{AccountKeys, FleetKey};
 use super::carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 use super::intent::SwitchIntent;
 use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
-use super::people::PersonName;
-use super::read::{FleetVault, FleetView, PersonState, UnindexedVault};
+use super::read::{DeviceWord, FleetVault, FleetView, PersonState, UnindexedVault};
 use super::record::{
-    DeviceId, DeviceName, FleetRecord, LeftDocument, MovedFrom, RecordError, Setting, Tombstone,
-    VaultEpoch, VaultId, move_keys,
+    DeviceId, FleetRecord, LeftDocument, MovedFrom, RecordError, Tombstone, VaultEpoch, VaultId,
+    move_keys,
 };
 use super::secrets::{EpochBinding, HeldSecrets, SealSecretsError, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
@@ -487,7 +486,7 @@ pub fn plan_removal(
     for vault in old.vaults.iter().filter(|v| !replaced(&v.vault_id)) {
         new_doc.extend(carry_members(by.account, vault, remains)?);
     }
-    new_doc.extend(settable(old, remains, &written_off));
+    new_doc.extend(settable(old, remains, |_| true, &written_off));
     Ok(RemovalPlan {
         epoch,
         old_doc,
@@ -501,27 +500,40 @@ pub fn plan_removal(
     })
 }
 
-/// What any device may set, as `old` has it, for the device running the
-/// removal to write as its own word in the new document: the names of the
-/// devices that `remains`, the vaults' looks, whether each device that
-/// remains should sync each vault, the settings and the People's names.
+/// What any device may set, as `old` has it from the devices `counts` picks,
+/// for the device running the removal to write as its own word in the new
+/// document: the names of the devices that `remains`, the vaults' looks,
+/// whether each device that remains should sync each vault, the settings and
+/// the People's names.
 pub(super) fn settable(
     old: &FleetView,
     remains: impl Fn(&DeviceId) -> bool,
+    counts: impl Fn(&DeviceId) -> bool,
     written_off: &BTreeSet<VaultId>,
 ) -> Vec<FleetRecord> {
-    let mut records = Vec::new();
-    records.extend(old.devices.iter().filter_map(|d| {
-        let device_id = d.enrolment.device_id();
-        let name = d.name.clone()?;
-        remains(&device_id).then_some(FleetRecord::DeviceName(DeviceName { device_id, name }))
-    }));
-    records.extend(
-        old.vaults
-            .iter()
-            .filter(|v| !written_off.contains(&v.vault_id))
-            .filter_map(|v| v.look.clone().map(FleetRecord::VaultLook)),
-    );
+    let carried_vault = |vault_id: &VaultId| {
+        !written_off.contains(vault_id) && old.vaults.iter().any(|v| v.vault_id == *vault_id)
+    };
+    let mut latest: BTreeMap<Vec<u8>, &DeviceWord> = BTreeMap::new();
+    for word in old.any_device_words.iter().filter(|word| counts(&word.by)) {
+        let goes_over = match &word.record {
+            FleetRecord::DeviceName(name) => remains(&name.device_id),
+            FleetRecord::VaultLook(look) => carried_vault(&look.vault_id),
+            FleetRecord::PersonName(name) => old
+                .people
+                .people
+                .iter()
+                .any(|person| person.person_id == name.person_id),
+            _ => true,
+        };
+        if goes_over {
+            let newest = latest.entry(word.record.slot()).or_insert(word);
+            if (word.sequence, word.by) > (newest.sequence, newest.by) {
+                *newest = word;
+            }
+        }
+    }
+    let mut records: Vec<FleetRecord> = latest.into_values().map(|w| w.record.clone()).collect();
     records.extend(
         old.vaults
             .iter()
@@ -541,18 +553,6 @@ pub(super) fn settable(
                     })
             }),
     );
-    records.extend(old.settings.iter().map(|setting| {
-        FleetRecord::Setting(Setting {
-            name: setting.name.clone(),
-            value: setting.value.clone(),
-        })
-    }));
-    records.extend(old.people.people.iter().filter_map(|person| {
-        Some(FleetRecord::PersonName(PersonName {
-            person_id: person.person_id,
-            name: person.name.clone()?,
-        }))
-    }));
     records
 }
 

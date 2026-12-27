@@ -69,10 +69,10 @@ pub use people::{
     PersonRetired, ReceivedInvite,
 };
 pub use read::{
-    AccountAnchor, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting,
-    FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState, OpenedPassword,
-    OpenedSecrets, PeopleIndex, PersonState, Refusal, RemovedPerson, SpentInvite, SuccessorRefused,
-    UnindexedVault, VaultMember, read_fleet,
+    AccountAnchor, DeviceWord, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused,
+    FleetSetting, FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState,
+    OpenedPassword, OpenedSecrets, PeopleIndex, PersonState, Refusal, RemovedPerson, SpentInvite,
+    SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, LeftDocument,
