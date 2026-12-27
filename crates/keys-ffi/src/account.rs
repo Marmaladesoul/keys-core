@@ -88,8 +88,8 @@ pub enum AccountFfiError {
     /// The system random source failed.
     #[error("the system random source failed")]
     Random,
-    /// A Person id that isn't 16 bytes.
-    #[error("a person id must be 16 bytes")]
+    /// A Person id that isn't 32 bytes.
+    #[error("a person id must be 32 bytes")]
     InvalidPersonIdLength,
     /// An invite id that isn't 16 bytes.
     #[error("an invite id must be 16 bytes")]
@@ -101,6 +101,10 @@ pub enum AccountFfiError {
     /// confirmed the pairing by sending on it.
     #[error("the other side hasn't confirmed the pairing yet")]
     PairingNotConfirmed,
+    /// A pin of someone the account knows, from a session that verified
+    /// other keys.
+    #[error("these aren't that Person's keys")]
+    NotThatPerson,
     /// A vault document ticket that isn't one, or is too long to seal.
     #[error("not a vault document ticket that can be sealed")]
     VaultTicketInvalid,

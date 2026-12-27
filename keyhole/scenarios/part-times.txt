@@ -1,6 +1,7 @@
 account-add-device.sh 20
 account-enrolment.sh 2
 account-fleet.sh 60
+account-friend-reverify.sh 390
 account-friends.sh 190
 account-heads.sh 72
 account-identity-at-rest.sh 1

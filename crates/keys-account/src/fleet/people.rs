@@ -1,25 +1,33 @@
 //! The People index's records: the account's contacts and the invites that
 //! come before them.
 //!
-//! A Person is one of the account's contacts, named by a random
-//! [`PersonId`] minted when an invite is issued or opened, long before
-//! anyone is verified. Six records here are about a Person, each in a slot of
-//! its own named by that id, split by who may write it:
+//! A Person is one of the account's contacts, named by a [`PersonId`]: a
+//! random one while there is only an invite, minted when it is issued or
+//! opened, and one made from their keys ([`person_id_of`]) once they are
+//! verified. Six records here are about a Person, each in a slot of its own
+//! named by that id, split by who may write it:
 //!
-//! - **The pin** ([`PersonPin`]), made by the account identity key: the
-//!   Person's account identity, recovery and encryption public keys as a
-//!   verification pinned them, with which device verified them and when.
-//!   Verification is a user-present act, so the key is to hand. A writer of
-//!   the fleet document without the account key can't swap a pinned key,
-//!   and any device can copy the pin into a replacement document.
+//! - **The pin** ([`PersonPin`]), made by the account identity key and the
+//!   device that ran the verification: the Person's account identity,
+//!   recovery and encryption public keys as the verification gave them, when,
+//!   and the invite it came of. Verification is a user-present act, so the
+//!   account key is to hand. Each device that verified the Person has a pin
+//!   of its own, and **a pin counts while the device that made it is in the
+//!   account** ([`super::read`]). Any device can copy one into a replacement
+//!   document.
+//!   **A Person's id is made from their keys**, so every pin of one Person
+//!   has the same keys, and other keys are another Person.
 //! - **The retirement** ([`PersonRetired`]), made by the account identity
 //!   key: the end of a Person who was never verified (an invite cancelled or
 //!   declined, or a verification that ended on the dead end). Final: a
 //!   Person retired stays retired, so trying again is a new Person.
 //! - **The removal** ([`PersonRemoved`]), made by the account identity key:
 //!   the end of a verified Person, and of the friendship with them. It
-//!   outranks every pin of theirs, and is final too: connecting with them
-//!   again is a new Person.
+//!   outranks every pin and link of theirs, and is final too: connecting with
+//!   them again is a new Person. What a device signed about somebody stays its
+//!   word for as long as it is in the account, so **the removal names the
+//!   devices whose word it ends**, and goes along to each new document while
+//!   any of them remains.
 //! - **The name** ([`PersonName`]): the account's own name for them, which
 //!   any current device may set; the latest wins. It is never shown to them.
 //! - **An issued invite** ([`IssuedInvite`]): an invite this device issued,
@@ -31,7 +39,8 @@
 //!
 //! **A Person's connection state is not a field.** It follows from which of
 //! these records exist ([`super::read`]): removed is gone; otherwise pinned
-//! is connected, whatever else is there; retired is gone; an issued invite
+//! is connected, or to be verified again if no pin of theirs counts, whatever
+//! else is there; retired is gone; an issued invite
 //! some endpoint opened is awaiting verification, one nobody has is invited; a received invite is
 //! "they invited". So no state can be written that the records don't
 //! support.
@@ -40,6 +49,9 @@
 //! ([`keys_pairing::invite`]). A received invite's name and account id
 //! were chosen by whoever made it: show them as a claim.
 
+use std::collections::BTreeSet;
+
+use crate::DeviceEnrolment;
 use crate::signature::Signature;
 use keys_pairing::address::{MAX_DISPLAY_NAME_BYTES, MAX_RELAY_URL_BYTES};
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES, KemPublic, KeyId, KeyRole};
@@ -49,40 +61,59 @@ use keys_pairing::keys::{
     ed25519_public_key_is_usable,
 };
 use keys_pairing::{
-    AccountKeys, AccountPublicKeys, EndpointId, Invite, PairingAddress, SignedStatement,
-    sanitize_display_name,
+    AccountKeys, AccountPublicKeys, DeviceStatement, DeviceSyncKeys, EndpointId, Invite,
+    PairingAddress, SignedStatement, sanitize_display_name,
 };
+use sha2::{Digest, Sha256};
 
+use super::carried::device_ids_are_canonical;
 use super::record::{DeviceId, LENGTH_BYTES, Reader, RecordError, display_name, push_field};
 
 /// Length of a Person's id.
-pub const PERSON_ID_BYTES: usize = 16;
-/// A Person's id in the account: a random (version 4) UUID's 16 bytes, so
-/// 122 random bits, minted when the first invite to or from them is issued
-/// or opened.
+pub const PERSON_ID_BYTES: usize = 32;
+/// A Person's id in the account. Until they are verified, random bytes drawn
+/// when an invite to or from them is issued or opened; from then on,
+/// [`person_id_of`] their keys.
 pub type PersonId = [u8; PERSON_ID_BYTES];
 
+/// Length of a [`PersonSalt`].
+pub const PERSON_SALT_BYTES: usize = 16;
+/// What a verified Person's id is made from beside their keys: random, and
+/// drawn at the first verification of them, so that someone the account
+/// removed can be verified again as a new Person.
+pub type PersonSalt = [u8; PERSON_SALT_BYTES];
+
+/// What the hash behind a verified Person's id is of, before the salt and
+/// the keys.
+const PERSON_ID_LABEL: &[u8] = b"keys account person id v1";
+
 /// The version of the fields the account identity key signs in a People
-/// record. Version 1 pinned an X25519 encryption key, version 2 an Ed25519
-/// recovery key (the same 32 bytes as the SLH-DSA one), version 3 a
-/// verifying device's signing key where its id now stands; none is read.
-const ACCOUNT_FIELDS_VERSION: u8 = 4;
+/// record. Earlier versions aren't read.
+const ACCOUNT_FIELDS_VERSION: u8 = 5;
+/// The version of the fields the verifying device signs in a pin.
+const VERIFIER_FIELDS_VERSION: u8 = 1;
 const TIME_BYTES: usize = 8;
 /// An issued invite's flag: some endpoint has opened it.
 const OPENED: u8 = 1;
-/// A pin's byte form: the Person, the pinned keys, the verifier, when, and
-/// the account's signature.
-pub(super) const PIN_BYTES: usize = PERSON_ID_BYTES
+/// A pin's byte form: the salt, the pinned keys, when, the invite it came of,
+/// the verifier, and the verifier's and the account's signatures.
+pub(super) const PIN_BYTES: usize = PERSON_SALT_BYTES
     + SIGNING_PUBLIC_KEY_BYTES
     + RECOVERY_PUBLIC_KEY_BYTES
     + KEM_PUBLIC_BYTES
-    + KEY_ID_BYTES
     + TIME_BYTES
-    + SIGNATURE_BYTES;
+    + PERSON_ID_BYTES
+    + KEY_ID_BYTES
+    + 2 * SIGNATURE_BYTES;
 /// A retirement's byte form: the Person and the account's signature.
 pub(super) const RETIRED_BYTES: usize = PERSON_ID_BYTES + SIGNATURE_BYTES;
-/// A removal's byte form: the Person and the account's signature.
-pub(super) const REMOVED_BYTES: usize = PERSON_ID_BYTES + SIGNATURE_BYTES;
+/// The most devices one removal names; more take another.
+pub(super) const MAX_ENDED_DEVICES: usize = 28;
+/// The longest removal: the Person, the count of devices it names, the most
+/// of them, and the account's signature.
+pub(super) const MAX_REMOVED_BYTES: usize =
+    PERSON_ID_BYTES + 1 + MAX_ENDED_DEVICES * KEY_ID_BYTES + SIGNATURE_BYTES;
+const _: () = assert!(MAX_ENDED_DEVICES <= u8::MAX as usize);
 /// The longest name record: the Person and the longest name.
 pub(super) const MAX_PERSON_NAME_BYTES: usize =
     PERSON_ID_BYTES + LENGTH_BYTES + MAX_DISPLAY_NAME_BYTES;
@@ -102,48 +133,109 @@ pub(super) const MAX_ISSUED_INVITE_BYTES: usize =
 /// The longest received invite: the Person, the knock and the invite.
 pub(super) const MAX_RECEIVED_INVITE_BYTES: usize = PERSON_ID_BYTES + 1 + MAX_INVITE_BYTES;
 
-/// The account public keys a verification pinned for a Person.
+/// The id of the verified Person with the account public keys `keys`, under
+/// `salt`: the whole hash, so no two sets of keys with one id can be found,
+/// even by a device in the account that chooses the salt. A pin's keys can't
+/// be changed, then: that would be another Person.
+#[must_use]
+pub fn person_id_of(salt: &PersonSalt, keys: &AccountPublicKeys) -> PersonId {
+    // Each part has a fixed length, so there is one way to read them.
+    Sha256::new()
+        .chain_update(PERSON_ID_LABEL)
+        .chain_update(salt)
+        .chain_update(keys.identity)
+        .chain_update(keys.recovery)
+        .chain_update(keys.encryption.as_bytes())
+        .finalize()
+        .into()
+}
+
+/// What a verification of a Person gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    /// The Person's account public keys.
+    pub keys: AccountPublicKeys,
+    /// The salt their id is made with: that of their pin, for someone the
+    /// account has verified before ([`super::PeopleIndex::salt_for`]), and
+    /// a new random one otherwise.
+    pub salt: PersonSalt,
+    /// The id of the invite the verification came of, which it settles.
+    pub invited_as: PersonId,
+    /// When, in microseconds since the Unix epoch, by the verifying device's
+    /// clock.
+    pub at: u64,
+}
+
+impl Verified {
+    /// The Person's id.
+    #[must_use]
+    pub fn person_id(&self) -> PersonId {
+        person_id_of(&self.salt, &self.keys)
+    }
+}
+
+/// A device's verification of a Person, which the account signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonPin {
+    verified: Verified,
+    /// Made from `verified`, not a field of the byte form.
     person_id: PersonId,
-    keys: AccountPublicKeys,
     verified_by: DeviceId,
-    verified_at: u64,
+    /// The verifying device's signature, over the account's recovery key and
+    /// what it verified.
+    verifier_signature: Signature,
     signature: Signature,
 }
 
 impl PersonPin {
-    /// The account's pin of `keys` for the Person `person_id`, verified by
-    /// the device `verified_by` at `verified_at` (microseconds since the
-    /// Unix epoch, that device's clock). Pin only keys a verified pairing
-    /// gave: the account signs whatever it is handed.
+    /// The pin of what `verified` says the device with keys `device`
+    /// verified, for the account. Pin only keys a verified pairing gave:
+    /// both sign whatever they are handed.
     ///
     /// # Errors
-    /// [`RecordError::Invalid`] if a key in `keys` isn't usable
-    /// ([`AccountPublicKeys::are_well_formed`]) or `keys` is this account's
-    /// own.
+    /// [`RecordError::Invalid`] if a key in it isn't usable
+    /// ([`AccountPublicKeys::are_well_formed`]) or the keys are this
+    /// account's own.
     pub fn sign(
         account: &AccountKeys,
-        person_id: &PersonId,
-        keys: &AccountPublicKeys,
-        verified_by: &DeviceId,
-        verified_at: u64,
+        device: &DeviceSyncKeys,
+        verified: Verified,
     ) -> Result<Self, RecordError> {
-        if !pin_keys_are_usable(keys, &account.identity_public_key()) {
-            return Err(RecordError::Invalid);
-        }
-        let signature = with_pin_fields(person_id, keys, verified_by, verified_at, |fields| {
-            account.sign_statement(SignedStatement::PersonPin, fields)
+        let recovery = account.public_keys().recovery;
+        let verifier_signature = with_verifier_fields(&recovery, &verified, |fields| {
+            device.sign_statement(DeviceStatement::PersonVerified, fields)
         });
-        Ok(Self {
-            person_id: *person_id,
-            keys: keys.clone(),
-            verified_by: *verified_by,
-            verified_at,
-            signature: signature.into(),
-        })
+        Self {
+            person_id: verified.person_id(),
+            verified,
+            verified_by: device.device_id(),
+            verifier_signature: verifier_signature.into(),
+            signature: [0; SIGNATURE_BYTES].into(),
+        }
+        .signed_again(account)
     }
 
+    /// The same verification, signed by the account with its keys `account`:
+    /// what Lost or Stolen, which replaces the account's identity key, takes
+    /// into the new document. The verifying device's own signature is under
+    /// the recovery key, which it doesn't replace.
+    ///
+    /// # Errors
+    /// As [`Self::sign`].
+    pub(super) fn signed_again(mut self, account: &AccountKeys) -> Result<Self, RecordError> {
+        if !pin_keys_are_usable(&self.verified.keys, &account.identity_public_key()) {
+            return Err(RecordError::Invalid);
+        }
+        self.signature = account
+            .sign_statement(
+                SignedStatement::PersonPin,
+                &[&[ACCOUNT_FIELDS_VERSION], &self.body()],
+            )
+            .into();
+        Ok(self)
+    }
+
+    /// The Person's id, made from their keys.
     #[must_use]
     pub fn person_id(&self) -> PersonId {
         self.person_id
@@ -152,39 +244,75 @@ impl PersonPin {
     /// The Person's account public keys, as the verification pinned them.
     #[must_use]
     pub fn keys(&self) -> &AccountPublicKeys {
-        &self.keys
+        &self.verified.keys
     }
 
-    /// The device that ran the verification. Informational.
+    /// The salt their id is made with, for another device's verification of
+    /// the same Person.
+    #[must_use]
+    pub fn salt(&self) -> &PersonSalt {
+        &self.verified.salt
+    }
+
+    /// The id of the invite the verification came of.
+    #[must_use]
+    pub fn invited_as(&self) -> PersonId {
+        self.verified.invited_as
+    }
+
+    /// The device that ran the verification.
     #[must_use]
     pub fn verified_by(&self) -> DeviceId {
         self.verified_by
     }
 
     /// When, in microseconds since the Unix epoch, by the verifying
-    /// device's clock. Of two pins of one Person, the later counts.
+    /// device's clock.
     #[must_use]
     pub fn verified_at(&self) -> u64 {
-        self.verified_at
+        self.verified.at
     }
 
-    fn verify(&self, identity: &[u8; SIGNING_PUBLIC_KEY_BYTES]) -> bool {
-        with_pin_fields(
-            &self.person_id,
-            &self.keys,
-            &self.verified_by,
-            self.verified_at,
-            |fields| SignedStatement::PersonPin.verify(identity, fields, &self.signature),
-        )
+    /// Whether `verifier`, the enrolment of the device it names, signed it
+    /// for the account with recovery key `recovery`.
+    pub(super) fn is_word_of(
+        &self,
+        verifier: &DeviceEnrolment,
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
+    ) -> bool {
+        verifier.device_id() == self.verified_by
+            && with_verifier_fields(recovery, &self.verified, |fields| {
+                DeviceStatement::PersonVerified.verify(
+                    &verifier.signing_key(),
+                    fields,
+                    &self.verifier_signature,
+                )
+            })
+    }
+
+    /// The byte form but for the account's signature, which is over it.
+    fn body(&self) -> Vec<u8> {
+        let Verified {
+            keys,
+            salt,
+            invited_as,
+            at,
+        } = &self.verified;
+        [
+            salt.as_slice(),
+            &keys.identity,
+            &keys.recovery,
+            keys.encryption.as_bytes(),
+            &at.to_be_bytes(),
+            invited_as,
+            self.verified_by.as_bytes(),
+            self.verifier_signature.as_slice(),
+        ]
+        .concat()
     }
 
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.person_id);
-        out.extend_from_slice(&self.keys.identity);
-        out.extend_from_slice(&self.keys.recovery);
-        out.extend_from_slice(self.keys.encryption.as_bytes());
-        out.extend_from_slice(self.verified_by.as_bytes());
-        out.extend_from_slice(&self.verified_at.to_be_bytes());
+        out.extend_from_slice(&self.body());
         out.extend_from_slice(self.signature.as_slice());
     }
 
@@ -192,27 +320,36 @@ impl PersonPin {
         reader: &mut Reader<'_>,
         identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
-        let person_id = reader.array()?;
-        let identity_key = reader.array()?;
-        let recovery = reader.array()?;
-        let encryption = KemPublic::from_bytes(&reader.array::<KEM_PUBLIC_BYTES>()?)
-            .map_err(|_| RecordError::Malformed)?;
+        let salt = reader.array()?;
+        let keys = AccountPublicKeys {
+            identity: reader.array()?,
+            recovery: reader.array()?,
+            encryption: KemPublic::from_bytes(&reader.array::<KEM_PUBLIC_BYTES>()?)
+                .map_err(|_| RecordError::Malformed)?,
+        };
+        let verified = Verified {
+            keys,
+            salt,
+            at: reader.u64()?,
+            invited_as: reader.array()?,
+        };
         let pin = Self {
-            person_id,
-            keys: AccountPublicKeys {
-                identity: identity_key,
-                recovery,
-                encryption,
-            },
+            person_id: verified.person_id(),
+            verified,
             verified_by: reader.device_id()?,
-            verified_at: reader.u64()?,
+            verifier_signature: reader.array()?.into(),
             signature: reader.array()?.into(),
         };
         reader.finish()?;
-        if !pin_keys_are_usable(&pin.keys, identity) {
+        if !pin_keys_are_usable(pin.keys(), identity) {
             return Err(RecordError::Malformed);
         }
-        if !pin.verify(identity) {
+        let signed = SignedStatement::PersonPin.verify(
+            identity,
+            &[&[ACCOUNT_FIELDS_VERSION], &pin.body()],
+            &pin.signature,
+        );
+        if !signed {
             return Err(RecordError::NotAccountSigned);
         }
         Ok(pin)
@@ -227,21 +364,22 @@ fn pin_keys_are_usable(
     keys.identity != *own_identity && keys.are_well_formed()
 }
 
-fn with_pin_fields<R>(
-    person_id: &PersonId,
-    keys: &AccountPublicKeys,
-    verified_by: &DeviceId,
-    verified_at: u64,
+/// What the verifying device signs: the account by its recovery key, the one
+/// key of its own that is never replaced, and what it verified. The invite is
+/// the account's to say.
+fn with_verifier_fields<R>(
+    recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
+    verified: &Verified,
     f: impl FnOnce(&[&[u8]]) -> R,
 ) -> R {
     f(&[
-        &[ACCOUNT_FIELDS_VERSION],
-        person_id,
-        &keys.identity,
-        &keys.recovery,
-        keys.encryption.as_bytes(),
-        verified_by.as_bytes(),
-        &verified_at.to_be_bytes(),
+        &[VERIFIER_FIELDS_VERSION],
+        recovery,
+        &verified.salt,
+        &verified.keys.identity,
+        &verified.keys.recovery,
+        verified.keys.encryption.as_bytes(),
+        &verified.at.to_be_bytes(),
     ])
 }
 
@@ -250,112 +388,167 @@ fn with_pin_fields<R>(
 /// verified Person is its own act ([`PersonRemoved`]), with the friendship
 /// it ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersonRetired(PersonEnd);
+pub struct PersonRetired {
+    person_id: PersonId,
+    signature: Signature,
+}
 
 impl PersonRetired {
     /// The account's retirement of the Person `person_id`.
     #[must_use]
     pub fn sign(account: &AccountKeys, person_id: &PersonId) -> Self {
-        Self(PersonEnd::sign(
-            SignedStatement::PersonRetired,
-            account,
-            person_id,
-        ))
-    }
-
-    #[must_use]
-    pub fn person_id(&self) -> PersonId {
-        self.0.person_id
-    }
-
-    pub(super) fn encode(&self, out: &mut Vec<u8>) {
-        self.0.encode(out);
-    }
-
-    pub(super) fn decode(
-        reader: &mut Reader<'_>,
-        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
-    ) -> Result<Self, RecordError> {
-        PersonEnd::decode(SignedStatement::PersonRetired, reader, identity).map(Self)
-    }
-}
-
-/// The end of a verified Person, and of the account's friendship with them.
-/// It outranks every pin of theirs, whenever made, so a pin written by a
-/// device that hadn't seen the removal doesn't bring them back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersonRemoved(PersonEnd);
-
-impl PersonRemoved {
-    /// The account's removal of the Person `person_id`.
-    #[must_use]
-    pub fn sign(account: &AccountKeys, person_id: &PersonId) -> Self {
-        Self(PersonEnd::sign(
-            SignedStatement::PersonRemoved,
-            account,
-            person_id,
-        ))
-    }
-
-    #[must_use]
-    pub fn person_id(&self) -> PersonId {
-        self.0.person_id
-    }
-
-    pub(super) fn encode(&self, out: &mut Vec<u8>) {
-        self.0.encode(out);
-    }
-
-    pub(super) fn decode(
-        reader: &mut Reader<'_>,
-        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
-    ) -> Result<Self, RecordError> {
-        PersonEnd::decode(SignedStatement::PersonRemoved, reader, identity).map(Self)
-    }
-}
-
-/// What a retirement and a removal both are: a Person's id, signed by the
-/// account under that record's own label.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PersonEnd {
-    person_id: PersonId,
-    signature: Signature,
-}
-
-impl PersonEnd {
-    fn sign(statement: SignedStatement, account: &AccountKeys, person_id: &PersonId) -> Self {
         Self {
             person_id: *person_id,
             signature: account
-                .sign_statement(statement, &end_fields(person_id))
+                .sign_statement(
+                    SignedStatement::PersonRetired,
+                    &[&[ACCOUNT_FIELDS_VERSION], person_id],
+                )
                 .into(),
         }
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    #[must_use]
+    pub fn person_id(&self) -> PersonId {
+        self.person_id
+    }
+
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.person_id);
         out.extend_from_slice(self.signature.as_slice());
     }
 
-    fn decode(
-        statement: SignedStatement,
+    pub(super) fn decode(
         reader: &mut Reader<'_>,
         identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
-        let end = Self {
+        let retired = Self {
             person_id: reader.array()?,
             signature: reader.array()?.into(),
         };
         reader.finish()?;
-        if !statement.verify(identity, &end_fields(&end.person_id), &end.signature) {
+        if !SignedStatement::PersonRetired.verify(
+            identity,
+            &[&[ACCOUNT_FIELDS_VERSION], &retired.person_id],
+            &retired.signature,
+        ) {
             return Err(RecordError::NotAccountSigned);
         }
-        Ok(end)
+        Ok(retired)
     }
 }
 
-fn end_fields(person_id: &PersonId) -> [&[u8]; 2] {
-    [&[ACCOUNT_FIELDS_VERSION], person_id]
+/// The end of a verified Person, and of the account's friendship with them.
+/// It outranks every pin and link of theirs, whenever made and whoever wrote
+/// it, so one written by a device that hadn't seen the removal doesn't bring
+/// them back.
+///
+/// It names the devices whose word it ends: those that verified the Person or
+/// linked the friendship. What such a device signed is good for as long as it
+/// is in the account, so a move to a new document takes the removal along
+/// until none of them is left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonRemoved {
+    person_id: PersonId,
+    word_of: Vec<DeviceId>,
+    signature: Signature,
+}
+
+impl PersonRemoved {
+    /// The account's removal of the Person `person_id`, ending the word of the
+    /// devices `word_of` on them ([`super::FleetView::word_on`]): one record,
+    /// and another for every `MAX_ENDED_DEVICES` more. A reader counts them
+    /// together.
+    #[must_use]
+    pub fn sign(
+        account: &AccountKeys,
+        person_id: &PersonId,
+        word_of: &BTreeSet<DeviceId>,
+    ) -> Vec<Self> {
+        let word_of: Vec<DeviceId> = word_of.iter().copied().collect();
+        // Somebody no device had verified is removed all the same.
+        let (first, rest) = word_of.split_at(word_of.len().min(MAX_ENDED_DEVICES));
+        std::iter::once(first)
+            .chain(rest.chunks(MAX_ENDED_DEVICES))
+            .map(|named| Self::sign_one(account, person_id, named))
+            .collect()
+    }
+
+    fn sign_one(account: &AccountKeys, person_id: &PersonId, word_of: &[DeviceId]) -> Self {
+        let mut removal = Self {
+            person_id: *person_id,
+            word_of: word_of.to_vec(),
+            signature: [0; SIGNATURE_BYTES].into(),
+        };
+        removal.signature = account
+            .sign_statement(
+                SignedStatement::PersonRemoved,
+                &[&[ACCOUNT_FIELDS_VERSION], &removal.fields()],
+            )
+            .into();
+        removal
+    }
+
+    #[must_use]
+    pub fn person_id(&self) -> PersonId {
+        self.person_id
+    }
+
+    /// The devices whose word on the Person it ends, ascending.
+    #[must_use]
+    pub fn word_of(&self) -> &[DeviceId] {
+        &self.word_of
+    }
+
+    /// The record's subject within its kind: all of it but the signature, so
+    /// none hides another that names other devices.
+    pub(super) fn subject(&self) -> Vec<u8> {
+        self.fields()
+    }
+
+    /// The fields after the version, as written.
+    fn fields(&self) -> Vec<u8> {
+        let count = u8::try_from(self.word_of.len()).expect("at most MAX_ENDED_DEVICES");
+        let mut fields = self.person_id.to_vec();
+        fields.push(count);
+        for device in &self.word_of {
+            fields.extend_from_slice(device.as_bytes());
+        }
+        fields
+    }
+
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.fields());
+        out.extend_from_slice(self.signature.as_slice());
+    }
+
+    pub(super) fn decode(
+        reader: &mut Reader<'_>,
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+    ) -> Result<Self, RecordError> {
+        let person_id = reader.array()?;
+        let [count] = reader.array()?;
+        let removal = Self {
+            person_id,
+            word_of: (0..count)
+                .map(|_| reader.device_id())
+                .collect::<Result<_, _>>()?,
+            signature: reader.array()?.into(),
+        };
+        reader.finish()?;
+        let named = &removal.word_of;
+        if !named.is_empty() && !device_ids_are_canonical(named, MAX_ENDED_DEVICES) {
+            return Err(RecordError::Malformed);
+        }
+        if !SignedStatement::PersonRemoved.verify(
+            identity,
+            &[&[ACCOUNT_FIELDS_VERSION], &removal.fields()],
+            &removal.signature,
+        ) {
+            return Err(RecordError::NotAccountSigned);
+        }
+        Ok(removal)
+    }
 }
 
 /// The account's own name for a Person ("Mum"). Any device may set it; the

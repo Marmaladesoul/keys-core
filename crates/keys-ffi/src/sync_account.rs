@@ -204,6 +204,20 @@ impl SyncService {
         Ok(self.inner.account_status().room_for_vault()?)
     }
 
+    /// Whether the account has room for one more Person, by its latest
+    /// read. Cheap; never waits on the core. Ask before making an invite or
+    /// opening one: [`Self::write_fleet`] refuses the record of it the same
+    /// way. With someone to be verified again there is room for their invite
+    /// in a full account too, unless another is waiting: cancel that one.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::NoAccount`] with no account named;
+    /// [`SyncVerbError::AccountFull`]; [`SyncVerbError::FleetUnread`]
+    /// before the account's first read (ask again).
+    pub fn room_for_person(&self) -> Result<(), SyncVerbError> {
+        Ok(self.inner.account_status().room_for_person()?)
+    }
+
     /// Creates a fleet document for a new account, returning its id. Name
     /// it with [`Self::set_account`] once the account is stored.
     ///
@@ -245,11 +259,14 @@ impl SyncService {
     /// release is waiting to be heard, [`SyncVerbError::MoveInFlight`] while
     /// the account moves to a new fleet document or the document read names
     /// a successor (write once the move is named; a removed device gets this
-    /// until it forgets the account), or another [`SyncVerbError`]. Of a
+    /// until it forgets the account), [`SyncVerbError::AccountFull`] or
+    /// [`SyncVerbError::FleetUnread`] for the invite of someone new
+    /// ([`Self::room_for_person`]), or another [`SyncVerbError`]. Of a
     /// write that lands in a document the account has left, following the
     /// move carries over a holding, an invite or what this device is, where
-    /// newer than its copy in the new document; any other kind reaches the new document only if the device that moved the
-    /// account had read it.
+    /// newer than its copy in the new document, and its pins, links and ends
+    /// of People, where the new document lacks them; any other kind reaches
+    /// the new document only if the device that moved the account had read it.
     pub async fn write_fleet(&self, record: FleetRecordInput) -> Result<(), SyncVerbError> {
         let identity = self
             .inner

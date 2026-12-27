@@ -15,9 +15,8 @@
 //! ([`PlaceFingerprint`](keys_account::friendship::PlaceFingerprint)). It
 //! takes up one it made, one it joined from the verified session, or the
 //! first the fleet links, and only a friendship's first document (epoch 0):
-//! a link's signature is the account's, which a device removed from the
-//! account can still make, so a link that gives another document, id or
-//! key, or a later epoch, isn't followed ([`FriendshipPhase::Elsewhere`]).
+//! a link that gives another document, id or key, or a later epoch, isn't
+//! followed ([`FriendshipPhase::Elsewhere`]).
 //! A device that was reading the friendship goes on until it next starts;
 //! from then it has no key, as the fleet document gives only the one link.
 //! A device that never held the friendship has only the link to go by. Led
@@ -27,6 +26,19 @@
 //! a friendship whose other side has yet to write: both are open, with
 //! nothing read of theirs. Removing the Person and verifying again puts any
 //! of these right.
+//!
+//! **A link counts while the device that made it is in the account**, by that
+//! device's signature. Once none does, a device that has the friendship on
+//! record at the place a removed one's link gives reads on there, and is owed
+//! a link of its own ([`FriendshipStatus::owed`]); a device that hasn't waits
+//! for that one.
+//!
+//! **Only a verified Person's friendship is read.** Once every device that
+//! verified somebody has left the account, their friendship is paused: its
+//! document is kept, and nothing is read or written there until a device
+//! verifies them again. If the account's document has nothing of them at all,
+//! because it moved and their removal wasn't brought along, their friendship
+//! is forgotten here once the document it moved from is no longer served.
 //!
 //! # Reading
 //!
@@ -81,7 +93,8 @@
 //! A friendship is between two identity keys. Once either account replaces
 //! its own, what was kept no longer reads as theirs
 //! ([`FriendshipProblem::Mismatch`]), and the end can't be told to the other
-//! account: the Person is removed and verified again.
+//! account: the Person is removed and verified again, though the account's own
+//! devices, taken over by a replacement, still have them as verified.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -164,8 +177,8 @@ pub struct FriendshipStatus {
     /// The newest read: each account's devices and name, and whether either
     /// has ended the friendship.
     pub read: Option<Arc<FriendshipRead>>,
-    /// The account's devices as this friendship has them are out of date:
-    /// ask for them to be written ([`crate::SyncService::tend_friendships`]).
+    /// The account's devices as this friendship has them are out of date, or
+    /// no current device links it: ask for what is owed to be written ([`crate::SyncService::tend_friendships`]).
     pub owed: bool,
     pub problems: Vec<FriendshipProblem>,
     /// When the document was last read, in milliseconds since the Unix
@@ -192,6 +205,12 @@ pub enum FriendshipRefused {
     /// new one.
     #[error("the Person has to be removed and verified again")]
     VerifyAgain,
+    /// The Person has a friendship, linked only by a device no longer in the
+    /// account, and this device doesn't have it. It will once one that does
+    /// is next unlocked, and the friendship goes on. If none does, remove the
+    /// Person, and verify them again as a new one.
+    #[error("the friendship is on another of the account's devices")]
+    OnAnotherDevice,
     /// The place isn't a new friendship's: its ticket is for another
     /// document or gives no write access, or it isn't its first document.
     #[error("not the place of a new friendship")]

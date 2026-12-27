@@ -21,26 +21,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use keys_account::friendship::FriendshipBootstrap;
-use keys_ffi::keys_iroh_sync::{DownloadPolicy, PairingRole, PairingTarget, PairingTransportKind};
+use keys_ffi::keys_iroh_sync::{
+    DownloadPolicy, PairingLink, PairingListener, PairingRole, PairingTarget, PairingTransportKind,
+};
 use keys_ffi::{
-    FleetPersonState, FleetRecordInput, PairingAccountKeys, PairingPayloadKind, PairingSession,
-    SyncFriendship, SyncFriendshipPhase, SyncFriendshipProblem, SyncService, SyncVerbError,
-    new_person_id, read_friendship_welcome,
+    DeviceSyncKeys, FleetPeople, FleetPersonState, FleetRecordInput, PairingAccountKeys,
+    PairingPayloadKind, PairingSession, SyncFriendship, SyncFriendshipPhase, SyncFriendshipProblem,
+    SyncService, SyncVerbError, new_person_id, read_friendship_welcome,
 };
 
-use crate::account::{ACCOUNT_FILE, read};
+use crate::account::{ACCOUNT_FILE, DEVICE_SYNC_FILE, read};
 use crate::account_net::{SYNC_POLL, SYNC_WAIT};
 use crate::account_pair::{Reach, device_id_at};
 use crate::pairing::{hex, kebab};
-use crate::pairing_net::{Party, PersonSide, Scratch, verify_over, yes};
+use crate::pairing_net::{Paired, Party, PersonSide, Scratch, verify_over, yes};
 use crate::sync_account::{AccountSetup, AccountSource, make_device, set_up};
 use crate::sync_serve::{RemoveDevice, start_without_vaults};
 use crate::sync_succession::{remove_device, take_up_move};
 
 const PERSON: PairingTransportKind = PairingTransportKind::Person;
 /// The names Alice and Bob go by.
-const ALICE: &str = "Alice";
-const BOB: &str = "Bob";
+pub(crate) const ALICE: &str = "Alice";
+pub(crate) const BOB: &str = "Bob";
 /// What Bob changes his to.
 const BOB_RENAMED: &str = "Robert";
 /// Far more entries than a friendship has.
@@ -67,15 +69,15 @@ pub enum FriendsCase {
 }
 
 /// One device: its directory and the sync service running on it.
-struct Device {
-    name: &'static str,
-    dir: PathBuf,
+pub(crate) struct Device {
+    pub(crate) name: &'static str,
+    pub(crate) dir: PathBuf,
     peers: PathBuf,
-    service: Arc<SyncService>,
+    pub(crate) service: Arc<SyncService>,
 }
 
 impl Device {
-    fn start(name: &'static str, scratch: &Scratch) -> Result<Self> {
+    pub(crate) fn start(name: &'static str, scratch: &Scratch) -> Result<Self> {
         let dir = scratch.0.join(name);
         let peers = scratch.0.join("peers");
         std::fs::create_dir_all(&peers)?;
@@ -90,7 +92,11 @@ impl Device {
     }
 
     /// Starts the account, or comes by one, as `setup` says.
-    async fn set_up(&self, source: AccountSource, add_device: Option<PathBuf>) -> Result<()> {
+    pub(crate) async fn set_up(
+        &self,
+        source: AccountSource,
+        add_device: Option<PathBuf>,
+    ) -> Result<()> {
         let setup = AccountSetup {
             source,
             add_device,
@@ -102,38 +108,65 @@ impl Device {
         Ok(())
     }
 
-    async fn quit(&self) {
+    pub(crate) async fn quit(&self) {
         self.service.shutdown().await;
         println!("{}: quit", self.name);
     }
 
-    async fn relaunch(&mut self) -> Result<()> {
+    pub(crate) async fn relaunch(&mut self) -> Result<()> {
         self.service = start_without_vaults(&self.dir, &self.peers)?;
         self.set_up(AccountSource::Stored, None).await?;
+        let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+        while self.people().is_err() {
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "{}: never read its own store",
+                self.name
+            );
+            tokio::time::sleep(SYNC_POLL).await;
+        }
         println!("{}: relaunched", self.name);
         Ok(())
     }
 
-    fn account(&self) -> Result<Arc<PairingAccountKeys>> {
+    pub(crate) fn account(&self) -> Result<Arc<PairingAccountKeys>> {
         Ok(PairingAccountKeys::from_stored(read(
             &self.dir,
             ACCOUNT_FILE,
         )?)?)
     }
 
-    /// Pins the account `session` verified as `person`.
-    async fn pin(&self, person: &[u8], session: &Arc<PairingSession>) -> Result<()> {
-        let pin = self.account()?.sign_person_pin(
-            person.to_vec(),
+    /// The account's People, as this device last read them.
+    pub(crate) fn people(&self) -> Result<Arc<FleetPeople>> {
+        let read = self.service.account_status().read;
+        Ok(read.context("the fleet wasn't read")?.people)
+    }
+
+    /// Pins the account `session` verified, giving the Person's id.
+    async fn pin(&self, session: &Arc<PairingSession>) -> Result<Vec<u8>> {
+        self.pin_as(None, session).await
+    }
+
+    /// [`Self::pin`], refused if `again` is given and the keys verified
+    /// aren't that Person's.
+    pub(crate) async fn pin_as(
+        &self,
+        again: Option<&[u8]>,
+        session: &Arc<PairingSession>,
+    ) -> Result<Vec<u8>> {
+        let signed = self.account()?.sign_person_pin(
+            DeviceSyncKeys::from_stored(read(&self.dir, DEVICE_SYNC_FILE)?)?,
+            self.people()?,
+            new_person_id()?,
+            again.map(<[u8]>::to_vec),
             Arc::clone(session),
-            device_id_at(&self.dir)?,
             now_micros()?,
         )?;
         self.service
-            .write_fleet(FleetRecordInput::PersonPin { pin })
+            .write_fleet(FleetRecordInput::PersonPin { pin: signed.pin })
             .await?;
         println!("{}: pinned", self.name);
-        Ok(())
+        Ok(signed.person_id)
     }
 
     fn friend(&self, person: &[u8]) -> Option<SyncFriendship> {
@@ -145,7 +178,7 @@ impl Device {
 
     /// Waits until the friendship with `person` is as `is_so` says, then
     /// prints it.
-    async fn wait_for(
+    pub(crate) async fn wait_for(
         &self,
         what: &str,
         person: &[u8],
@@ -170,7 +203,12 @@ impl Device {
     }
 
     /// Waits until the friend named `name` is read with `devices` devices.
-    async fn wait_for_friend(&self, person: &[u8], name: &str, devices: usize) -> Result<()> {
+    pub(crate) async fn wait_for_friend(
+        &self,
+        person: &[u8],
+        name: &str,
+        devices: usize,
+    ) -> Result<()> {
         self.wait_for("friend", person, |f| {
             f.phase == SyncFriendshipPhase::Open
                 && f.their_name.as_deref() == Some(name)
@@ -180,7 +218,7 @@ impl Device {
     }
 
     /// Waits until the account lists no friendship with `person`.
-    async fn wait_for_none(&self, person: &[u8]) -> Result<()> {
+    pub(crate) async fn wait_for_none(&self, person: &[u8]) -> Result<()> {
         let deadline = tokio::time::Instant::now() + SYNC_WAIT;
         while self.friend(person).is_some() {
             ensure!(
@@ -196,7 +234,7 @@ impl Device {
 
     /// Unlocks and tells the friends what they lack, until nothing is owed,
     /// as a client does at an unlock.
-    async fn tend(&self, name: &str) -> Result<()> {
+    pub(crate) async fn tend(&self, name: &str) -> Result<()> {
         let mut written = 0;
         loop {
             let tended = asked(|| async {
@@ -219,7 +257,7 @@ impl Device {
         self.account().map_err(|_| SyncVerbError::NoAccount)
     }
 
-    async fn end(&self, person: &[u8]) -> Result<()> {
+    pub(crate) async fn end(&self, person: &[u8]) -> Result<()> {
         let told = asked(|| async {
             self.service
                 .end_friendship(person.to_vec(), self.account_keys()?)
@@ -230,15 +268,51 @@ impl Device {
         Ok(())
     }
 
+    /// Asks for a friendship with `person`, which is refused, and prints why.
+    pub(crate) async fn is_refused(&self, person: &[u8]) -> Result<()> {
+        let asked = asked(|| async {
+            self.service
+                .start_friendship(person.to_vec(), self.account_keys()?, None)
+                .await
+        });
+        let Err(error) = asked.await else {
+            bail!("{}: the friendship was started", self.name);
+        };
+        let Some(SyncVerbError::FriendshipRefused { reason }) = error.downcast_ref() else {
+            return Err(error);
+        };
+        let reason = kebab(&format!("{reason:?}"));
+        println!("{}: friendship refused reason={reason}", self.name);
+        Ok(())
+    }
+
+    /// Takes up the account's move, once told of it.
+    pub(crate) async fn take_up_move(&self) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+        let mut awaited = None;
+        let mut named = false;
+        // Under new account keys it is stored only once they are taken up.
+        while !named || awaited.is_some() {
+            named |= take_up_move(&self.service, &self.dir, &mut awaited).await?;
+            if named && awaited.is_none() {
+                break;
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "{}: never told of the move",
+                self.name
+            );
+            tokio::time::sleep(SYNC_POLL).await;
+        }
+        println!("{}: took up the move", self.name);
+        Ok(())
+    }
+
     /// Whether the account's People still hold `person` as connected.
     fn knows(&self, person: &[u8]) -> Result<bool> {
-        let read = self
-            .service
-            .account_status()
-            .read
-            .context("the fleet wasn't read")?;
+        let known = self.people()?.person(person.to_vec())?;
         Ok(matches!(
-            read.people.person(person.to_vec())?.map(|p| p.state),
+            known.map(|p| p.state),
             Some(FleetPersonState::Connected { .. })
         ))
     }
@@ -292,7 +366,7 @@ struct World {
 }
 
 /// Adds the fresh `new` to the account `trusted` is in.
-async fn add_device(trusted: &Device, new: &Device, room: PathBuf) -> Result<()> {
+pub(crate) async fn add_device(trusted: &Device, new: &Device, room: PathBuf) -> Result<()> {
     std::fs::create_dir_all(&room)?;
     let join = AccountSource::Join {
         rendezvous: room.clone(),
@@ -306,53 +380,81 @@ async fn add_device(trusted: &Device, new: &Device, room: PathBuf) -> Result<()>
     Ok(())
 }
 
-/// The Mac verifies Bob, typing the code his device shows, and the two make
-/// the friendship on that session.
-async fn befriend(
-    mac: &Device,
-    bob: &Device,
-    person_bob: &[u8],
-    person_alice: &[u8],
-) -> Result<Vec<u8>> {
-    let (mac_node, bob_node) = (
-        mac.service.account_node().await?,
-        bob.service.account_node().await?,
+/// A verification that went through, and the links it ran on.
+pub(crate) struct Verification {
+    pub(crate) paired: Paired,
+    typing_link: Arc<PairingLink>,
+    showing_link: Arc<PairingLink>,
+    /// Dropped, it would end the showing side's link.
+    _listener: Arc<PairingListener>,
+}
+
+/// `typing` verifies the account of `showing`, whose device shows the code.
+pub(crate) async fn verify(typing: &Device, showing: &Device) -> Result<Verification> {
+    let (typing_node, showing_node) = (
+        typing.service.account_node().await?,
+        showing.service.account_node().await?,
     );
-    let listener = bob_node.pairing_listen(PairingRole::Display, PERSON)?;
+    let listener = showing_node.pairing_listen(PairingRole::Display, PERSON)?;
     let target = PairingTarget {
-        endpoint_id: bob_node.endpoint_id(),
+        endpoint_id: showing_node.endpoint_id(),
         relay_url: None,
         direct_addresses: Vec::new(),
     };
-    let mac_link = mac_node.pairing_call(target, PERSON).await?;
-    let bob_link = listener.next_link().await?;
-    let (mac_account, bob_account) = (mac.account()?, bob.account()?);
+    let typing_link = typing_node.pairing_call(target, PERSON).await?;
+    let showing_link = listener.next_link().await?;
+    let (typing_account, showing_account) = (typing.account()?, showing.account()?);
     let paired = verify_over(
         &PersonSide {
-            name: bob.name,
-            endpoint_id: bob_node.endpoint_id(),
-            account: &bob_account,
+            name: showing.name,
+            endpoint_id: showing_node.endpoint_id(),
+            account: &showing_account,
             expected_identity: None,
-            link: &bob_link,
+            link: &showing_link,
         },
         &PersonSide {
-            name: mac.name,
-            endpoint_id: mac_node.endpoint_id(),
-            account: &mac_account,
+            name: typing.name,
+            endpoint_id: typing_node.endpoint_id(),
+            account: &typing_account,
             expected_identity: None,
-            link: &mac_link,
+            link: &typing_link,
         },
         0,
         None,
     )
     .await?
     .context("the verification didn't complete")?;
+    Ok(Verification {
+        paired,
+        typing_link,
+        showing_link,
+        _listener: listener,
+    })
+}
 
-    mac.pin(person_bob, &paired.type_session).await?;
+/// What making the friendship gave.
+pub(crate) struct Befriended {
+    /// Bob in Alice's account, and Alice in his.
+    pub(crate) person_bob: Vec<u8>,
+    pub(crate) person_alice: Vec<u8>,
+    /// The friendship frame's payload, as the Mac sent it.
+    pub(crate) bootstrap: Vec<u8>,
+}
+
+/// The Mac verifies Bob, typing the code his device shows, and the two make
+/// the friendship on that session.
+pub(crate) async fn befriend(mac: &Device, bob: &Device) -> Result<Befriended> {
+    let Verification {
+        paired,
+        typing_link: mac_link,
+        showing_link: bob_link,
+        _listener,
+    } = verify(mac, bob).await?;
+    let person_bob = mac.pin(&paired.type_session).await?;
     let bootstrap = asked(|| async {
         mac.service
             .start_friendship(
-                person_bob.to_vec(),
+                person_bob.clone(),
                 mac.account_keys()?,
                 Some(ALICE.to_owned()),
             )
@@ -365,11 +467,11 @@ async fn befriend(
         .await?;
     // The inviter's frame is also what says they have the pairing, so only
     // now can Bob pin.
-    bob.pin(person_alice, &paired.display_session).await?;
+    let person_alice = bob.pin(&paired.display_session).await?;
     let joined = asked(|| async {
         bob.service
             .join_friendship(
-                person_alice.to_vec(),
+                person_alice.clone(),
                 bob.account_keys()?,
                 received.clone(),
                 Some(BOB.to_owned()),
@@ -392,7 +494,11 @@ async fn befriend(
             .as_deref()
             .unwrap_or("none")
     );
-    Ok(bootstrap)
+    Ok(Befriended {
+        person_bob,
+        person_alice,
+        bootstrap,
+    })
 }
 
 impl World {
@@ -406,8 +512,11 @@ impl World {
             device.set_up(AccountSource::Create { name }, None).await?;
         }
         Box::pin(add_device(&mac, &phone, scratch.0.join("room-phone"))).await?;
-        let (person_bob, person_alice) = (new_person_id(), new_person_id());
-        let bootstrap = Box::pin(befriend(&mac, &bob, &person_bob, &person_alice)).await?;
+        let Befriended {
+            person_bob,
+            person_alice,
+            bootstrap,
+        } = Box::pin(befriend(&mac, &bob)).await?;
         mac.tend(ALICE).await?;
         bob.tend(BOB).await?;
         let world = Self {
@@ -505,23 +614,8 @@ impl World {
     /// Alice's devices each take up the account's move, once told of it.
     async fn take_up_moves(&self) -> Result<()> {
         for device in [&self.mac, &self.phone] {
-            self.take_up_move(device).await?;
+            device.take_up_move().await?;
         }
-        Ok(())
-    }
-
-    async fn take_up_move(&self, device: &Device) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + SYNC_WAIT;
-        let mut awaited = None;
-        while !take_up_move(&device.service, &device.dir, &mut awaited).await? {
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "{}: never told of the move",
-                device.name
-            );
-            tokio::time::sleep(SYNC_POLL).await;
-        }
-        println!("{}: took up the move", device.name);
         Ok(())
     }
 
@@ -546,7 +640,7 @@ impl World {
         self.bob.end(&self.person_alice).await?;
         self.bob.wait_for_none(&self.person_alice).await?;
 
-        // The removal goes along when the fleet document moves.
+        // He stays gone when the fleet document moves.
         let phone = self.phone.dir.clone();
         let removing = RemoveDevice::alone(phone.clone());
         remove_device(
@@ -557,26 +651,8 @@ impl World {
             Vec::new(),
         )
         .await?;
-        self.take_up_move(&self.mac).await?;
-        let again = asked(|| async {
-            self.mac
-                .service
-                .start_friendship(self.person_bob.clone(), self.mac.account_keys()?, None)
-                .await
-        })
-        .await;
-        match again {
-            Err(error) => println!(
-                "{}: friendship refused reason={}",
-                self.mac.name,
-                match error.downcast_ref::<SyncVerbError>() {
-                    Some(SyncVerbError::FriendshipRefused { reason }) =>
-                        kebab(&format!("{reason:?}")),
-                    _ => return Err(error),
-                }
-            ),
-            Ok(_) => bail!("a removed Person was befriended again"),
-        }
+        self.mac.take_up_move().await?;
+        self.mac.is_refused(&self.person_bob).await?;
         println!(
             "{}: knows bob={}",
             self.mac.name,

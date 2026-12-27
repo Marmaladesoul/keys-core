@@ -138,7 +138,7 @@ pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
         FleetKind::SealedAccountKeys => replacement::SEALED_KEYS_RECORD_BYTES,
         FleetKind::AccountReplacement => replacement::MAX_REPLACEMENT_BYTES,
         FleetKind::SwitchIntent => intent::SWITCH_INTENT_BYTES,
-        FleetKind::PersonRemoved => people::REMOVED_BYTES,
+        FleetKind::PersonRemoved => people::MAX_REMOVED_BYTES,
         FleetKind::FriendshipLink => friendship_link::MAX_LINK_BYTES,
         FleetKind::VaultPassword => password::PASSWORD_RECORD_BYTES,
     }
@@ -706,7 +706,11 @@ impl FleetRecord {
             Self::VaultLook(look) => slot.extend_from_slice(&look.vault_id),
             Self::Holding(holding) => slot.extend_from_slice(&holding.vault_id),
             Self::Setting(setting) => slot.extend_from_slice(setting.name.as_bytes()),
-            Self::PersonPin(pin) => slot.extend_from_slice(&pin.person_id()),
+            // One slot per device that verified the Person.
+            Self::PersonPin(pin) => {
+                slot.extend_from_slice(&pin.person_id());
+                slot.extend_from_slice(pin.verified_by().as_bytes());
+            }
             Self::PersonRetired(retired) => slot.extend_from_slice(&retired.person_id()),
             Self::PersonName(name) => slot.extend_from_slice(&name.person_id),
             // One slot per invite, so a device can hold several for one
@@ -754,8 +758,12 @@ impl FleetRecord {
                     slot.extend_from_slice(part);
                 }
             }
-            Self::PersonRemoved(removed) => slot.extend_from_slice(&removed.person_id()),
-            Self::FriendshipLink(link) => slot.extend_from_slice(&link.person_id()),
+            Self::PersonRemoved(removed) => slot.extend_from_slice(&removed.subject()),
+            // One slot per device that linked the friendship.
+            Self::FriendshipLink(link) => {
+                slot.extend_from_slice(&link.person_id());
+                slot.extend_from_slice(link.linked_by().as_bytes());
+            }
             // Two slots per vault for each writer.
             Self::VaultPassword(password) => slot.extend_from_slice(&password.subject()),
         }

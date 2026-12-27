@@ -705,6 +705,9 @@ pub enum FleetRefusal {
     SelfPeer,
     /// An issued invite whose address isn't its writer's own endpoint.
     ForeignInvite,
+    /// A Person's pin or a friendship's link that the current device it
+    /// names didn't make.
+    NotItsMaker,
     /// A replacement of the account's keys that neither its recovery key
     /// nor its identity key signed.
     ReplacementNotAuthorised,
@@ -728,6 +731,7 @@ impl From<FleetRefused> for FleetRefusal {
             FleetRefused::Unbound => Self::Unbound,
             FleetRefused::SelfPeer => Self::SelfPeer,
             FleetRefused::ForeignInvite => Self::ForeignInvite,
+            FleetRefused::NotItsMaker => Self::NotItsMaker,
             FleetRefused::ReplacementNotAuthorised => Self::ReplacementNotAuthorised,
         }
     }

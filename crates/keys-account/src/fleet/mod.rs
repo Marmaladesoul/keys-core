@@ -61,20 +61,23 @@ pub use index::{
 };
 pub use intent::{DeviceSwitch, SwitchIntent};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
-pub use limits::{AccountFull, MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS};
+pub use limits::{
+    AccountFull, ENTRIES_PER_PERSON, MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS, MAX_PEOPLE_ENTRIES,
+};
 pub use lost_or_stolen::{
-    LeftOutVault, LostOrStolenPlan, NewAccount, plan_lost_or_stolen, vaults_left_out,
+    LeftOutVault, LostOrStolenPlan, NewAccount, people_left_out, plan_lost_or_stolen,
+    vaults_left_out,
 };
 pub use password::{MAX_VAULT_PASSWORD_BYTES, PasswordSlot, PasswordVersion, VaultPassword};
 pub use people::{
-    InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRemoved,
-    PersonRetired, ReceivedInvite,
+    InviteKnock, IssuedInvite, PERSON_ID_BYTES, PERSON_SALT_BYTES, PersonId, PersonName, PersonPin,
+    PersonRemoved, PersonRetired, PersonSalt, ReceivedInvite, Verified, person_id_of,
 };
 pub use read::{
     AccountAnchor, DeviceWord, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused,
     FleetSetting, FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState,
-    OpenedPassword, OpenedSecrets, PeopleIndex, PersonState, Refusal, RemovedPerson, SpentInvite,
-    SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
+    NotThatPerson, OpenedPassword, OpenedSecrets, PeopleIndex, PersonState, Refusal, RemovedPerson,
+    SpentInvite, SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, LeftDocument,

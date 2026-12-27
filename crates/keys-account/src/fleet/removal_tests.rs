@@ -16,6 +16,7 @@ use crate::ticket::WriteAccess;
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod people;
 mod rekey;
 
 const OLD_DOC: [u8; 32] = [0xa1; 32];

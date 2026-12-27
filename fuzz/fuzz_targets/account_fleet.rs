@@ -34,16 +34,18 @@
 
 #![no_main]
 
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use keys_account::fleet::{
     AccountAnchor, AccountReplacement, CarriedMembers, CodeAuthority, CopyState, DeviceId,
     DeviceInfo, DeviceName, EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetRefused,
     FleetSuccessor, FriendshipLink, HeldSecrets, Holding, InviteKnock, IssuedInvite, LastCopy,
-    LeftDocument, PasswordSlot, PasswordVersion, PersonId, PersonName, PersonPin, PersonRemoved,
-    PersonRetired, PersonState, ReceivedInvite, ReplacementAuthority, ReplacementSigner,
-    SealedAccountKeys, Setting, SuccessorSecrets, SwitchIntent, Tombstone, VaultEpoch,
-    VaultPassword, VaultSecrets, read_fleet, seal_record,
+    LeftDocument, PERSON_ID_BYTES, PERSON_SALT_BYTES, PasswordSlot, PasswordVersion, PersonId,
+    PersonName, PersonPin, PersonRemoved, PersonRetired, PersonSalt, PersonState, ReceivedInvite,
+    ReplacementAuthority, ReplacementSigner, SealedAccountKeys, Setting, SuccessorSecrets,
+    SwitchIntent, Tombstone, VaultEpoch, VaultPassword, VaultSecrets, Verified, person_id_of,
+    read_fleet, seal_record,
 };
 use keys_account::friendship::FriendshipPlace;
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
@@ -83,12 +85,15 @@ const LEFT_KEYFILE_KEY: [u8; 32] = [0x43; 32];
 /// The fuzzer's choices that come before its bytes.
 const MODES: u8 = 5;
 /// The People: connected, awaiting verification, who invited the account,
-/// retired, and removed for good.
-const CONNECTED: PersonId = [0xc0; 16];
-const AWAITING: PersonId = [0xa0; 16];
-const INVITING: PersonId = [0xb0; 16];
-const RETIRED: PersonId = [0xd0; 16];
-const REMOVED: PersonId = [0xe0; 16];
+/// retired, and removed for good. The connected and the removed are whom an
+/// invite was to, before their keys were known and gave them another id.
+const CONNECTED: PersonId = [0xc0; PERSON_ID_BYTES];
+/// What each Person's id is made from, beside their keys.
+const SALT: PersonSalt = [0x5a; PERSON_SALT_BYTES];
+const AWAITING: PersonId = [0xa0; PERSON_ID_BYTES];
+const INVITING: PersonId = [0xb0; PERSON_ID_BYTES];
+const RETIRED: PersonId = [0xd0; PERSON_ID_BYTES];
+const REMOVED: PersonId = [0xe0; PERSON_ID_BYTES];
 /// The epoch of the friendship document the connected Person's later link
 /// names.
 const FRIENDSHIP_EPOCH: u64 = 1;
@@ -173,6 +178,15 @@ fn fixture() -> &'static Fixture {
             inviter_name: "Alice".to_owned(),
         };
         let (them, _) = AccountKeys::generate().expect("scripted random");
+        let verified = |them: &AccountKeys, invited_as, at| Verified {
+            keys: them.public_keys(),
+            salt: SALT,
+            invited_as,
+            at,
+        };
+        let connected = person_id_of(&SALT, &them.public_keys());
+        let (another, _) = AccountKeys::generate().expect("scripted random");
+        let removed = verified(&another, REMOVED, VERIFIED_AT);
         let successor =
             FleetSuccessor::sign(&account, &DOC, 1, &next_key, &NEXT_DOC).expect("epoch 1");
         let vault_factors = VaultFactors {
@@ -203,10 +217,8 @@ fn fixture() -> &'static Fixture {
             FleetRecord::PersonPin(
                 PersonPin::sign(
                     &account,
-                    &CONNECTED,
-                    &them.public_keys(),
-                    &bob.public_keys().device_id(),
-                    VERIFIED_AT,
+                    bob.sync_keys(),
+                    verified(&them, CONNECTED, VERIFIED_AT),
                 )
                 .expect("usable keys"),
             ),
@@ -216,14 +228,12 @@ fn fixture() -> &'static Fixture {
             FleetRecord::PersonPin(
                 PersonPin::sign(
                     &account,
-                    &CONNECTED,
-                    &them.public_keys(),
-                    &alice.public_keys().device_id(),
-                    VERIFIED_AT - 1,
+                    alice.sync_keys(),
+                    verified(&them, CONNECTED, VERIFIED_AT - 1),
                 )
                 .expect("usable keys"),
             ),
-            FleetRecord::PersonRetired(PersonRetired::sign(&account, &CONNECTED)),
+            FleetRecord::PersonRetired(PersonRetired::sign(&account, &connected)),
             FleetRecord::FleetSuccessor(successor.clone()),
             FleetRecord::CarriedMembers(
                 CarriedMembers::sign(
@@ -247,25 +257,23 @@ fn fixture() -> &'static Fixture {
                 ticket: b"docaaaaticketforthefriendship".to_vec().into(),
             };
             FleetRecord::FriendshipLink(
-                FriendshipLink::sign(&account, &CONNECTED, place).expect("a ticket"),
+                FriendshipLink::sign(&account, bob.sync_keys(), &connected, place)
+                    .expect("a ticket"),
             )
         };
         let people_records = [
             link(FRIENDSHIP_EPOCH),
             link(FRIENDSHIP_EPOCH - 1),
-            FleetRecord::PersonRemoved(PersonRemoved::sign(&account, &REMOVED)),
-            FleetRecord::PersonPin(
-                PersonPin::sign(
+            FleetRecord::PersonRemoved(
+                PersonRemoved::sign(
                     &account,
-                    &REMOVED,
-                    &AccountKeys::generate()
-                        .expect("scripted random")
-                        .0
-                        .public_keys(),
-                    &alice.public_keys().device_id(),
-                    VERIFIED_AT,
+                    &removed.person_id(),
+                    &BTreeSet::from([alice.public_keys().device_id()]),
                 )
-                .expect("usable keys"),
+                .remove(0),
+            ),
+            FleetRecord::PersonPin(
+                PersonPin::sign(&account, alice.sync_keys(), removed).expect("usable keys"),
             ),
         ];
         account_records.extend(people_records.iter().cloned());
@@ -615,7 +623,7 @@ fn fixture() -> &'static Fixture {
                 .people
                 .people
                 .iter()
-                .any(|person| person.person_id == CONNECTED
+                .any(|person| person.person_id == connected
                     && matches!(&person.state, PersonState::Connected(pin)
                     if pin.verified_by() == bob.public_keys().device_id())
                     && person

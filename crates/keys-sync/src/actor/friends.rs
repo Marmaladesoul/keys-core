@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    DeviceId, FriendshipLink, PersonId, PersonPin, PersonRemoved, PersonState, RemovedPerson,
+    DeviceId, FleetPerson, FleetRead, FriendshipLink, PersonId, PersonPin, PersonRemoved,
+    PersonState, RemovedPerson,
 };
 use keys_account::friendship::{
     FriendRecord, FriendSide, Friendship, FriendshipPlace, FriendshipRead,
@@ -27,7 +28,7 @@ use crate::friends::{
     self, FriendDoc, FriendReadInput, FriendReadOutcome, FriendshipPhase, FriendshipProblem,
     FriendshipRefused, FriendshipStatus, PersonEnded, ReadAgain, Sweep, Tended,
 };
-use crate::ids::{AuthorId, DocId};
+use crate::ids::{AuthorId, DocId, NodeId};
 use crate::service::VerbError;
 use crate::state_file::{FriendshipRecord, FriendshipState, MAX_FRIENDSHIPS};
 use crate::transport::{Transport, TransportBinder, TransportError};
@@ -310,13 +311,16 @@ impl<B: TransportBinder> Actor<B> {
         let read = Arc::clone(read);
         let ours = account.config.identity;
         let before = std::mem::take(&mut self.friends.unfollowed);
+        let mut verified = BTreeSet::new();
         for person in &read.view.people.people {
-            let (PersonState::Connected(pin), Some(link)) = (&person.state, &person.friendship)
-            else {
+            let PersonState::Connected(pin) = &person.state else {
                 continue;
             };
-            let place = link.place();
             let id = person.person_id;
+            verified.insert(id);
+            let Some(place) = self.place_of(person) else {
+                continue;
+            };
             // Ended, and this read lacks the removal: it stays ended.
             if self.recorded_doc(&id).is_some() && !self.keeps(&id) {
                 continue;
@@ -358,7 +362,75 @@ impl<B: TransportBinder> Actor<B> {
         for removed in &read.view.people.removed {
             self.stop_reading(&removed.removal.person_id());
         }
+        self.forget_those_gone(&read);
         self.serve_ended();
+        // Paused until a current device has verified them: the document stays
+        // on record.
+        let before = self.friends.sessions.len();
+        self.friends.sessions.retain(|person, session| {
+            verified.contains(person) || matches!(session.purpose, Purpose::Serve(_))
+        });
+        if self.friends.sessions.len() != before {
+            self.account_version += 1;
+        }
+    }
+
+    /// Where `person`'s friendship is: the place a current device's link
+    /// gives, or the one a device no longer in the account left, if this
+    /// device has the friendship there on record already.
+    fn place_of<'p>(&self, person: &'p FleetPerson) -> Option<&'p FriendshipPlace> {
+        if let Some(link) = &person.friendship {
+            return Some(link.place());
+        }
+        let left = person.left_link.as_ref()?.place();
+        let fleet = self.state.fleet.as_ref()?;
+        let recorded = fleet.friendships.get(&person.person_id)?;
+        (left.fingerprint() == recorded.place).then_some(left)
+    }
+
+    /// Whether `person` has a friendship that only a device no longer in the
+    /// account linked, and this one can't tell is theirs. Their own devices
+    /// keep to it, so a second one would reach nobody.
+    fn is_left_elsewhere(&self, person: &PersonId) -> bool {
+        let read = self.account.as_ref().and_then(|a| a.read.as_ref());
+        read.and_then(|(read, _)| read.view.people.person(person))
+            .is_some_and(|p| p.left_link.is_some())
+    }
+
+    /// Forgets the friendship of each Person the account's document has
+    /// nothing of, once the document it moved here from is no longer served:
+    /// their removal was read by whichever device moved it, and not brought
+    /// over. Should they be there after all, a link to it is taken up as a
+    /// new device's is.
+    fn forget_those_gone(&mut self, read: &FleetRead) {
+        let moved = (self.state.fleet.as_ref()).is_some_and(|f| f.took_up_at_ms.is_some());
+        if !moved || self.serve_window_left().is_some() || self.complete_read().is_none() {
+            return;
+        }
+        let people = &read.view.people.people;
+        let gone: Vec<(PersonId, DocId)> = self
+            .friendship_records()
+            .filter(|(person, r)| {
+                matches!(r.state, FriendshipState::Kept(_))
+                    && !people.iter().any(|p| p.person_id == **person)
+            })
+            .map(|(person, r)| (*person, r.doc))
+            .collect();
+        for (person, doc) in gone {
+            self.forget_friendship(&person, doc);
+        }
+    }
+
+    /// Forgets `person`'s friendship and deletes its document, which needs
+    /// the node.
+    fn forget_friendship(&mut self, person: &PersonId, doc: DocId) {
+        self.friends.placed.remove(person);
+        self.friends.sessions.remove(person);
+        if let Some(fleet) = self.state.fleet.as_mut() {
+            fleet.friendships.remove(person);
+        }
+        self.state_changed();
+        self.let_go_of(doc, LetGo::Drop);
     }
 
     /// Takes up the place a link gives, if this device follows it there:
@@ -525,12 +597,7 @@ impl<B: TransportBinder> Actor<B> {
             .map(|(person, r)| (*person, r.doc))
             .collect();
         for (person, doc) in over {
-            self.friends.sessions.remove(&person);
-            if let Some(fleet) = self.state.fleet.as_mut() {
-                fleet.friendships.remove(&person);
-            }
-            self.state_changed();
-            self.let_go_of(doc, LetGo::Drop);
+            self.forget_friendship(&person, doc);
         }
     }
 
@@ -538,6 +605,9 @@ impl<B: TransportBinder> Actor<B> {
 
     fn open_friendship(&mut self, person: PersonId, transport: Arc<B::Transport>) {
         let generation = self.next_generation();
+        // The ticket names only the device that made the document, which may
+        // have left the account since.
+        let ours = self.our_other_nodes();
         let Some(session) = self.friends.sessions.get_mut(&person) else {
             return;
         };
@@ -558,7 +628,7 @@ impl<B: TransportBinder> Actor<B> {
                 .unwrap_or(Err(TransportError::Failed));
             let result = match (opened, ticket) {
                 (Err(TransportError::DocMissing), Some(ticket)) => {
-                    join(&*transport, doc, &ticket, timeout).await
+                    join(&*transport, doc, &ticket, ours, timeout).await
                 }
                 (opened, _) => opened,
             };
@@ -604,6 +674,16 @@ impl<B: TransportBinder> Actor<B> {
             .sessions
             .get_mut(person)
             .filter(|s| s.generation == generation)
+    }
+
+    /// The nodes of this account's other devices.
+    fn our_other_nodes(&self) -> Vec<NodeId> {
+        let me = self.enrolled().map(|(_, me)| me.device_id());
+        let devices = self.roster.iter().flat_map(|r| r.devices());
+        devices
+            .filter(|device| Some(device.device_id()) != me)
+            .map(|device| NodeId(device.endpoint_id()))
+            .collect()
     }
 
     /// This account's devices and the authors they write as, this node's
@@ -845,14 +925,20 @@ impl<B: TransportBinder> Actor<B> {
         if let Some(place) = place {
             if self.friends.placed.get(&person) != Some(&place) {
                 let refused = if self.hears_from(&person) {
-                    FriendshipRefused::AlreadyFriends
+                    FriendshipRefused::AlreadyFriends.into()
+                } else if self.about_to_read(&person) {
+                    VerbError::FleetUnread
                 } else {
-                    FriendshipRefused::VerifyAgain
+                    FriendshipRefused::VerifyAgain.into()
                 };
-                let _ = reply.send(Err(refused.into()));
+                let _ = reply.send(Err(refused));
                 return;
             }
             return self.link_friendship(person, &account, place, reply);
+        }
+        if self.is_left_elsewhere(&person) {
+            let _ = reply.send(Err(FriendshipRefused::OnAnotherDevice.into()));
+            return;
         }
         self.friends.arriving.insert(person);
         let me = self.me.clone();
@@ -903,7 +989,7 @@ impl<B: TransportBinder> Actor<B> {
         let me = self.me.clone();
         let timeout = self.config.tunables.transport_call_timeout;
         tokio::spawn(async move {
-            let joined = join(&*transport, doc, &place.ticket, timeout).await;
+            let joined = join(&*transport, doc, &place.ticket, Vec::new(), timeout).await;
             let place = joined.map(|()| place).map_err(VerbError::Transport);
             Self::friendship_arrives(&me, person, account, place, reply);
         });
@@ -948,12 +1034,6 @@ impl<B: TransportBinder> Actor<B> {
         if self.friends.unfollowed.contains_key(person) {
             return Err(FriendshipRefused::VerifyAgain.into());
         }
-        let known = read
-            .view
-            .people
-            .people
-            .iter()
-            .find(|p| p.person_id == *person);
         // The pin that counts may be this device's own write, not read back
         // yet.
         let unless_unread = |refused: FriendshipRefused| {
@@ -963,17 +1043,9 @@ impl<B: TransportBinder> Actor<B> {
                 VerbError::FleetUnread
             }
         };
-        let Some(PersonState::Connected(pin)) = known.map(|p| &p.state) else {
-            return Err(unless_unread(FriendshipRefused::NoSuchPerson));
-        };
-        // Only a pin this device made itself says who it verified.
-        if self.friends.pinned.get(person) != Some(pin.keys()) {
-            return Err(unless_unread(FriendshipRefused::VerifyAgain));
-        }
-        let linked = known
-            .and_then(|p| p.friendship.as_ref())
-            .map(FriendshipLink::place);
-        let place = self.friends.placed.get(person).or(linked).cloned();
+        let known = self.verified_here(read, person).map_err(unless_unread)?;
+        let placed = self.friends.placed.get(person).cloned();
+        let place = placed.or_else(|| self.place_of(known).cloned());
         if place.is_none()
             && account.own_writes != OwnWrites::Read
             && self.recorded_doc(person).is_some()
@@ -985,6 +1057,24 @@ impl<B: TransportBinder> Actor<B> {
             return Err(FriendshipRefused::TooMany.into());
         }
         Ok((transport, place))
+    }
+
+    /// `person`, if `read` has them verified and this device pinned those
+    /// keys itself: only that says who it verified.
+    fn verified_here<'r>(
+        &self,
+        read: &'r FleetRead,
+        person: &PersonId,
+    ) -> Result<&'r FleetPerson, FriendshipRefused> {
+        let mut people = read.view.people.people.iter();
+        let known = people.find(|p| p.person_id == *person);
+        let Some((known, PersonState::Connected(pin))) = known.map(|p| (p, &p.state)) else {
+            return Err(FriendshipRefused::NoSuchPerson);
+        };
+        if self.friends.pinned.get(person) != Some(pin.keys()) {
+            return Err(FriendshipRefused::VerifyAgain);
+        }
+        Ok(known)
     }
 
     pub(super) fn friendship_arrived(&mut self, arrived: Arrived) {
@@ -1004,32 +1094,37 @@ impl<B: TransportBinder> Actor<B> {
         };
         if self.follows(&person, &place) {
             // Another device's link to the same place was read first.
-            let _ = reply.send(Ok(place));
+            self.link_friendship(person, &account, place, reply);
             return;
         }
         let doc = DocId(place.doc_id);
-        // The account may have changed meanwhile, or another device's link
-        // to another place have been read first.
-        let refused = match &self.account {
+        // The account may have changed meanwhile, the Person have been
+        // removed, or another device's link to another place have been read
+        // first.
+        let refused = match self.account.as_ref().map(|named| (named, &named.read)) {
             None => Some(VerbError::NoAccount),
-            Some(named) if named.config.identity != account.identity_public_key() => {
+            Some((named, _)) if named.config.identity != account.identity_public_key() => {
                 Some(VerbError::Superseded)
             }
-            Some(_) if self.friends.sessions.contains_key(&person) => {
-                Some(FriendshipRefused::VerifyAgain.into())
-            }
-            Some(_) if self.taken_by_another(&person, doc) => {
-                Some(FriendshipRefused::BadPlace.into())
-            }
-            Some(_) => None,
+            Some((_, None)) => Some(VerbError::FleetUnread),
+            Some((_, Some((read, _)))) => match self.verified_here(read, &person) {
+                Err(refused) => Some(refused.into()),
+                Ok(_) if self.friends.sessions.contains_key(&person) => {
+                    Some(FriendshipRefused::VerifyAgain.into())
+                }
+                Ok(_) if self.taken_by_another(&person, doc) => {
+                    Some(FriendshipRefused::BadPlace.into())
+                }
+                Ok(_) => None,
+            },
         };
         if let Some(refused) = refused {
             self.let_go_of(doc, LetGo::Drop);
             let _ = reply.send(Err(refused));
             return;
         }
-        // One made in an earlier run that never got its link: nobody else
-        // knows of it.
+        // One made in an earlier run that never got its link, which nobody
+        // else knows of, or one whose key went with its last link.
         let replaced = self.recorded_doc(&person).filter(|had| *had != doc);
         self.record_friendship(person, &place);
         if let Some(replaced) = replaced {
@@ -1048,8 +1143,18 @@ impl<B: TransportBinder> Actor<B> {
             .is_some_and(|read| !read.theirs.ended && read.theirs != FriendSide::default())
     }
 
-    /// Whether the fleet document links `person`'s friendship at `place`,
-    /// and this device follows it there.
+    /// Whether `person`'s friendship is about to be read for the first time,
+    /// as when they have just been verified again.
+    fn about_to_read(&self, person: &PersonId) -> bool {
+        self.friends.sessions.get(person).is_some_and(|s| {
+            s.read.is_none()
+                && matches!(s.purpose, Purpose::Read(_))
+                && !matches!(s.phase, SessionPhase::Waiting { .. })
+                && !s.problems.contains(&FriendshipProblem::Mismatch)
+        })
+    }
+
+    /// Whether this device reads `person`'s friendship at `place`.
     fn follows(&self, person: &PersonId, place: &FriendshipPlace) -> bool {
         self.friends
             .sessions
@@ -1057,8 +1162,23 @@ impl<B: TransportBinder> Actor<B> {
             .is_some_and(|s| matches!(&s.purpose, Purpose::Read(f) if f.place == *place))
     }
 
-    /// Writes the link to `place`, unless the fleet document has it, and
-    /// answers with the place.
+    /// Each friendship this device reads that no current device links, and
+    /// where it is: a link of this device's own is owed.
+    fn unlinked(&self) -> impl Iterator<Item = (PersonId, &FriendshipPlace)> {
+        let read = self.account.as_ref().and_then(|a| a.read.as_ref());
+        let people = read
+            .into_iter()
+            .flat_map(|(read, _)| &read.view.people.people);
+        people.filter(|p| p.friendship.is_none()).filter_map(|p| {
+            match &self.friends.sessions.get(&p.person_id)?.purpose {
+                Purpose::Read(friend) => Some((p.person_id, &friend.place)),
+                Purpose::Serve(_) => None,
+            }
+        })
+    }
+
+    /// Writes the link to `place`, unless this device follows a current
+    /// device's there, and answers with the place.
     fn link_friendship(
         &mut self,
         person: PersonId,
@@ -1066,14 +1186,25 @@ impl<B: TransportBinder> Actor<B> {
         place: FriendshipPlace,
         reply: Reply<FriendshipPlace>,
     ) {
-        if self.follows(&person, &place) {
+        let linked = !self.unlinked().any(|(unlinked, _)| unlinked == person);
+        if linked && self.follows(&person, &place) {
             let _ = reply.send(Ok(place));
             return;
         }
-        let write = FriendshipLink::sign(account, &person, place.clone())
-            .map_err(|_| VerbError::Unsealable)
-            .and_then(|link| self.seal_for_friends(&AccountRecord::FriendshipLink(link)));
+        let write = self.seal_link(person, account, &place);
         Self::finish_fleet_write(write, reply, || place);
+    }
+
+    fn seal_link(
+        &mut self,
+        person: PersonId,
+        account: &AccountKeys,
+        place: &FriendshipPlace,
+    ) -> Result<(Arc<B::Transport>, SealedFleetWrite), VerbError> {
+        let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let link = FriendshipLink::sign(account, &device, &person, place.clone())
+            .map_err(|_| VerbError::Unsealable)?;
+        self.seal_for_friends(&AccountRecord::FriendshipLink(link))
     }
 
     fn seal_for_friends(
@@ -1148,19 +1279,28 @@ impl<B: TransportBinder> Actor<B> {
             written: 0,
             waiting: unread + self.friends.arriving.len(),
         };
+        let unlinked: Vec<_> = (self.unlinked())
+            .map(|(person, place)| (person, place.clone()))
+            .collect();
+        let links: Vec<_> = unlinked
+            .into_iter()
+            .map(|(person, place)| self.seal_link(person, &account, &place))
+            .collect();
         let mut writes: Vec<(FriendDoc, Arc<()>, Vec<FriendRecord>)> = Vec::new();
         for session in self.friends.sessions.values_mut() {
             let Purpose::Read(friend) = &session.purpose else {
                 continue;
             };
+            // Nothing here will ever read as theirs: they are verified anew.
+            if session.problems.contains(&FriendshipProblem::Mismatch) {
+                continue;
+            }
             // A read that missed entries will do: a record written on less
             // than its account's latest is outranked, and owed again. If it
             // had to be whole, whoever fills the document could keep a
             // removed device on the list.
             let read = session.read.as_ref().filter(|_| {
-                session.phase == SessionPhase::Open
-                    && session.own_writes == OwnWrites::Read
-                    && !session.problems.contains(&FriendshipProblem::Mismatch)
+                session.phase == SessionPhase::Open && session.own_writes == OwnWrites::Read
             });
             let Some(read) = read else {
                 tended.waiting += 1;
@@ -1181,6 +1321,16 @@ impl<B: TransportBinder> Actor<B> {
         let timeout = self.config.tunables.transport_call_timeout;
         tokio::spawn(async move {
             let mut failed = None;
+            for link in links {
+                let written = match link {
+                    Ok((transport, sealed)) => sealed.put(transport).await,
+                    Err(e) => Err(e),
+                };
+                match written {
+                    Ok(()) => tended.written += 1,
+                    Err(e) => failed = Some(e),
+                }
+            }
             for (friend, in_flight, records) in writes {
                 for record in records {
                     match friends::write(&*transport, &friend, &account, &record, timeout).await {
@@ -1205,7 +1355,8 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
-    /// Removes a verified Person: the end in their friendship's document,
+    /// Removes a Person verified, or to be verified again: the end in their
+    /// friendship's document,
     /// then the removal in the fleet's.
     pub(super) fn end_friendship(
         &mut self,
@@ -1217,24 +1368,36 @@ impl<B: TransportBinder> Actor<B> {
             if identity != account.identity_public_key() {
                 return Err(VerbError::Unsealable);
             }
-            let connected =
-                self.complete_read().is_some_and(|read| {
-                    read.view.people.people.iter().any(|p| {
-                        p.person_id == person && matches!(p.state, PersonState::Connected(_))
-                    })
+            let verified = (self.complete_read())
+                .and_then(|read| read.view.people.person(&person))
+                .is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        PersonState::Connected(_) | PersonState::VerifyAgain(_)
+                    )
                 });
             if self.friends.arriving.contains(&person) {
                 Err(FriendshipRefused::InFlight.into())
             // One on record goes the same way, whatever became of their pin.
-            } else if connected || self.keeps(&person) {
+            } else if verified || self.keeps(&person) {
                 Ok(())
             } else {
                 Err(FriendshipRefused::NoSuchPerson.into())
             }
         });
-        let removal = AccountRecord::PersonRemoved(PersonRemoved::sign(account, &person));
-        let write = known.and_then(|()| self.seal_for_friends(&removal));
-        let (transport, removal) = match write {
+        let word_of = known.and_then(|()| {
+            let read = self.complete_read().ok_or(VerbError::FleetUnread)?;
+            Ok(read.view.word_on(&person))
+        });
+        let write = word_of.and_then(|word_of| {
+            let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+            let removals = (PersonRemoved::sign(account, &person, &word_of).into_iter())
+                .map(|removal| self.seal_for_friends(&AccountRecord::PersonRemoved(removal)))
+                .map(|write| write.map(|(_, removal)| removal))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((transport, removals))
+        });
+        let (transport, removals) = match write {
             Ok(write) => write,
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -1266,7 +1429,11 @@ impl<B: TransportBinder> Actor<B> {
                 .is_ok(),
                 None => false,
             };
-            let _ = reply.send(removal.put(transport).await.map(|()| PersonEnded { told }));
+            let mut written = Ok(());
+            for removal in removals {
+                written = written.and(removal.put(Arc::clone(&transport)).await);
+            }
+            let _ = reply.send(written.map(|()| PersonEnded { told }));
         });
     }
 
@@ -1321,6 +1488,7 @@ impl<B: TransportBinder> Actor<B> {
     // ---- status ----------------------------------------------------------
 
     pub(super) fn friendship_statuses(&self) -> Vec<FriendshipStatus> {
+        let unlinked: BTreeSet<PersonId> = self.unlinked().map(|(person, _)| person).collect();
         let mut statuses: Vec<FriendshipStatus> = self
             .friends
             .sessions
@@ -1332,7 +1500,8 @@ impl<B: TransportBinder> Actor<B> {
                     .as_ref()
                     .zip(self.roster.as_ref())
                     .map_or(Ok(Vec::new()), |(read, roster)| friends::owed(read, roster));
-                let is_owed = owed.as_ref().is_ok_and(|owed| !owed.is_empty());
+                let is_owed =
+                    unlinked.contains(person) || owed.as_ref().is_ok_and(|owed| !owed.is_empty());
                 let mut status = session.status(*person, is_owed);
                 status.problems.extend(owed.err());
                 if let Some(phase) = self.friends.unfollowed.get(person) {
@@ -1360,18 +1529,20 @@ impl<B: TransportBinder> Actor<B> {
     }
 }
 
-/// Joins `doc` by `ticket`, which must be a write ticket for that document.
+/// Joins `doc` by `ticket`, which must be a write ticket for that document,
+/// dialling `also` as well as the ticket's nodes.
 async fn join<T: Transport>(
     transport: &T,
     doc: DocId,
     ticket: &[u8],
+    also: Vec<NodeId>,
     timeout: Duration,
 ) -> Result<(), TransportError> {
     if transport.write_ticket_document(ticket) != Some(doc) {
         return Err(TransportError::InvalidTicket);
     }
     let ticket = String::from_utf8(ticket.to_vec()).map_err(|_| TransportError::InvalidTicket)?;
-    tokio::time::timeout(timeout, transport.join_doc(ticket, Vec::new()))
+    tokio::time::timeout(timeout, transport.join_doc(ticket, also))
         .await
         .unwrap_or(Err(TransportError::Failed))
         .map(|_| ())

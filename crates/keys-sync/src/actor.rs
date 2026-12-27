@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use keys_account::fleet::{
     CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
-    FleetVault, FleetView, HeadHash, Holding, LastCopy, PersonId, SealedRecord, SwitchIntent,
-    VaultId as FleetVaultId, moved_off,
+    FleetVault, FleetView, HeadHash, Holding, IssuedInvite, LastCopy, PersonId, ReceivedInvite,
+    SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
 };
 use keys_account::friendship::FriendshipPlace;
 use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders, WriteAccess};
@@ -4065,6 +4065,17 @@ impl<B: TransportBinder> Actor<B> {
         });
     }
 
+    /// Whether an invite for `person` may be written: always for someone the
+    /// latest read has, and for anyone new while the account has room.
+    fn room_for(&self, person: &PersonId) -> Result<(), VerbError> {
+        room_in(self.latest_read(), |view| {
+            match view.people.person(person) {
+                Some(_) => Ok(()),
+                None => view.room_for_person(),
+            }
+        })
+    }
+
     /// Seals and writes a record of this device's to the fleet document, at
     /// its next sequence there, recorded before the write starts.
     fn write_fleet(
@@ -4081,6 +4092,13 @@ impl<B: TransportBinder> Actor<B> {
             && self.release_in_flight(&holding.vault_id)
         {
             let _ = reply.send(Err(VerbError::ReleaseInFlight));
+            return;
+        }
+        if let AccountRecord::IssuedInvite(IssuedInvite { person_id, .. })
+        | AccountRecord::ReceivedInvite(ReceivedInvite { person_id, .. }) = record
+            && let Err(refused) = self.room_for(person_id)
+        {
+            let _ = reply.send(Err(refused));
             return;
         }
         if let AccountRecord::PersonPin(pin) = record {

@@ -17,6 +17,7 @@ use keys_pairing::{
 use zeroize::Zeroizing;
 
 use super::password::CHANGE_ID_BYTES;
+use super::people::MAX_ENDED_DEVICES;
 use super::read::FleetRefused;
 use super::record::MAX_PEER_HEADS;
 use super::*;
@@ -984,7 +985,7 @@ fn every_record_round_trips_through_its_byte_form() {
 /// The longest real record of `kind`, made as a device makes it.
 #[allow(clippy::too_many_lines)] // One arm per kind.
 fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> FleetRecord {
-    const PERSON: PersonId = [0x9e; 16];
+    const PERSON: PersonId = [0x9e; PERSON_ID_BYTES];
     let alice = fleet.alice.enrolment.device_id();
     let bob = &fleet.bob.enrolment;
     // Every character at its widest in UTF-8.
@@ -1055,8 +1056,17 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
             let (theirs, _) = AccountKeys::generate().expect("rng");
             let keys = theirs.public_keys();
             FleetRecord::PersonPin(
-                PersonPin::sign(&fleet.account, &PERSON, &keys, &alice, u64::MAX)
-                    .expect("usable keys"),
+                PersonPin::sign(
+                    &fleet.account,
+                    fleet.alice.keys.sync_keys(),
+                    Verified {
+                        keys,
+                        salt: [0x5a; PERSON_SALT_BYTES],
+                        invited_as: PERSON,
+                        at: u64::MAX,
+                    },
+                )
+                .expect("usable keys"),
             )
         }
         FleetKind::PersonRetired => {
@@ -1130,11 +1140,19 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
             device_id: alice,
             on: true,
         }),
-        FleetKind::PersonRemoved => {
-            FleetRecord::PersonRemoved(PersonRemoved::sign(&fleet.account, &PERSON))
-        }
+        FleetKind::PersonRemoved => FleetRecord::PersonRemoved(
+            PersonRemoved::sign(
+                &fleet.account,
+                &PERSON,
+                &(0..MAX_ENDED_DEVICES)
+                    .map(|_| stand_in_device_id())
+                    .collect(),
+            )
+            .remove(0),
+        ),
         FleetKind::FriendshipLink => friendship_link(
             &fleet.account,
+            &fleet.alice,
             PERSON,
             u64::MAX,
             &[b't'; MAX_FRIENDSHIP_TICKET_BYTES],
@@ -1167,9 +1185,10 @@ fn vault_password(
     ))
 }
 
-/// The account's link from `person` to a friendship at `epoch`.
+/// `device`'s link, for `account`, from `person` to a friendship at `epoch`.
 fn friendship_link(
     account: &AccountKeys,
+    device: &Device,
     person: PersonId,
     epoch: u64,
     ticket: &[u8],
@@ -1181,7 +1200,10 @@ fn friendship_link(
         key: FriendshipKey::generate().expect("rng"),
         ticket: Zeroizing::new(ticket.to_vec()),
     };
-    FleetRecord::FriendshipLink(FriendshipLink::sign(account, &person, place).expect("a ticket"))
+    let device = device.keys.sync_keys();
+    FleetRecord::FriendshipLink(
+        FriendshipLink::sign(account, device, &person, place).expect("a ticket"),
+    )
 }
 
 /// Each kind's cap is exactly its longest real record: every record a
@@ -2455,15 +2477,15 @@ fn only_current_devices_are_shown_as_peers() {
 
 /// The People index: its records and the reader's rules for them.
 mod people {
-    use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
+    use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES};
     use keys_pairing::invite::INVITE_ID_BYTES;
     use keys_pairing::{AccountPublicKeys, DeviceSyncKeys, Invite, PairingAddress};
 
     use super::*;
     use crate::test_support::stored;
 
-    const MUM: PersonId = [0x9e; 16];
-    const TOMAS: PersonId = [0x7b; 16];
+    const MUM: PersonId = [0x9e; PERSON_ID_BYTES];
+    const TOMAS: PersonId = [0x7b; PERSON_ID_BYTES];
     const INVITE_ID: [u8; INVITE_ID_BYTES] = [0x1d; INVITE_ID_BYTES];
     const EXPIRES: u64 = 1_800_000_000;
     const RELAY: &str = "https://relay.example./";
@@ -2519,16 +2541,28 @@ mod people {
         })
     }
 
-    fn pin(fleet: &Fleet, person: PersonId, keys: &AccountPublicKeys, at: u64) -> FleetRecord {
+    const SALT: PersonSalt = [0x5a; PERSON_SALT_BYTES];
+
+    /// What a verification of the Person invited as [`MUM`] gave.
+    fn verified(keys: &AccountPublicKeys, at: u64) -> Verified {
+        Verified {
+            keys: keys.clone(),
+            salt: SALT,
+            invited_as: MUM,
+            at,
+        }
+    }
+
+    /// The id of the Person with `keys` in these tests' pins.
+    fn id_of(keys: &AccountPublicKeys) -> PersonId {
+        person_id_of(&SALT, keys)
+    }
+
+    /// `by`'s pin of `keys`, made at `at`.
+    fn pin(fleet: &Fleet, by: &Device, keys: &AccountPublicKeys, at: u64) -> FleetRecord {
         FleetRecord::PersonPin(
-            PersonPin::sign(
-                &fleet.account,
-                &person,
-                keys,
-                &fleet.alice.enrolment.device_id(),
-                at,
-            )
-            .expect("usable keys"),
+            PersonPin::sign(&fleet.account, by.keys.sync_keys(), verified(keys, at))
+                .expect("usable keys"),
         )
     }
 
@@ -2536,8 +2570,13 @@ mod people {
         FleetRecord::PersonRetired(PersonRetired::sign(&fleet.account, &person))
     }
 
+    /// The account's removal of `person`, whom Alice's device had verified.
     fn removed(fleet: &Fleet, person: PersonId) -> FleetRecord {
-        FleetRecord::PersonRemoved(PersonRemoved::sign(&fleet.account, &person))
+        let word_of = BTreeSet::from([fleet.alice.enrolment.device_id()]);
+        let [removal] = PersonRemoved::sign(&fleet.account, &person, &word_of)
+            .try_into()
+            .expect("one record");
+        FleetRecord::PersonRemoved(removal)
     }
 
     fn person_name(person: PersonId, name: &str) -> FleetRecord {
@@ -2551,15 +2590,141 @@ mod people {
         read.view.people.person(person).map(|p| p.state.clone())
     }
 
+    /// Alice's invites to `count` People with nothing else about them, and
+    /// their names.
+    fn invited(fleet: &Fleet, count: usize) -> Vec<FleetRecord> {
+        (0..=u8::MAX)
+            .take(count)
+            .flat_map(|n| {
+                let person = [n; PERSON_ID_BYTES];
+                [
+                    issued(fleet, &fleet.alice, person),
+                    person_name(person, "Someone"),
+                ]
+            })
+            .collect()
+    }
+
+    fn room(fleet: &Fleet, records: &[FleetRecord]) -> Result<(), AccountFull> {
+        let mut entries = fleet.enrolled();
+        entries.extend(
+            (100_u64..)
+                .zip(records)
+                .map(|(sequence, record)| fleet.own(&fleet.alice, sequence, record)),
+        );
+        fleet.read(entries).view.room_for_person()
+    }
+
+    /// The most People an account takes, nobody having an entry over those
+    /// each Person counts for.
+    const MOST_PEOPLE: usize = MAX_PEOPLE_ENTRIES / ENTRIES_PER_PERSON;
+
+    #[test]
+    fn an_account_takes_people_up_to_its_limit_and_an_end_counts_for_one_entry() {
+        let fleet = Fleet::new();
+        assert_eq!(room(&fleet, &invited(&fleet, MOST_PEOPLE - 1)), Ok(()));
+        assert_eq!(
+            room(&fleet, &invited(&fleet, MOST_PEOPLE)),
+            Err(AccountFull::People)
+        );
+
+        // One Person's room is what as many ended ones take.
+        let ends = (0xe0..=u8::MAX).map(|n| retired(&fleet, [n; PERSON_ID_BYTES]));
+        let mut records = invited(&fleet, MOST_PEOPLE - 2);
+        records.extend(ends.take(ENTRIES_PER_PERSON));
+        assert_eq!(room(&fleet, &records), Ok(()));
+        records.push(removed(&fleet, [0xd0; PERSON_ID_BYTES]));
+        assert_eq!(room(&fleet, &records), Err(AccountFull::People));
+    }
+
+    #[test]
+    fn a_full_account_has_room_for_the_invite_of_someone_to_be_verified_again() {
+        let fleet = Fleet::new();
+        // Carol, who isn't enrolled, verified them.
+        let carol = Fleet::device(&fleet.account);
+        let mut records = invited(&fleet, MOST_PEOPLE - 1);
+        records.push(pin(&fleet, &carol, &their_keys(), 1));
+        assert_eq!(
+            room(&fleet, &records),
+            Err(AccountFull::People),
+            "invites already wait"
+        );
+
+        // People verified rather than invited, but for that one.
+        let mut records: Vec<FleetRecord> = (1..MOST_PEOPLE)
+            .map(|_| pin(&fleet, &fleet.alice, &their_keys(), 1))
+            .collect();
+        records.push(pin(&fleet, &carol, &their_keys(), 1));
+        assert_eq!(room(&fleet, &records), Ok(()));
+        // Once an invite waits, it is the one for them.
+        records.extend(invited(&fleet, 1));
+        assert_eq!(room(&fleet, &records), Err(AccountFull::People));
+    }
+
+    /// Someone to be verified again makes room for one invite, not for any
+    /// number of other People.
+    #[test]
+    fn an_account_with_someone_to_verify_again_still_has_a_limit() {
+        let fleet = Fleet::new();
+        let carol = Fleet::device(&fleet.account);
+        let mut records: Vec<FleetRecord> = (0..MOST_PEOPLE)
+            .map(|_| pin(&fleet, &fleet.alice, &their_keys(), 1))
+            .collect();
+        records.push(pin(&fleet, &carol, &their_keys(), 1));
+        assert_eq!(room(&fleet, &records), Err(AccountFull::People));
+    }
+
+    /// A removal names every device whose word it ends, in as many records as
+    /// they take, each with a slot of its own, and a reader counts them
+    /// together.
+    #[test]
+    fn a_removal_names_any_number_of_devices() {
+        let fleet = Fleet::new();
+        for (count, records) in [(0, 1), (MAX_ENDED_DEVICES, 1), (MAX_ENDED_DEVICES + 1, 2)] {
+            let named: BTreeSet<DeviceId> = (0..count).map(|_| stand_in_device_id()).collect();
+            let removals = PersonRemoved::sign(&fleet.account, &MUM, &named);
+            assert_eq!(removals.len(), records);
+            let mut entries = fleet.enrolled();
+            entries.extend((100_u64..).zip(removals).map(|(sequence, removal)| {
+                fleet.own(&fleet.alice, sequence, &FleetRecord::PersonRemoved(removal))
+            }));
+            let read = fleet.read(entries);
+            assert!(read.view.people.is_removed(&MUM));
+            assert_eq!(read.view.word_on(&MUM), named);
+        }
+    }
+
+    #[test]
+    fn a_removals_devices_are_in_order_and_signed() {
+        let fleet = Fleet::new();
+        let named = BTreeSet::from([stand_in_device_id(), stand_in_device_id()]);
+        let removal = PersonRemoved::sign(&fleet.account, &MUM, &named).remove(0);
+        let bytes = FleetRecord::PersonRemoved(removal)
+            .encode()
+            .expect("encodes");
+        let decode =
+            |bytes: &[u8]| FleetRecord::decode(FleetKind::PersonRemoved, bytes, &fleet.identity());
+        assert!(decode(&bytes).is_ok());
+        let first = PERSON_ID_BYTES + 1;
+        let mut swapped = bytes.clone();
+        swapped[first..first + 2 * KEY_ID_BYTES].rotate_left(KEY_ID_BYTES);
+        assert_eq!(decode(&swapped), Err(RecordError::Malformed));
+        // One device fewer than the account named.
+        let mut fewer = bytes;
+        fewer.drain(first..first + KEY_ID_BYTES);
+        fewer[PERSON_ID_BYTES] -= 1;
+        assert_eq!(decode(&fewer), Err(RecordError::NotAccountSigned));
+    }
+
     #[test]
     fn every_people_record_has_one_byte_form() {
         let fleet = Fleet::new();
         let identity = fleet.identity();
         let records = vec![
-            pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
+            pin(&fleet, &fleet.alice, &their_keys(), VERIFIED_AT),
             retired(&fleet, MUM),
             removed(&fleet, MUM),
-            friendship_link(&fleet.account, MUM, 1, b"ticket"),
+            friendship_link(&fleet.account, &fleet.alice, MUM, 1, b"ticket"),
             person_name(MUM, "Mum"),
             issued(&fleet, &fleet.alice, MUM),
             opened(issued(&fleet, &fleet.alice, MUM), usable_ed25519()),
@@ -2620,26 +2785,23 @@ mod people {
     #[test]
     fn a_pin_names_another_accounts_usable_keys() {
         let fleet = Fleet::new();
-        let device = fleet.alice.enrolment.device_id();
-        let mut cases = vec![(fleet.account.public_keys(), device)];
+        let sign = |keys: &AccountPublicKeys| {
+            let device = fleet.alice.keys.sync_keys();
+            PersonPin::sign(&fleet.account, device, verified(keys, VERIFIED_AT))
+        };
+        let mut cases = vec![fleet.account.public_keys()];
         let good = their_keys();
         for bad in [
             [0; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES],
             with_ed25519_half(&good.identity, IDENTITY_POINT),
         ] {
-            cases.push((
-                AccountPublicKeys {
-                    identity: bad,
-                    ..good.clone()
-                },
-                device,
-            ));
+            cases.push(AccountPublicKeys {
+                identity: bad,
+                ..good.clone()
+            });
         }
-        for (keys, verified_by) in cases {
-            assert_eq!(
-                PersonPin::sign(&fleet.account, &MUM, &keys, &verified_by, VERIFIED_AT),
-                Err(RecordError::Invalid)
-            );
+        for keys in cases {
+            assert_eq!(sign(&keys), Err(RecordError::Invalid));
         }
         // Any 32 bytes are an SLH-DSA recovery key, so none is refused as
         // unusable.
@@ -2648,16 +2810,16 @@ mod people {
                 recovery,
                 ..good.clone()
             };
-            assert!(PersonPin::sign(&fleet.account, &MUM, &keys, &device, VERIFIED_AT).is_ok());
+            assert!(sign(&keys).is_ok());
         }
         // An encryption key that isn't a usable X-Wing key can't be held as
         // a key, so can't be pinned; one in a pin's bytes (here an ML-KEM
         // coefficient not reduced mod q, or a small-order X25519 half) is
         // refused as it is read.
-        let bytes = pin(&fleet, MUM, &good, VERIFIED_AT)
+        let bytes = pin(&fleet, &fleet.alice, &good, VERIFIED_AT)
             .encode()
             .expect("encodes");
-        let encryption_at = PERSON_ID_BYTES
+        let encryption_at = PERSON_SALT_BYTES
             + keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES
             + keys_pairing::keys::RECOVERY_PUBLIC_KEY_BYTES;
         let x25519_at = encryption_at + KEM_PUBLIC_BYTES - 32;
@@ -2678,7 +2840,7 @@ mod people {
         let fleet = Fleet::new();
         let other = Fleet::new();
         for record in [
-            pin(&other, MUM, &their_keys(), VERIFIED_AT),
+            pin(&other, &other.alice, &their_keys(), VERIFIED_AT),
             retired(&other, MUM),
         ] {
             let bytes = record.encode().expect("encodes");
@@ -2688,7 +2850,12 @@ mod people {
             );
         }
         // A pin of the account's own keys is no pin, whoever signed it.
-        let mine = pin(&other, MUM, &fleet.account.public_keys(), VERIFIED_AT);
+        let mine = pin(
+            &other,
+            &other.alice,
+            &fleet.account.public_keys(),
+            VERIFIED_AT,
+        );
         let bytes = mine.encode().expect("encodes");
         assert_eq!(
             FleetRecord::decode(FleetKind::PersonPin, &bytes, &fleet.identity()),
@@ -2739,9 +2906,9 @@ mod people {
             recovery: keys_pairing::keys::ed25519_half(&recovery.signing_public_key()),
             encryption: person.relay_public_key(),
         };
-        let verifier = kat_device_sync().device_id();
         let pin = FleetRecord::PersonPin(
-            PersonPin::sign(&account, &MUM, &keys, &verifier, VERIFIED_AT).expect("usable keys"),
+            PersonPin::sign(&account, &kat_device_sync(), verified(&keys, VERIFIED_AT))
+                .expect("usable keys"),
         );
         assert_eq!(pin.encode().expect("encodes"), unhex(KAT_PERSON_PIN));
         let retired = FleetRecord::PersonRetired(PersonRetired::sign(&account, &MUM));
@@ -2752,7 +2919,7 @@ mod people {
     }
 
     const KAT_PERSON_PIN: &str = concat!(
-        "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e3bc3e088f259bc111855910ee0b25d9e",
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a3bc3e088f259bc111855910ee0b25d9e",
         "4a295a53e9d7ab6405d96e9c03ec186b3ed4da4532dabb9f16131cc6a8a66dd8",
         "a8ec6a4d45d22b5dbc7f511cdb41035bdb3d0f899e716e4cf7dd9c6e12056830",
         "79538b7a6b2fbffa6651a33661c35502e539e9917784dd889086c456b6652caf",
@@ -2853,222 +3020,329 @@ mod people {
         "11f15ecd05bf35253b07d7371b5a82fbf37e0ef697256146e8f649a44aabc1e8",
         "1adbfa304e119e37d8b5aeb04091615f7d6bd2d4e8eee83c32ea0c90f5cae1ca",
         "214b967b7b4fcca8d38b50884d94e2309ffae0a083a5c943c2504a7836402960",
-        "69f347166b66c510133d22cfa963ea7682f7f6214aa413677f776695cfcca292",
-        "404d4a5de82895fad9d78f94969d7c530006651728988000fb17e050ff44ed4a",
-        "ae42281f34c82caa103756728613c510bc236f546008f36b346d30916bcbc07c",
-        "14219d5b2045947cee26c536f3666a910f0e46b3137b81ad58ef7225ffc48aa3",
-        "e08958956d74d328fffc5f0fb90b2116049a247f1c57657a216376918f78bf04",
-        "f2fb02ffa7c5d333e579799543134eb64647e84ade80042496ecbaaf50627d65",
-        "b4a3ace358b8f6d8ce4068679cd36f6de5e44e4eb13d7f97aed93fbf136c3151",
-        "96fb0ca863b244cb7bebb6436a19c4b479f162df072af733e9a79b31faa11e1f",
-        "d837d4fb518b78caea1beb717d981a86bce92c053e2b2af84a9d9d393ddc0f78",
-        "aad98d7470085f4ca412cb0267dc084cf29a6c4eb7ca65f4dd78928d38a97a56",
-        "3052bf5b5c12a8ed780f230a5b62e404344a068f41f3d9741d3b75428aa87930",
-        "cdc1c4277d258ccdad81524eaf85cbc28403d70bd2bcd9687c73789a3a6da4a7",
-        "c8a7f08d16585e754c88b17194be3e3be8ad990b7db9fe761938203d8dfbb58a",
-        "1432142eadad57ed6b3e5290b816bebf316ffd2b80341e6533c675dfbeb01b4b",
-        "eac9e95ff9828c77372c3711ddcd80ef73f88d8aefb9e27cafcf3681abf0a2a5",
-        "6019647e9ef4460862ab43d1f0a8ce9f321f9dabdb2bcde105afd3c571410d47",
-        "ed92e4e8ecd60454ece4752de3b881c30a9efad515879baa3e43f0384e66f328",
-        "ceb15fb7c478c709292978ef86e2e2fc0c25f0150a31a0b3c46d4bcf814db3c4",
-        "72746d90b8c680acc2f5958339b5d51298b50b3dcd85c3fac59a58b1183371d6",
-        "3cde508b1aec6bd1262f919ba8f94ff50d58631d13846d038b96f51d818ca63e",
-        "8ff6f45ba8c7b62630edb7ccc94717d6ce48efc6a9aa71807a45f774408ea713",
-        "9ed327115e37a407741b13467df4397f649f10d415bb4e12e9310cde2d12599c",
-        "fc67b1db47401bcfcd2542cd07bf20885632a092d280d960b32345fd463a3100",
-        "6f5e547a9ce7a5eac0ee0e69433cd08ffea97956c9bc167ba9a0daad19ef5ccd",
-        "4384e013e5531f20e0befbb41a83b781e53db8632b05df0c5ee155933920d523",
-        "8e7bb8724808f0c99eb6198fed08388427bfc39acf97a9bad29a57305467bcf5",
-        "d6fff4e7a4e5815293049f6200f9d409a9919fb8bcc8dcf54139d48c5d8631fb",
-        "c983133a18a1bad341f3414ab9ac5c7a9034ac7a1a5ea4a2dca53ef096ab7f33",
-        "24aa92a955695d723fe276ee55f4f5c31b15ac6b4cc3b87ba2d35e0a12fc2906",
-        "131baf564259e3ddf8508f05142c1fe4c0ccd6ebbe6c16b1f734396c760fefa5",
-        "38600b76aa40d384dec5eebf078d1ea0da548d26221a00a0c98d9763d24e9f22",
-        "ca09455aebb4aff8750d4bcd032d2f8e9778675e583182124b609266ee8ba20f",
-        "ce82c1f3a85115d7048f9d37043a897ce73f9e63eae7bdae5200cdbc498d0c0c",
-        "7db44ea6009b633408d7e637d68607e179125b8aa8cbf4ee2f6affe30a020204",
-        "e644b8dc6fbdd32b3e4d7da5bb37b255ba6391d5334ab1f9b08e6339f464be29",
-        "9ccba07d608088ae183acf6f9cb41d375eb9d1bf7b6357cc247ed27e44448b25",
-        "d52b4b56e15753b0c2544ab86ecf41e018fe164435f8ec68257ee07daeb23388",
-        "d817a96fdebe9f52c2e1b18571cd35a824a656dbea79fa5af1a5f72271734657",
-        "1ab5e3fea2212b645ba5eb7f3530b7f180069f895f8a214a503968347233d0b8",
-        "fd6589fdaeffe63b7190c926b2bb591328f16a68e46a7232f5f773e192da50fb",
-        "f0c1fdbda57fc337cd2bb8feb7e7fe27c1da12b03f9ee2bea5570b6efbc2f8fd",
-        "bfc97c6a0d27e46229ee93df61eb1204987d751b2cb226a5dca7f63ae0686611",
-        "1c9b8184660a4bad86882cb61ae8025b0a638f6ff74252e29e9af1dc959feaa7",
-        "40d306059744e3ebdd55e42b5a2366c4777bfde2b10a853aa38f69bb13d180c0",
-        "7b9cb1dbddbbb40f2a7a295a0a7fda9f436ba7fb031f83835d905a9d0c6e0d0f",
-        "aeebf0d48bfe719ca5db60e56bdef874a7692a5c4af27fac673f2cbb71ec12ee",
-        "957be56aae3ecf32dbb847c6c207b59d9329198b9d155a8b33068810f54d9a84",
-        "03076e7d19b4c5a7364aa56687ac6181300ab881de56d9a7808d78fc4b9f159e",
-        "6a56eec6c0a99b32d8346cf487f9a7850ca5adf9cb10c70fa757920465731d55",
-        "dd697a9532e416da2c04cae3d1ec37d630d6d73be6677d74c67b3e154804ad48",
-        "ab8ae19975b30d34a4a3ac4946a55017602029cdc68322a90119961a84057dda",
-        "c57f6050e17c4c2552b32d2eec45875d0bb8fcac00f08e1d5995855d1e54ca54",
-        "188fd4604068ff5108b0ae3ac2b32820187962372bb36a00bf9d76e98b280adf",
-        "e31aa9d4954607dc20197a71d0b8177f2e320c3b361df965a6e7ac920f77062b",
-        "157608853398cecee7c4527eb3925057550655861e2bacc50684fab17855a9d6",
-        "0e1fea75821c297a871351bb9756b9aa5aaa8d0c106f1d9cf46149213e113b67",
-        "e04fb7364d557542a92f5c62bd56e7aa88ed4946012e6d944e6f630f4b54fdec",
-        "aa304a72cc4a2f941fd30a31e4b3ceb59707599d65386c2bef953e82642c7523",
-        "6c68cce66381600d97b692527ca33522b263fc5dcf7c5dc308008c84982471c2",
-        "412cd8d1a8279edbc344f1e32c0ae9806cded745253815d88299708150138c7f",
-        "4e947c1d5009195ee2d44db7915abb36c5f15df4ff153333c06f62992fd74f6e",
-        "64d2806e8cafc16d9d6586f2deb293a036dc6c614da0751251cecbe8a86775c1",
-        "e2b09437f699d77101eac2cc83e4f8bc7b33b588b05c55283cfae63364b6ec09",
-        "f07ea04445face3c54434393089bb3d5a05e65cf5ce1a5be681a5c6d6bf75ab0",
-        "c6923ad4c17b5810bc1c1c2a8aef2fcdd113ea6a7967e17e4ea4323bdfe39509",
-        "8e66b19cb412e768bf2ac1200e4c5d69b90cab9e843b9b42054b3214d2e74a5a",
-        "3a5f0e1d541cf72ba0502cb8ea1da15d6a5833ba9a25ea5e3fba3c6154fe8dc8",
-        "c161e9b0d5e1603c448e192d63bc1e0ba31015764b610dcf2fb194f93f32b6ae",
-        "734e3f376ae354bbc7cfa227bca7997a28461ce82b875dc399628bb063c5c78c",
-        "fe6b29ca76e963c75e81a0c77cee4c69127411ab1de23defce243f3c64db2794",
-        "90ef042ecca572f92367899b3914983c1755834ec33c706ec81d3c5566043b03",
-        "13ed075017cea83d018b686f93a3a0556099cad48128cf6b6306a68bd1300694",
-        "d5321ce818576f580c1e2ad80ab660907978308e2b03b7fe06038081025f7a6e",
-        "41d73797071c3d71c051d926a4fd3e521d9c10d9b3562e36ec4092ef6fb30c65",
-        "8107dc90496b50edc685c9e0356d7949c6944603f0e6ffc7fa4d742d5a7942f9",
-        "a9457e7b1a22f2bd99fba10daddfa025afb4c512cc2cdf7551126d3ca6292c20",
-        "10ef2f0a97a9b86b047fc945abb2b92ef2956c1813b35f8b9ac33deedb024dbe",
-        "8c464ad373a128d8f71a8f3612b440c9b04394807f3aeb78b95f7f106c705569",
-        "c35a6a5a6fd15c6523695913a48eb8b0a2aff3665ec865fba82e91a6287d36b1",
-        "a73579330af76d5e3396320fc4b86d8f3fa08d906d802325d7d988d301576f63",
-        "2a106c217f26ac4a46bac738b3a6029d003224016332192ffa14ed60ce5e409a",
-        "c0e4f61a3f74292f4e3980195c7e19a7dbce5c3c93f2a5744683869e9965a4a9",
-        "2d4c6285cdcea6d67d04bca953af9cbf23a8f9dadbae124c1c6376847e5dd9e6",
-        "edcff4d35d3d0709ff243afb32fff31cde683772691e5f8502458c329c21790d",
-        "6b52e52c7be51edc17acc4bb10d0fb40c15fe5dac8c008fa2e2b275fca05fcd2",
-        "6ac09dc9296c5fd0605499a72bf956207f6cac9ea6ef2809bb98aef4a18eb5f4",
-        "536cc0b931e70968215200d06a31917c9cce9f24bd92738bd8914436f2ba7494",
-        "cfc84a43d397e333b908707cdc2153ee350cd8d8479246e088fe5398a2c4fa9f",
-        "a1d29b3901e55004f5c0c763fd64f288d7726718fe9f1c6b597413def0a191a9",
-        "6024afbdf63560d869039179623e4dc110c09128ee186668c747f1db3748ee47",
-        "37e00d41ca39e091a4569be3353b87d109c50cc5b4b6d499d12fa50fbdcfee97",
-        "2be445670cb68da65b288fedaea2e9fd381faa5f170e49e27fb92cde33d7fbb4",
-        "9bb466cf8185dba4960b22b683d18a2ae1176aca659e3d4320b52df5830027fc",
-        "d1458e592a6b3ec7c0acbd72df00a7b8fbe653b84264e982b2564c250cfab1f5",
-        "2aa7c8a943e29254b5d8ca057db7dc9adf1d0bc9448390efc91e552b649a0c12",
-        "d2b0445afca82c90d26dffd0f233d63cc01cdb41ba9aed6ee5c572d43d85d2f1",
-        "d527b5d6eab4d99b6463fec7f790c477adbdc459e658f5764e49a517cc472692",
-        "82d2d74cb5d812f2534cc202fb0d7d057b20321e3889b0106d2f48540843ff93",
-        "5a7f1d8d102c5f6a137df5fe19fdb7ae84cc245d297e1de0a8a942114a35fe8c",
-        "f2831cc66795489b739c97babc98608636578608cbe2091018fd80ef878535a5",
-        "92e69b4f1110e78872b6053afce6c011f23f41280ed90777621d7e480734bf1c",
-        "aaf8ccc356a204a36f5891439b5341d65670b9bbac4241a8209dde38e7346000",
-        "f58127626251e0718c72f32375448504f0a40bdc71262418a32ff2f047160fce",
-        "505df7a012f5b4d90c24426c741f347b8892b3cf212c3e818292d5d814151a7a",
-        "d7e8f4ff174b5c9091d1dafc264d8094c1e60000000000000000000000000005",
-        "0c141c242a295940f305c405e00cd8545464d358bb49cb6063f3379c1c1231d3",
-        "b3473e6e55a1778eec1981210197edec3c3726d8af74b50a72b6af60ed78025b",
-        "752bde4f0e",
+        "69f347166b66c510133d22cfa963ea7600066517289880009e9e9e9e9e9e9e9e",
+        "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e82f7f6214aa41367",
+        "7f776695cfcca292404d4a5de82895fad9d78f94969d7c5335ce0ecc766b61e8",
+        "9388893537b1f9b164cf9d089c3c1d7df9c1753801cc4a2f949d60257448ae1f",
+        "d949eee5c7a17e8f4550bffd42f8bf33b9c26bcb254b8406698f2cd825ee6de3",
+        "2c68dd04aaaf401a25330e569f8dcaef018d8f2b54469f6e8886f7d3728a8e82",
+        "479dc269321aa49e74494b459568e8593480d2cf619f367207757d3353311cd7",
+        "fe3813cacecdadd07f3daf748f60b1310d4d3d9c389c6fb35777a321a58c57e1",
+        "0ea7efc7745cae6e9a0e2aa1579734408e3ffec3cfe275dcb1638f871edb7170",
+        "dc3597857a51866a7cb61ccb49c367083ef61ef036f16523bed395e85ff612de",
+        "5846fad73fd31dd1ef26e4837e9ed3e985b5b6814a0a905c416be10863f25412",
+        "15868905ada1fc7b402c29030e0dc0c9217507efbe9254d9d4c7f3cfe5678e82",
+        "68d0bbe954cf183529ffabfe86a00599f40821535fa4094b8f0e2082f18acf05",
+        "91302d6037d9abd4e29d2821ae4b72e7e644c31c1a816e482cc7d7bb2cbfda3a",
+        "1bd044dddd1145380eb91d3600e9d6a2db6aeb938f387d7eb817b14d8b3cf38c",
+        "618f46596f49a356b6109adbe5f29c45d756170924974c5d563e567066d7cb7b",
+        "eb4440c29e7618de9cd8409113f268f2d4d439c93555a0bcb7390d8a13c26fe0",
+        "69b61ec48568f4c0babb5a7695e0b2c94d2b1d8a2ede2845651defefc6daec31",
+        "703dfad01480d9edc2e5ef578b203948a62ea073804f1cf570b6cf0f8b5aecb2",
+        "da8a99d84aab71ac1003c3091ffb4808c8957fa68aa8468660a71837e5006540",
+        "c00995a2dba7faf23c1dea2137c489be44e92914aa571e9e791bc47fec4ec125",
+        "8e1d0a0b38c64fce6fc0e19ee09f5e1c7fc51fa01d12575fc6371a1159563b9e",
+        "3c0aba148dfd4e62de4d8f6deeed503fa676c70328efac1d06319d11d7858c4c",
+        "7ae3f3914ee3363a611b7940f415774ebcf433ad249b98c5c1627b194fdc9ead",
+        "68307ccf1335a55851f8ee54480c2a4a61ebc01bf7d5e7d8bbff4817ac851cda",
+        "f24fb1973252f54af945b31c451d395085d06cf71c0957df20f26d20ef3e4de4",
+        "06bc2a65b62cdfad057575d9189e44458c63c6a227588f60fdcd9cd855e7ca76",
+        "704a964d0f3c39dbd8ecb1fd1a9667be25874605448ea0c324b11152ec07b13b",
+        "a1bc34120e16e58c83734507b199db220227758731d8b25a97671c78830470f4",
+        "4b79fc6cffe6db7c8ab52fe0cc602be5a6252b8ac4f11e2906edbcd94a62e0b7",
+        "d4ad022b10e405267e8da06aa9477cb6e726cdf595e8b0b6332a7b2dea70b2f7",
+        "e0c9439034af54a71d30157ab048b49650544e2075898303afc39b32c5582348",
+        "3dafcff9aabd9cd5d6ae6fbc9a283b000e88fdc640dce561bf4b9b04f6ccb7e2",
+        "71d6d90f0b09eee5e95229b72a0520918707e7d375cf6c0215c596d537b2bc6f",
+        "f79590471fc340556b37ea68949d93d9a98f7ab7f32a8c8335f76b1cf611a7b0",
+        "73ce0789d58019ee1f211245a23035961b55e5f1f2375d230a507c28b568afbe",
+        "26e7eb443a7dbb53933a9667c732a9935c9a63b65a19e9cac8dca8d79d2f076a",
+        "d54a3cfe0f74d9a5eacd4c95bd9788e56b7d698d7659cff86967c253c8dd84d9",
+        "be3601415f20931fc5632202efc0e5b0d9ec889a0257c1950e9d0871eefe9973",
+        "150c4b636c41191110bff99398e428c103c7c51ed29194a7c0398ecf5b0affa6",
+        "9a2ece6ed0c31525c11e1856557028ab28f2add1e3e639fa78903711a5a129a9",
+        "7c453a25199a3dffebf63e780363df98f26c7483156a5e48f7b3f72e7d52b5b3",
+        "5413e759be29d8bc213a6f23328b17c384bcd9d7755af9d9cbd1182f83ce9f84",
+        "839e2a25c6c3462c78bfc61bbbf746a20663cfe73a61c6fcac1c65b604dc5efe",
+        "13dce59bab2cdee453ee1d0a040b43b0c95a261979bcfe18adbc536413c3669c",
+        "1edf8dad54681a78575b9d1b2a0a91107ef7983ae4f287e7842b30ba653dd99a",
+        "d53a9b06e51ca34c79e18d252775573d60ada9abf5b5a82457399e7c00eea4af",
+        "4d49cb0604deffec33f4c39d3a336577ec167a943665012feb41df6c0e2f2de5",
+        "8789cbf3feb2cd32e6faabc0abf22e96cb4ed466792d2a62367c8c7286a23679",
+        "7b522caf30f04c8e3b16509a5adc831e360ad7cb6818f3eb549a714e44cf53f4",
+        "ce75c34780f5450bfa497333d73324784132b5218dacc14072ff0024c8fc7823",
+        "90c84c8f01332f2f923e6a68b59fb7b71e64ba8314219d1ee097ae3f0f1e35d0",
+        "10e10969bdd2e188dcd3ce50c69d48fcd2110c20fcabd8adbcf9e3f1654a491e",
+        "9329fbaf7b04c559ca13093a502854d1fb9a5ba0550b4455b9cb1d5a2458afb9",
+        "4f225ffdfa19e5ed9ceac81c0cb0b5694486037c8fa115f344b19d16258e5781",
+        "ee937d1f75f5189d20227a50cadd05bafe8702ed5e80f5c0a40f8f2b2eae92c5",
+        "8236a2bd18718c3b40dd23645010dbceb647009681a9988436e675075a518b74",
+        "9763605c971bccb04e952a169ce35a88e86920e3860795db271dd8bf05cf3b90",
+        "5cbab33db5399d35d73261ecb5514df0a4c1629e4fc87088dec510e00b976c8f",
+        "2d1ee4f0bb14c5020af55393c78971a43bc6456897b4da74a50614dc72d05145",
+        "0f6bdad1d2646d85e6522b01614ffc269214872fd0ecb98f7512e1b6ce071574",
+        "6f88f80b60280f0554ab8fde9f10fda10bd3ea93673dfe8b54fdce352f19debe",
+        "5ede98ab27e645df222e8b69ca73ebfa5518551d9a26a985b2abb0dd6f2fd991",
+        "151ea0f86f735dbfee2edc1479534608963859c60e77c15e19d695956d9ec3dd",
+        "734bc08196f7ea3649c09290426184d42dc40a7114a165ab3c4cc577cd9459d9",
+        "6c5f5384d5b987ae2d773f960d6d7b9e985e98eb6580a54e74e69a2999e10c91",
+        "b18ed75283763076f460a10d01cf5b07bce20983331fe308b5526fe5d80cc509",
+        "f20e3f61bda6a2b3fd2ec827883f17e16dc24c9f999fc21c936d81e8c4e8ea18",
+        "10363c0649a71d424ee971983e2a91d6ee03d6fe6d4b3eb7ef7d2c61dc7c4bd6",
+        "a9d59d463932ae83a88aaff15353a60d3793f19e6309c6744c413aee3ebad85b",
+        "2e5a3ac1bf8993f6bc5c8b384dc97b46faa30e2227d099b87c68a55f5b826b17",
+        "d0bb933cdc514bd5aa090b43abc911c461ddad2113d08ba43c9e07f396c14435",
+        "edd534bf55bc0481045770cfb86355103535a8e3778f7d2d385a3c73e5f17052",
+        "18b0fe4499a3efea34c1959b188821081e81504f8cd391b3240fded048c0cd13",
+        "d22b8fd278136d29b60768fbd9d930634caaf316a7ff181b909801e148df9f85",
+        "3a8538da8a370c2ab0121a14d30e441df6172c0c680edc5ce34a5f0a8e298177",
+        "8a6944efccbea3972cbcf634f5a6b1bd7d02f42d940e3df5b4cb74f05a6fd934",
+        "fc624683ce974fda0875ee106b858ddeb269cb946583479c893e8e839022a2c5",
+        "647e8e2fb1228543b9a7c210dd3bc45d0192eec2fb43873a8213c54e417c1656",
+        "2389c40536b0a8d6b96cf498fea96b623295da292aa46dbfb475e548d588089e",
+        "02063748fc52d04d85a96333b3c5439d6ac7ac1d563baf90412d363070ba9b61",
+        "80ecec64d7d912b06d280ef4eff93326aec1ca98a6b76d437c483f6359a70a40",
+        "e4000b7060578c220416792fea459bb7007c2ef45802ec9aa411fd6b4bf4c5e2",
+        "2c3f77947213a56b85e99911615c66eacef6125742e4cebc7404d6d0523c8aba",
+        "0d19785d24b510eb475e2f87707ee3de8b846433b44ad870c3a4832e81453fcd",
+        "fa7bfe8324461f8b15893e476f4ac63aef5fb829d5a04ed8119c3fbf4d377801",
+        "312882cd6dbb903ad25015eaff73ee9d1dab5c885605c3fa7896e7ff67a1fc8f",
+        "e0aa25339dfc005e3e44d7e0155a6d6febb2a393ea29b5f3cda950527397d367",
+        "3b005136bcd39731fec5a37e06b0ee6ad419b78f3733d6daf61889ffa7c6774d",
+        "ba3ecf3b5126e102732281d36122846d73d16a9151e22456e154b802153555a0",
+        "2b364cbe51fab4c86c0a30193dda26db71d6ce49449246df263f1d200dfc3bc3",
+        "c877be18e8baa81abc9abec2962e4e72ec22427d0259844a04d4c29f2cfdc619",
+        "fc287d357a73f28501099b69f3df5f0d7006e43f4c06c9f52f23fba3b2659693",
+        "b7ddc67cb8d7bd6bdd04a07a1550a3b31a03e31d08c170a38eb7bbeffe7759c0",
+        "f539ccb04ab824b68aa5a6d5a25c0a2ced621c234f0190bef750de8147aadcfe",
+        "b349c5e5a3e56b2d51ae4706c841678b70a73a96ca311dbb2c5e9faafc078b1f",
+        "1a10b0ff4524bed9258966df96922c2df569ce3a267c3763e8811e8901596865",
+        "10f9bc0632d669b56e4ff2410ab3b1209b2372690f46bb8c0f40d8d896c0c6c6",
+        "6ba4a0cba70e7e688bd3952517b520cf95d79cd74f63c216321ce9ab48429043",
+        "a37ff7fdabd1b105bb4481147ed2e9249382605f15761e0c1ce3e822f5c686d0",
+        "59be7329538caa62c06219aea893215c8a07af7242866b65d46e01ac53905f92",
+        "471689fe683960e901180e4287eb09cf91197d07280475a1324a5c3ed4aa8f95",
+        "7e9275d2c679a1480b98f94b6f3759263446d5c8d4ac64b68e1347df1480f978",
+        "932f00b7609f10de932a1690353d816f9a8ea7daca52eb98fa7ea39d99ba9260",
+        "a0a4fa424a7d63bc1232586b6d767a9ebcc4c6faff30b22b3361c3ef131e25ce",
+        "0e141ab5b60b515c6a99aab4c7e0edee0000000000000000000000000000000d",
+        "0f14181d2881f98b3ecb78db4252864c4f8a0ae8ef793e3fc4b25c5ddb6d6be0",
+        "4779376d53c7ea53f992d15d88f8b76e3936d049d73dca34e33c1b308af11c70",
+        "25d2a849033b9073b0e39676dcda458e7b01abf1ab4a2769cfa3a37621c34754",
+        "2ba9cc7705a4d3d543479ce27783107ffa148513aa8f99e1e39baf6eda3ec2ce",
+        "74006b39df118b1c829ee3d0bc7c7b802b20b060c023b8a054d5e07657fa1237",
+        "62846d693268ceacfcd3118dfe5a823c2e4da3089d0f73a3ea45e626db062f71",
+        "76d22f83ceb051a7fa0f9ee765b44a83760e401ee0ee325a53436a45bbbf863f",
+        "481c873372e18f11b01048662ce5f7c3dc0a3867e105cef62992c3c6fe9d207d",
+        "f22b38ca75625df0ce7a66b3172944727141e0c23bd331c69944bf8bfb3d1f4e",
+        "e7871407e8bf600555ed2c740b9d606537be1edd9f7beae4c74a6b4858bef1d8",
+        "c0b743991935cc99aa1573a6330839cb0c6ef4239d07ccef904ba32e6e77ad67",
+        "a1722d9164b4f66997cf3495fefde0f766f40dd0944bf67e3054576f2eba2479",
+        "a6bc4bced607591904bf46be8146c0163c1ac1ebffa38b7bfe0d9f6e68868206",
+        "057005ad4d47d1f9ebe491bbe0e1c67eaa0d410193c37f5485fb998adba13a7c",
+        "7fdc93d1a563e8ade9aac3fd3300abb7d0a01939fc02135c4c08fd5d034e4ca4",
+        "f6a0206a72dabdd53f4c9d67209c20b1ef1e64e95c95b85e996e71fbd757e227",
+        "f605dd60a0d26105638c1f35d8387a0bf0ac1f2b3d50588a1fb25b50281e7040",
+        "532185481a8847cefd7fc9a8a23ea63c763f752a362cc8cb68ef72b691530cf4",
+        "1db5c3f294e3f1d810e7583af0cd512bc7d24bbeeb587de4142476be34f71aea",
+        "3b0e70e459c14bdb973a0b3831ae4f92b1326415d064e1db53aa42a8d89bef7f",
+        "c1642d48522036efd28e42d030144a2bafc372ee9b80c653f5ce9139e8865516",
+        "c1153fc0524d9c2692a28ea1df9147334a0edcdd39ec6eaf2553da0d439e577b",
+        "ef4d929bd5ae18f1dd65b287123c88e90ceaa3d32e43abb6fe27aff3b792fe13",
+        "c674e0d22748f2ff841964f0e5f76e9526cf6e902acff7e9765c7d008af33ead",
+        "351c31804c777eadc1d12f4310064023166f72893095c4a6890f65d575a26f54",
+        "b7afae747bf87052ac9bc6e473bc69e13903d087cebe10cfa613888ff2fb1eef",
+        "1f8b6ebdc8bf501e768520a916774e99be74cfad9d8b9fab2c8fa476580b2869",
+        "0344e67fb4fbde6978636fabce264315a82b93e7c890d28b4918ab0377fd4cf2",
+        "7d4e5edd3421482f1bf197fcb85ecf46ba6a8cb8a09986e95a6cdc194b401259",
+        "1bd0a1281e089a8cf861d3011298b87eee9088e2907185edcef7a2bdaace4cac",
+        "0ab6bf50f7ee8f3318bab8fb5658a8c94ad7361c54d890ca04a7c833e75b30c6",
+        "f4ecb50afb7affa30d9608a0b16da3f56682892260a5b1ca816a81bcbf69c6f6",
+        "b82ae6104069bd89b1c76b33f15a656c637494c4d8842294950131b93bbcc2fb",
+        "9909e1ec6becf52e325887b182749733fcb26fe434eee620402c753049972674",
+        "5aa1f50461f827b1d7deb6bbad108c6e255f7629f6762bea9de2d89002c68d39",
+        "266716f9762f91da4b05f195f49c7a806ea5c3ffdb7b37688ef5458fe3a872d4",
+        "cd1e65a34e3f0ef5ebec08877a66d06172315c8b3ca5dfac9d814f2062bb09f7",
+        "44fbddf009ea5c97530ab9c2e90037c86a392f16e037a5d6ff52cbba8a6d4708",
+        "c5e34bb03a2c63b686634541b3b71a0372c5fd4af670ccfc082c9223eb9142a6",
+        "58ea77d56ab7a3c52fbc5c7059683c91e4826b5528533603e9bf3bcc923d29a3",
+        "90ae1d43075b5d58d778644e222f5e6a231b948931534d29c9783852fbb88fae",
+        "5603924cbc41c719b0bff7f3c9dc1972e83f0420caadbfd4c9105403069fea63",
+        "69c2e28678933c5df3598d3858a929b2fb8cadf5235ff5701cedc2eeab2864cd",
+        "3e76e7c2e41e1b57b083dd298cd5b41b87eb64e349675f3127135c89678f09f2",
+        "2ca0775f3fe35637fbeec8dc0fc8f9dcebcd07c1d23a38c8a99c0438cffc183b",
+        "bcfaf4c41abfd58e132c757c20203c266da48399f3e923b73176d1d8649f475d",
+        "19c56fc0846d1c155e28079239609be6e5eadea4d5ed9238b676ea47c46a94e9",
+        "c82e514b330a16832fca51439fa77f37267ec6344fda74beecec898330ef2f8c",
+        "8aa5ea963b5f323742c1c37a057ee179d6021282a0a3659c773a086dc6d533c6",
+        "2d53a56ecc67e019d2a6a4555d246323a701220711c6f87816dc298885e03b6e",
+        "5ab444209acb0b8caa075535f7181f8775d45f96cda2f6eed7c0ddf2e78b81cf",
+        "99f6374fda3ffb8326e37b936c32b8ddc7848a575a177e57b2dd124f08cfcc28",
+        "bf0197f38afa67544763417f3e094cea21f48d65a1eff9b2dd0e51dceb72c024",
+        "4a929e739ab9d5932c9155300fbf9f58eed57fc9dc56df3d0470d18617855d15",
+        "de374724b7b6b6803a35b547d50a49a4b608c041447ad063640f31b3e9f719ff",
+        "bce7f8db271d174f0043da40a8117101404310f77ba5f9bbdf0296c9627aa0d6",
+        "dcbca1118013fb26c9571acb584bd0700b7c3d6fb132dcbd7af2e413887f8aad",
+        "101d4b054481e74ac8d58cabc03e00692b20d37f10d83fa0c18b90648e46d039",
+        "333a8e3d79920344a3705891fae9aae57d7b2b0915a7dfe8960dd1cb8544b669",
+        "7c94443f7bc693247a9d1457d1686d8cdb1f794bbcd62bb2726b806819af812e",
+        "d499430549c6b9da130ad87396ba93230cbbd1ba91cb57c213cc24d1d2897480",
+        "c3283084a3c620acc5a441d27844c11f6b182ab7701bf73994dc78dd82174500",
+        "887f049434a21a3ea3838f746f698c499c358bfbfc2d99b7b32a7330f386c5e0",
+        "7021f79ef003a5ecb85f754d3abc5db64655f9a39ec7c79fdc2f79524e128a40",
+        "df94551b26fafc3c4c63fcc41cfeed992f12ef17d10690d0baa50819a43de48f",
+        "51eac0bda1b4733067e8635176d58783bf648efd067975ae3cace51bd735cd25",
+        "f9140d6f0c73fba5b3ececbd9768b8b2b1526e71412a5f064ff263137064ccbe",
+        "41cf1e6e2d910ebd70e5ca0a973983e28271248a522a2a75f3681d1085c8e079",
+        "03f7bafd3538bf9da8f10664253d15d5078391ee2d4a62d319b19f15f2cedddb",
+        "7cbe2ab7567b53e16491f82079d2a29a17f6b2fdf6daf787d92b27f618400342",
+        "b6201f928376ec9268e127dd1dce20ad34cd351905ba5c603ab18e1875f3789e",
+        "4f5ff77f109bed7ffd26c3ca196b7bd500e459c6f357261c45d47419e8f511e3",
+        "2b4188ac13e4bb2dc9137b5fbeb4ad688b0a7a693c7ba824cc27f065de78127d",
+        "328edcde08ab816365a688160c266f8a249ab2d9e9806e15e127e4b2e9337b70",
+        "85f7ad74be325b9f77abd46a17e22426fc20bc724988f152bcd3041f05e9b7d1",
+        "d117e80481038ab7813b6305790d53f1a67c2abbab39b7f68949fbcfa466d199",
+        "c2f1f49bf0c88339625298494ea57219e52c3151efa51d5791c7d0fcbf027a88",
+        "f803e364c572fcd4c68d08e38252ba76b09e22e0202734516328a537c9cf848a",
+        "33f7eafdbb87d4b166b3d6c1c8c2fe1d279bc7b36c27fcf1d8f00d36aebeb46a",
+        "b42f6df8b31cb9f0faed9f4e6b9312dde806b85231a880d4bbeaeb3d60b0eede",
+        "531223bf01906d7dbdc61d7514f109010bd965bfb2455d533ea3dc9cd926b062",
+        "7c5894703cf0b5173a79a2bb4d37493fa47c84fbf14b56dc8b2d9b0614b582ef",
+        "59ddf36bb58c49c8e46e26cb96f1ff4b51f7fc857b5b362a3e381380fb22bd73",
+        "4dfab3b500b64bff4373916f761395b1fb674956142dd2b6fe22c271927fde24",
+        "734ad043317328d53a85b8060b6166b3aad7e20e93829156df27b422a2ff4c9c",
+        "233d2bc7cb3e1d252cf2a559ca7fd82a068f216ac30d6a7c7331d5d3e65fd94f",
+        "c41346b25cad3a496fcc6b1c003816c7c9861b12500b0067a51476ca941f88c5",
+        "21df18d433d6223ef1d0fbdd9424e293404c0fc4fa77587a4f11c8b713d13132",
+        "4c71361e6846c53eb01a746fa4b9528c146440e29d807afb0a5c0b97402ecff0",
+        "5632ac15058943f8bb7c001662352ba31b18e2296be315415f09df82840f2f29",
+        "45dbdbeb81f3c64f7d70c5fa0dbeaca008b34d35647b288cd31d270e9842582a",
+        "7fa02787bf77e9907948fbdac85fef2b2d7b2d0054bd2a44001098bc05968914",
+        "f6385898954e6fb896cf6c9f92028f510216a3d983d5d6b8cc1804c4d314782f",
+        "dabc8cf4b453b8a4db265f8643b60456946d4bb190d33b5900c4cae636dbcf13",
+        "b00232d2f17a6ecf92d60bb0505b0654e27df4cb2cb74d8314c6a1024c322ae7",
+        "ecc7b3252c8d8aab2c3cbedf984a45d22f7d3b5ff7ec861b182e037c3a5f2187",
+        "1c26e2d5d6dccda8f157dda3b24f8a9d66187f994fb9d5b5aa7bf2f032d35f0d",
+        "ce71453a5cc9fde16dada2d0a32018eb27530cb43c7085ce98ca6e81208d55fe",
+        "2ee6b9a4f4d50b9e7b92755911059f235c25c4ff3a7151fbd7645120a693cda2",
+        "bcc3dad9f7fd5217ac12ab723bfad05cc1e37bdf8e722fd206a2ee0b69c4802b",
+        "ea9ed154754127f85a16e75f9dd8e67c999e944aecda25701986dc03b7a94624",
+        "be07cfc575adb4165a5ece04e0b4aec9aa100c404b92f752a7f18a5287b68846",
+        "f3f2807d823d6b0d79169c34cc92e19f6c99a6c91a3c68a30deb1d087076a6f8",
+        "95cda29c4a7b9a5e8e03cc3588703aaa08a7260ae923baf4000d17293c405d71",
+        "768e98abe007214f55d4ec0b1364657dc2ecf1125669c1de10169af9ff000000",
+        "0000000000000000000000000310161e2328f4ff6f321041afde27709d876e1c",
+        "15a59e08e44075376a2ef103dce6f4c7d5f01305b190ca0a682c174c0f0c99d3",
+        "55f42b0bd0518efb3880c71c12b1700ba803",
     );
     const KAT_PERSON_RETIRED: &str = concat!(
-        "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e3e755c06bc7f33c45a9eeb26c47da5e6",
-        "30e7259f5f295ea743df57d9133f28a7ae4e0eb4349328fde5f9d98249ccc60c",
-        "e600286ff4d8af712999ac34eb44337789ce18a63f0fc6f436a7c03fda5aff82",
-        "56703f547d912a508f4f30e782faabe4c87158e2833c4e8d3572cd452aa6f1ee",
-        "75c64ab062608cfb4bbcc383ef0c42f55618f2fe1f6409195879e1d96c7d3010",
-        "c442958ed24d4e6cff0010d44a0fbb26b90bc96f87af7f0720e2b9eed1e05011",
-        "dc0def46bd1c6783aad4103fea7c2c981694ff3e136f09c50f4172986edf0069",
-        "b98f650fbe5cc0c44ec90148effe71eca8a3925e1b9c5c1d5a72cd2909820340",
-        "ce979fe94a48ae2412c8aa2740454c1c7290ef002e9d5478276c7b8bad1a5664",
-        "ac934505515e0fde1c770450d83e1573a471e7421038ac41ec2ba1570c4200ef",
-        "2cf4b15a1f707a4f44acea6806359e0e9454e3b616ea4e849515c18d299958fc",
-        "648e149504effa13bc11f0e90e4496883cfd65ed5793d055a0bd9078dfd4e58d",
-        "57084bff10d54f74292f739fd80d3e37357a4bde06df6007c08bf2426a8923c3",
-        "288a6ac5a0113b68a6b0776925d474e1f93c1f3d77d0eb80ef44ff3f62d042d7",
-        "877814dc02fc20315d0e307b887be3f4e09de23ab7651f5b75e2fb888cdf0d2f",
-        "79db6a4675784a18bd78cd8ce249e4741d916c5a6f6ea47699fd471ef7bc8b87",
-        "6c7c523125dc2122c420ea5ef9b9f498316dbf99b5edc40d5c35791c1cdc54a0",
-        "2bee59cf9b799c39f80a5c4853b3cc79164a16005970143e05da702f9affa889",
-        "ba78408affa19a7fbec335665bb530ebad38db331db14dd3ad33ac78ed6fbd27",
-        "97923a4a1c137b7edbf6830c3d77e514da7239a62e62714ef7772f4b6a0fb6e6",
-        "41092babbe1cd7a9ee9762ad5b56e154047d6961bce9247d2bca14e7022ae237",
-        "f5f6e4476fa6eec742dfe127b548696d6a3e3be963b7855eea3ff32520d40f3f",
-        "bde056ff3bf08a6c34da7af396ec157aa5c136569cf6f0ca6727a22c44615650",
-        "298ba0b463ea479188866f0ee93a76a3cad83f66515f63a37edebc93563a7e1d",
-        "34568b05bf00ab4a339a02ca5979114fe0857eaa16842da4454514c57344dad3",
-        "18c487c11e15cd32df10dfae75c475a6660942ec0f8633808a886e27d2d70185",
-        "88ecc92a6c80af3ab7a7c7d4f6f3a6ee1d1f03171f2957ffedcd43b59619b285",
-        "b6267da9f2c02a7fd013556d41213aed04abc00577e9db85bd0c6a0d1574fd6a",
-        "f51a5a5efd30dc18b068aa82ad45e63dee18e934bb2b31b20ff6322957f48b61",
-        "68721d5eee53c2c6a603e92def3bcc39474b77ef7158b276728b28774d098bb1",
-        "f44aaa23135036b75332a92411b825ad36a66547db14744325d4e717335e2497",
-        "b4bf1ae79b1a4d24a59fe81d8dd70da3dcc70de2b46842931c3cea77b8b7b1ca",
-        "755fba5a7868d26da97dfd13a22c79b4425675b4070e31e336f72b01ff3515b9",
-        "2a9afc3bbf99f451cbe1dd8108c28915b82b25498599e07e1218b301cdf20dbc",
-        "b111e4259637aef731b3797f2f8cf11071d365c398d398de35dd8189aa92cbda",
-        "908756770f742b157e0057156d6d8a7611bb3f66c044849deb11877801130c6d",
-        "dc387599bed2a804f5c9d43a37d96d89e4ec6b1ca181bcb8acc15f678eee4da6",
-        "445e90381291fdad138cdaa12a9b5cad697bd2162de4f3d6e04d379ff01920d0",
-        "8705abbdd11011b6c65cb1d385e766b5f4ba68bd27e6933fcbe24d513039bbcc",
-        "323a39536cd5e8040a61e0423cd9c21e8eec9c870b236bd459746fe03b7c57f7",
-        "3da1c873365b514e12e74cb194edd43cff10a6f52376634ef95412286cc55c7d",
-        "9acf7705d8bc4fb0202132f03a0c0dd8a1e69901cac1385d0fa3d9225ec986bb",
-        "459821e46601bf183a2f7855531a89782bcd52940f1082ce49bc2ee8de519b97",
-        "218afb6c5fc8b17cacd042346d73c00f40e63bcd72ab0554c6f790739dcec536",
-        "d832a95623db36df003d4375e1e679a9f09fe72349c0a7e8ba10bab7c6c7ce67",
-        "4de58a693e7a8913c5b6e16520434ac3b603faeb87f82965de85fc417274f899",
-        "288f00c5e3228fb433e7ea20f5b8473fc82720b2c315cd60ff7c2a0d57b778f9",
-        "5f17e292c7c4a34992dff846eb3accbc0a525b0f881b48c08b8001c6f109ef30",
-        "f93618b2832d8048cdb8d109d209ffad4611ee61c6ab6297b7ba642557b1c53c",
-        "ea8ce3493b6aac38ba64917e2b5ae5a3bcc57d916f68704459bc4d53e75f8079",
-        "373ef411a36d771a971caed1e2591613dacfff9e53a4fbc00ef00985582a3ae4",
-        "1a04b43dd091c8ddddddd47c0f42249665066723aa7cb21acdccd65dc9217f43",
-        "f818295a21158fcd5ac8765131f612f6820bd98c36e22dac9e98d8fe72a593e5",
-        "2f952de5113ccd7a8bc8cc74948c8e6d15e454fa32ae50b867cfb05160312f9c",
-        "bc9721b8e4fc69bfc54a1f28fcf182d00d6dabe38f8650963fd0a2e6097c9290",
-        "8fa5565382cf3f72bb8ddf9a77bbbdf5b533a0b8f6c0b98ed8c9a4bc19fb2754",
-        "e9e5799a31457272dae96c78f41075f3ad12131d1f955440d45d46877b750344",
-        "649f9b7bff9770ab4f86f7f475f13b301b70c216381a9af0107104e6cef6d847",
-        "4e6deb7f3fd90f6ca5c62291b156549ab8b1c00fb7c7fa52c0deba92b89348eb",
-        "9f9f353e79bfa67f9adb750500613b1e44eebbaa467d9bfcc2e32b2e874e7d4c",
-        "eada0dbd24b6233e2f9454e7b92634e3f919fac7570e3ba1467961c551852726",
-        "8dfda42d25b91346d63b739b0c9abb5996a3a6f577a0ee89394baa25b84bfe52",
-        "08bf6f325206d39ad2a40d763775edeb99b90c14c472558f0636c1afb881b47c",
-        "5b42c8175b531b6b5e0b246c45137947f4d44ec65e130a36d35d03e1ae821329",
-        "2b022822db64d7d59d5e76ec1be518a5e8e6d802cf189b4f7482b43cb7129cf5",
-        "53a9b111cd3b16750348f44ac90caaf01211eed8a611cd89d426dbe0ef136cfb",
-        "5917afbf2832c33c7a196c671e6296d98adca6aa719c38f905ef8e21ef164b57",
-        "a1f7390850ec3ad6321d209391a2c751a5ba068417c6f0eb3b76dbd00aa061c0",
-        "46001dcf32065079e20138c204790289836c22777e8e8b64404163aaaa9aaa29",
-        "27ba50b3664ea58dd5a24bac1bc26d20cf81956186a76c2ce3da5cdb734a091b",
-        "a9cabe25a6717288813d6cf489cf5cd83fafbc59f443fe020065931f4f330fd5",
-        "e7515b01e7f7ebc7aaeec5422060806f68e6e14dab9e0113bb0a40a0ddd72f1c",
-        "1a729c51bbb5cfad74e8cc4ad158e713a02324d2d4420a45d77e0a77fd1cebdf",
-        "b8d0f8e70f30c9c62e8113af5b2620e4ed4a6f65bd5a9a4547d1395557552328",
-        "754ab164fe079fbefd1a8553b0b7c772fcc932f26f84fe4cb67cc01aceb5142e",
-        "d2e2aea121b5307e16a8973098adc0602bd10131cf6b5483945fb2a7b923e56a",
-        "17569782d7b4219913942bd721e2748c0485e55c8daf3e887270ebf26ca741cb",
-        "e81aa3688011d0f47e270f6525fe725e164a60da25baf2f34ef0ec3549ce412a",
-        "34077fbff02d79b9a1af41e5507b29130abe5c919afb1cd9b8a64779facf6fd9",
-        "485e3030445c114ef4b2511ad368d784adfb7f4ab2856600dd0de61b8987fb9a",
-        "50e583d9b96392c8c5bf06b3488c5b251c771b5cf1d015a610a45b98460d7678",
-        "f433bb0951916bb939dfa71dfb4a8d30a36f8536e5ced332579f9e35d269d49c",
-        "f31116b84c4e4e37cd1694ad132cbdf8908c7229c4a1e54e2c1a2c8f20bc27d9",
-        "2aa9c949c38fdd619fda2d0ef75fad85419d24b08879ce2f133eafb0d424988c",
-        "25e3396833fa80c55d5ffa30d5a348c3352c8a059fb32742659ea0b2bd1f108d",
-        "e903ecbd715f8a89d12bc887ccfda8bc891bbcf2308c5f5e8ab265195027b979",
-        "5e161a8edd2972f850bad4164528c5c4bf923bcda7b59759fb9b904d9c15fb0b",
-        "6ee20aa71cce2b7fcda5dfd1f5e6724095d1451d588007192ddc559501148c1b",
-        "3a9616290a17d550dfd77d698009372d9b1aa44518720f273837cbef1684ddee",
-        "19a8a380b55c1f577a7606fe12d0974ee6a466a374ce50fb501e37444c9c57c1",
-        "032bcb2a972e9986a6d4cf5f9770d6163c0303af671fc0e68492c973896b8985",
-        "164439bb9b847601b1ba801fe4557083cb44a1edc213375e773a39e3e2d81ead",
-        "71838f115323873f98b93d9fee48a67de1df3a25026acb020f609d37e86b8686",
-        "87540fb07a665953c67d139aad895759021e8e9517ee0307159b5689106f318a",
-        "5b61fe9e53921a1e9eb1a67d642212d12b145f2b839d15f9a518570fbd158ce4",
-        "3b0ad1d7d6f0924bc870ab199049ff1c0c9ec31a270cf24f3e903302069a0ae3",
-        "3365b3988e7b9ef933e1884b5f82761bf73fad7a7f321e81860a1b70d9a3beaa",
-        "fa63bd13dae81351d9b5d2b38a05a057b515a7742e1274f8cd9513c4039847db",
-        "24cdaed9c8d280d3554d2fad5a62b3510c71b93030ef24cb2a5fa19c29579144",
-        "f9a21221ea285bcb3b979b7cb19e73381492f41858098e68eba3c054a6c77ec0",
-        "e52e4a17c6cf187f070604a393de4018eea75f49cdf61119f67a45c572b3190f",
-        "c73cb79da458204f449d4100c0fd8a4453c9f741d3bb05a8a71fc7ef96957049",
-        "226a899bdb27365c686b86a6aac0404d6dacd6e11232729195ce1e6a70728dc9",
-        "eb0b318d96a4a7d7000000000000000000000000000000050e141a21281430dc",
-        "8e068e26ce4e1c3a04700ee926a8d19bf0564a479b805339e6c062246e28a9cd",
-        "f5125cfb6082f46f79012c92a75244d35f56d77632798a5c5566298005",
+        "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e",
+        "a61826f0ae7c105cb2fc3f603ed40cde7415be4d4f4dcae47ec0198853c5c687",
+        "f8e894d2a5cfc222913addbb4241ccb934eca2b76c3971e7c14f859073088557",
+        "cde4585543e03e16555d2f0566cbe8f68cbabbf56dd38bf48e4af1ed04fbd518",
+        "5fd4ba1f30568df6448befc19966c48172f18bfe570f315d8ce3402958c3f446",
+        "836242009f1c6caf3194aac2d832096d9476419a3cc5203c6f98f36ffd291233",
+        "ba7064089bda42090b9992dae41b22b85da1707e852c6a3add19d13e2b0154be",
+        "e7a51daa579435b5b9b298a75be281b219695f4bc111161243c71846fc3be63f",
+        "cc98dec364d4485c22d74651b0f093bf68a0a58b780fc9807f570649f3ad7633",
+        "9be23097be7cc431d9da522ec814ec52aa28244b1dd10e0a13869f207790774c",
+        "e2427139fcc2ef5fa9d7c0c9b595a21d68d875b236cf58a9ae245af5b8cf712a",
+        "7a673ff87f6f66e16ba34b86218097fff2bb7eb1407626edfddd1c27257e6f8b",
+        "f3aacfc4b909d741297b14f9aca5e538d0e9d40789bf485bf335f161a8166324",
+        "2631c40a50c8519c002ff2143789e3e473dca64ebe0d1540ad4536f4fbd1583c",
+        "28a9b8c71d40b4b280ca36888770b1c0f4547c3485576ea24fb8ab8eaff38265",
+        "67dd6820282d920d622c4169f0e48ea64cb0c3905807faeff2b62fb55ad46c2d",
+        "217c6259b5fc4b00baa40897a823d7f9b2c950361872beb5dec03b33ef42096d",
+        "8dbd708e06e7db20a31b475f2d5091c4be6ef093a9ac5314d0570276accb301a",
+        "4a64777a06904552b66ea782fc6539db95dbceaadadf12be0d643831432e7fb8",
+        "dd6a37de2d3fc5a61a284d7130f46be9f23dc468349e334cc35ef6b5054f0702",
+        "980c70fa3bd4436e79748600751265aa245e2853702d2dc6438e6a71f1cb5519",
+        "c7c6e513f5b7c676596610b20970b75068474905c9feba9fb441a7da3cda16b3",
+        "53113c95026b54bdee1aad0103fecf025456fa5bbace03d2f863b77ba8de95e8",
+        "224705719d769d2ad9c35abff53ce3abfbfbd4b780066e641de5fb1f7816958a",
+        "9f48abd28b06331ad846b1f75eb86fcdf6bf98b61edd27a1599cfc4ae55ecde0",
+        "35e5aafee2a47807f247df463c29025e57788e6f22e8036e849c8bffb64fea3c",
+        "e239a31934b6f97eca47b3f1211f4daab8b53dcd0cd4e3f56524a87cc5574ac4",
+        "4f5ac67c4ecd73fe861dc2742a3a4e320dd8e69c185276e458762b0ddf786b1b",
+        "a5b91eb7b26bfa56e8b933549993670b7a1faeb9d200813e6a3ebbc9bd657145",
+        "b7956a1cd657cf8c3bce55674530660f105267577fc619a16fef44f238416001",
+        "44c00844e4c5ea2a477d2b4b4a4dc2e2f59a8e601d80905795fe976216775ac3",
+        "19d31b62c2e12181be0378714a36119b300131df82ce646e9a97305c15246a92",
+        "0d294e600055fb90a6a7cb35195b6d5f9744469a30b55b208658b0582960022c",
+        "c2488a259938f0d4c26386937e9617b7aed59b7b9aa51dbd0b1e4151fbd41240",
+        "ceabd5bd4cae459ab539603373d29b37efefae3cb53e40abff7c1e8fc36832ce",
+        "276abd77dc6814cb6231dd3b4b2c70de4ca5f5326e9e52ce109e3123bd1f6fb2",
+        "a3143abef37fa507bbf8360f2397f5d50c72344fcc104f9bae6580756b9d9465",
+        "a63eea5334bffb904573df3f6e060264058c9edaca745bfd29fa4ab3eee900eb",
+        "86d1e243c02f76ccf52f554eacaa372b506bb4a09053ed174dd4fbb8347a6db7",
+        "18f0cbef7a89d96d12399a75b8055a1db29d9cca68fb64cd5ccef8ecc37f3329",
+        "ec34c25cbaac57cdbc5144268021bb87cac7ab86f113c4a467bd054be4e0c24f",
+        "e94ffe321359eac4eda5acb2d60c0c3c74e4f66c5a59b4598159b7189c1c061a",
+        "6f662743f12c88ab8b42adae1c43a7c9185ef215dc242f6ca41fc54d0486594d",
+        "2420b20bfd9df25ab83cd742ebf2caa36f02e244be102361b6d91cc22fc57b85",
+        "1c0b797a3ff368aeead15afbb557a155349e24a45ad155c9ed1578a20c9a8fbb",
+        "5c0c12481147df53cc811f60da08408a4ab06e148544b49a71f37f588198535e",
+        "abb42c1b79c2278bee3da2aaf4fa50941b957e9e2d7fe7b7dd93ce97f0be27ac",
+        "aca5d63d69824b71376ee05f73696b2f0bb0dbc4f2045593ceac5ddf73d87eed",
+        "0fa15328aead47d101cd385f030c20ae60434bdf47a13b996304642e526122fb",
+        "37a6abc7e07bef2d5e56313c56df21b1e8fd7feb7ebcdb3ec7bd346930e7f683",
+        "25c62381f93b8dde30760b0cb28e5ab355162b842c478fbd957c87499fdd3354",
+        "e720f54b49bda5bb9c2e4e8210e0d51a5c1de93e792256b036102ad9c34dd124",
+        "e526b67dbc14604567c284e81b1ae2257e6e760a46fffb996cb1477ca927ba5f",
+        "921d85875c4e3c8756440e5f7a13d24bc5c60d0ab401d090810d0bde57fa3839",
+        "f51948826e23f13cd48b86638744a52f65c9e7cb63507a307717ac1eb974f954",
+        "1873e4402fd016dfae23c10891c131c39454862c5de0a28185651c40ec4fff40",
+        "062c72322c768c8fa50a8d766cdb2b51de9f9447c6cb118e7e397236c830a4ae",
+        "c04c8eb06a01bc839dfb2f8758b33070eab65d4af5569b1acb88d4f9e4e107de",
+        "90813555712470dc2daa8c598d43baf1d00a9f60822efa3937c42c766f02872b",
+        "28933714bc1fffcb6c340e31ffd854f7267bc84ca057751928aae9651cf8f664",
+        "6b7dd23cf6acff57d907f5be8f76ec5f5fcb8751c8235c6c56a96155d839124e",
+        "34f4c44ed050bc5d5ce1d1e88d7fbc61f86f47e955dbeea21fefeeb07916caa8",
+        "1837104970452c773914c488ed06bb014e7ecc1e68a0f2cbed6d8e7f7c57e13f",
+        "6a01f837733176d2b5b75a7693fd7796c29dd26b3fef1d5c139571b9d0ce1e3a",
+        "82a0eea8de94c55c5a384dbf18cb2b3e019b90eb42323d9c7c3ff9ba538ff3d7",
+        "04aa2be771e3439e00eed690680922998e9cba17e5fece2ca6f7311d6dc6cc26",
+        "586e772e25a24972fe36cb104a0936c4249b2f76bdc37df47eac39ab7c4081f3",
+        "4768292f3db3d30275cfad1beabbdd419b24d7a153105ada8959c58175b1ff68",
+        "42633d513ee8900eff1681a311d7ad99e7e544e205919ef8c6f0386aa24375bf",
+        "1ca811862fccec5344227e21b420d2541aa50d51d53e86f995efe11d354c732b",
+        "850bea356f5a1751364fd3763cdd17e7528fd64d227714c0917f51b3d0e9333a",
+        "0303b3fba5169cb8e41674ab0cc38d899a04b65b5a2567b71feab1fd328fb77d",
+        "30c72487624b552fb130f2943b136b27dc3c802837eb5d6a655930b9ed6d7a00",
+        "9274442930a14844dc7d94ce8761c165c0af6d1d63c96b082cd60a5e7013a973",
+        "231e976dd56503c256998e6c39752900398a8102f33a6dfb34339e4cc9e0cb7d",
+        "fa0eb00b8028b7317fdd6c83c89627a60fcb54d106bc96d8279c1270dbbc59aa",
+        "296919d9fa68e9ac6190593ba1039aa512dce3e3224af95943ab64db41fe1821",
+        "0fbf262381f31f218b2caa940b6a181d7ec0773d31b565ba7e25ef4caa4c60a4",
+        "c41c7c05fb95c129979fdffc3ace453ac0dcff980a1de725e2e51c381324c08f",
+        "6e6eac66591535d607c18dbe907b1af048cc3792b15539f4d10140d360c07d75",
+        "5c59fac8f1c942198adb41c674cd5181b5d907919846080927df317769c23494",
+        "af0dbcd464bea71720851e580105b392e84f10960da0a030b4588923f9b5285d",
+        "bcbaa5e5283b434010f787a02ea9afea96d39bafbba65aab8ea7f55cb79a9c41",
+        "71053510d274127db9dcf5031782deb0ee1d07b1e50327ea013918790205c549",
+        "31f229b14b56fbf80c8a806be1aaf9dbbee600781d48fc2181997ddfb9cebc74",
+        "b87e407b41f62675cf913a0fd036a2e294b49e06b608eb152adb7b5015b14a99",
+        "db0cbf40d3d822df5773cd3a727d118a7e2e413ed57e4fe636f8d7b5037e1f9f",
+        "8b346bd61a3a2abca3134d69e392a07272ef0bbc357c43a28310edf6aeb05c85",
+        "697a11a1264fed1efafad03059be0539eda5bc9dd1623ace5eb991b28545c48f",
+        "474ae9dc9f83cfc4bdead41094d829d9c9175f2e43ff5ef71ac6ea1f28de2714",
+        "fda08d1a238b09002c34f4e3561caf1efd652adfa33dd9fc4dcf93c1e77368f5",
+        "0e1804384685595dcd144006687d5bf6783e746f3808a4bafddfe33be2987f7c",
+        "8c4ecf0f37cdbf09bda2556c953fc66ac60c0bc3a3e779affd1c391fcc35be96",
+        "7c66490a504f3ce352998253e56c02c8ce9982a286dbbbe57e4b3838372fbcef",
+        "0ffbf0bf32de3495ba520bbc523c255aeac1d0f7777147f6d009323153343ca9",
+        "d6d115c9c657458901468504a053c8cd33009c8d1eb40a3bf9b465bff9c178cc",
+        "a5322aa690786a928f790949bc6b029b255fc33286bfef47a8f7e955a3e38094",
+        "68f8ea79a808b5a168663e78197cc4ff27156ccf3620750a60931f0d8b5b1167",
+        "25ee3011032fb36e476b86a0bb51b9251d6dcef873f2890168d57785349841cd",
+        "9d5fdaa94152f91996ffe0a479aa8ade64a3ec8843f3f7ee3f5070bc1115968c",
+        "ac810a0704f83acbf59c3fb10a42f91dc5bc3f562d46b912657bd8fa1e12a016",
+        "8a41d9a85d9369edf0af6aaaf04f6d141f5b76f8f983eb4cdddce7979b6df5af",
+        "6df8ae81083e4b1940b2d3f2ceee7230070a494d5e647378b4c81cb5ee33386d",
+        "79898be91f3d5591caf4fc1b222b4963930646618ca600000000000000000000",
+        "000000000000000a0d141b2126cd4f1852068d5fd3ffc57f03a743d675d4a2b4",
+        "624e1717c1c8f8a4b83788cbb73189f39e3d8120400230a0759aac9bc919cc7d",
+        "87980bd212080d94ef63128f00",
     );
 
     #[test]
@@ -3306,17 +3580,21 @@ mod people {
         entries.push(invite.clone());
         entries.push(fleet.own(&fleet.bob, 2, &person_name(MUM, "Mum")));
         let before = fleet.read(entries.clone());
-        // Verified from Bob, who pins her.
-        entries.push(fleet.own(&fleet.bob, 3, &pin(&fleet, MUM, &keys, VERIFIED_AT)));
+        // Verified from Bob, who names her under the id her keys give and
+        // pins her.
+        let mum = id_of(&keys);
+        entries.push(fleet.own(&fleet.bob, 3, &person_name(mum, "Mum")));
+        entries.push(fleet.own(&fleet.bob, 4, &pin(&fleet, &fleet.bob, &keys, VERIFIED_AT)));
         let read = fleet.read(entries);
-        let Some(PersonState::Connected(pinned)) = state(&read, &MUM) else {
+        assert_eq!(read.view.people.people.len(), 1);
+        let Some(PersonState::Connected(pinned)) = state(&read, &mum) else {
             panic!("connected");
         };
         assert_eq!(*pinned.keys(), keys);
         assert_eq!(
             read.view
                 .people
-                .person(&MUM)
+                .person(&mum)
                 .and_then(|p| p.name.clone())
                 .as_deref(),
             Some("Mum")
@@ -3346,7 +3624,7 @@ mod people {
                 .invites_to_retire(&fleet.bob.enrolment.device_id()),
             [] as [[u8; INVITE_ID_BYTES]; 0]
         );
-        // The invite is no longer kept; the pin and the name are.
+        // The invite and its name are no longer kept; the pin and hers are.
         assert!(!read.kept.contains(&invite));
         assert_eq!(read.kept.len(), before.kept.len());
         // Read back from what was kept alone, Mum is the same; the spent
@@ -3358,7 +3636,7 @@ mod people {
     }
 
     #[test]
-    fn a_retired_person_is_gone_and_leaves_the_retirement_and_the_name() {
+    fn a_retired_person_is_gone_and_leaves_the_retirement() {
         let fleet = Fleet::new();
         let mut entries = fleet.enrolled();
         let enrolled_kept = fleet.read(entries.clone()).kept.len();
@@ -3371,8 +3649,8 @@ mod people {
         assert_eq!(read.view.people.spent_invites.len(), 1);
         assert_eq!(
             read.kept.len(),
-            enrolled_kept + 2,
-            "the invite is moot; the retirement and the name are kept"
+            enrolled_kept + 1,
+            "the invite and its name are moot; the retirement is kept"
         );
         // Final: Alice writing the invite again doesn't bring Mum back.
         entries.push(fleet.own(
@@ -3385,53 +3663,33 @@ mod people {
         assert_eq!(read.view.people.people, []);
     }
 
-    #[test]
-    fn a_pin_after_a_retirement_keeps_the_name_kept_before_it() {
-        let fleet = Fleet::new();
-        let mut entries = fleet.enrolled();
-        entries.push(fleet.own(&fleet.bob, 2, &person_name(MUM, "Mum")));
-        entries.push(fleet.own(&fleet.bob, 3, &retired(&fleet, MUM)));
-        // A reader sees the cancel first, and keeps what still counts.
-        let first = fleet.read(entries);
-        assert_eq!(first.view.people.people, []);
-        // Then the pin from a verification racing the cancel arrives.
-        let pinned = fleet.own(
-            &fleet.alice,
-            2,
-            &pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
-        );
-        let read = fleet.read(first.kept.into_iter().chain([pinned]));
-        let [mum] = read.view.people.people.as_slice() else {
-            panic!("Mum is connected: {:?}", read.view.people.people);
-        };
-        assert_eq!(mum.name.as_deref(), Some("Mum"));
-        assert!(matches!(mum.state, PersonState::Connected(_)));
-    }
-
+    /// A verification that completed is a fact on both sides, so an invite
+    /// cancelled while it ran, or a Person retired by mistake, doesn't undo
+    /// it.
     #[test]
     fn a_pin_outranks_a_retirement_whichever_came_first() {
         for retire_first in [true, false] {
             let fleet = Fleet::new();
+            let keys = their_keys();
+            let mum = id_of(&keys);
             let mut entries = fleet.enrolled();
             let (retire_at, pin_at) = if retire_first { (2, 3) } else { (3, 2) };
-            entries.push(fleet.own(&fleet.bob, retire_at, &retired(&fleet, MUM)));
+            for (device, id) in [(&fleet.bob, MUM), (&fleet.alice, mum)] {
+                entries.push(fleet.own(device, retire_at, &retired(&fleet, id)));
+            }
             entries.push(fleet.own(
                 &fleet.alice,
                 pin_at,
-                &pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
+                &pin(&fleet, &fleet.alice, &keys, VERIFIED_AT),
             ));
-            entries.push(fleet.own(&fleet.alice, 4, &person_name(MUM, "Mum")));
+            entries.push(fleet.own(&fleet.alice, 4, &person_name(mum, "Mum")));
             let read = fleet.read(entries);
-            assert!(matches!(
-                state(&read, &MUM),
-                Some(PersonState::Connected(_))
-            ));
+            let [person] = read.view.people.people.as_slice() else {
+                panic!("Mum is connected: {:?}", read.view.people.people);
+            };
+            assert!(matches!(person.state, PersonState::Connected(_)));
             assert_eq!(
-                read.view
-                    .people
-                    .person(&MUM)
-                    .and_then(|p| p.name.clone())
-                    .as_deref(),
+                person.name.as_deref(),
                 Some("Mum"),
                 "a retirement doesn't take a connected Person's name"
             );
@@ -3445,23 +3703,28 @@ mod people {
     fn a_removal_outranks_every_pin_and_leaves_only_itself() {
         let fleet = Fleet::new();
         let keys = their_keys();
+        let mum = id_of(&keys);
         let mut entries = fleet.enrolled();
         entries.push(fleet.own(&fleet.alice, 2, &issued(&fleet, &fleet.alice, MUM)));
-        entries.push(fleet.own(&fleet.alice, 3, &pin(&fleet, MUM, &keys, VERIFIED_AT)));
-        entries.push(fleet.own(&fleet.alice, 4, &person_name(MUM, "Mum")));
-        let link = friendship_link(&fleet.account, MUM, 0, b"ticket");
+        entries.push(fleet.own(
+            &fleet.alice,
+            3,
+            &pin(&fleet, &fleet.alice, &keys, VERIFIED_AT),
+        ));
+        entries.push(fleet.own(&fleet.alice, 4, &person_name(mum, "Mum")));
+        let link = friendship_link(&fleet.account, &fleet.alice, mum, 0, b"ticket");
         entries.push(fleet.own(&fleet.alice, 5, &link));
         let before = fleet.read(entries.clone());
         assert!(matches!(
-            state(&before, &MUM),
+            state(&before, &mum),
             Some(PersonState::Connected(_))
         ));
 
-        let removal = fleet.own(&fleet.bob, 2, &removed(&fleet, MUM));
+        let removal = fleet.own(&fleet.bob, 2, &removed(&fleet, mum));
         entries.push(removal.clone());
         let read = fleet.read(entries.clone());
         assert_eq!(reasons(&read), []);
-        assert_eq!(state(&read, &MUM), None);
+        assert_eq!(state(&read, &mum), None);
         assert_eq!(read.view.people.people, []);
         assert_eq!(
             read.view
@@ -3471,11 +3734,11 @@ mod people {
         );
         let kept_of_mum = |read: &FleetRead| {
             let slots = [
-                pin(&fleet, MUM, &keys, VERIFIED_AT),
-                person_name(MUM, "Mum"),
+                pin(&fleet, &fleet.alice, &keys, VERIFIED_AT),
+                person_name(mum, "Mum"),
                 link.clone(),
                 issued(&fleet, &fleet.alice, MUM),
-                removed(&fleet, MUM),
+                removed(&fleet, mum),
             ];
             slots
                 .iter()
@@ -3487,9 +3750,9 @@ mod people {
         assert_eq!(kept_of_mum(&read), [false, false, false, false, true]);
 
         // A device that hadn't seen it verifies her again, later.
-        let late = fleet.own(&fleet.alice, 9, &pin(&fleet, MUM, &keys, u64::MAX));
+        let late = fleet.own(&fleet.alice, 9, &pin(&fleet, &fleet.alice, &keys, u64::MAX));
         let again = fleet.read(read.kept.into_iter().chain([late]));
-        assert_eq!(state(&again, &MUM), None);
+        assert_eq!(state(&again, &mum), None);
         assert_eq!(
             again
                 .view
@@ -3500,7 +3763,7 @@ mod people {
             0,
             "a device that moves the fleet document carries no pin of hers"
         );
-        assert!(again.view.account_records.contains(&removed(&fleet, MUM)));
+        assert!(again.view.account_records.contains(&removed(&fleet, mum)));
     }
 
     #[test]
@@ -3535,71 +3798,290 @@ mod people {
     fn the_highest_epochs_link_counts_once_the_person_is_pinned() {
         for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
             let fleet = Fleet::new();
-            let [first, second] =
-                [0, 1].map(|epoch| friendship_link(&fleet.account, MUM, epoch, b"ticket"));
+            let keys = their_keys();
+            let mum = id_of(&keys);
+            let link =
+                |device, epoch| friendship_link(&fleet.account, device, mum, epoch, b"ticket");
+            let (first, second) = (link(&fleet.bob, 0), link(&fleet.alice, 1));
             let mut entries = fleet.enrolled();
             // The older link is written later, by a device that hadn't seen
             // the newer.
+            let older = fleet.own(&fleet.bob, 9, &first);
             entries.push(fleet.own(&fleet.alice, 2, &second));
-            entries.push(fleet.own(&fleet.bob, 9, &first));
+            entries.push(older.clone());
             let read = fleet.read(entries.clone());
             assert_eq!(read.view.people.people, [], "a link alone is no Person");
 
             let pinned = fleet.own(
                 &fleet.alice,
                 3,
-                &pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
+                &pin(&fleet, &fleet.alice, &keys, VERIFIED_AT),
             );
             let read = fleet.read(read.kept.into_iter().chain([pinned]));
-            let mum = read.view.people.person(&MUM).expect("pinned");
+            let person = read.view.people.person(&mum).expect("pinned");
             assert_eq!(
-                mum.friendship.clone().map(FleetRecord::FriendshipLink),
+                person.friendship.clone().map(FleetRecord::FriendshipLink),
                 Some(second.clone())
             );
-            let again = fleet.read(
-                read.kept
-                    .iter()
-                    .cloned()
-                    .chain([fleet.own(&fleet.bob, 9, &first)]),
-            );
+            let again = fleet.read(read.kept.iter().cloned().chain([older]));
             assert_eq!(again.view.people, read.view.people);
             assert_eq!(again.kept, read.kept);
-            let carried: Vec<_> = again
-                .view
-                .account_records
-                .iter()
-                .filter(|record| record.kind() == FleetKind::FriendshipLink)
-                .collect();
-            assert_eq!(carried, [&second], "a new fleet document carries it");
+            for link in [&first, &second] {
+                assert!(
+                    again.view.account_records.contains(link),
+                    "a new fleet document carries each device's"
+                );
+            }
         }
     }
 
+    /// Each device's pin is kept, and the latest is shown.
     #[test]
-    fn of_two_pins_the_later_counts_and_a_reader_never_goes_back() {
+    fn a_reader_keeps_each_devices_latest_pin() {
         for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
             let fleet = Fleet::new();
-            let (old, new) = (their_keys(), their_keys());
+            let keys = their_keys();
+            let mum = id_of(&keys);
             let mut entries = fleet.enrolled();
-            let first = fleet.own(&fleet.alice, 2, &pin(&fleet, MUM, &old, VERIFIED_AT));
+            let first = fleet.own(
+                &fleet.alice,
+                2,
+                &pin(&fleet, &fleet.alice, &keys, VERIFIED_AT),
+            );
             entries.push(first.clone());
-            entries.push(fleet.own(&fleet.bob, 2, &pin(&fleet, MUM, &new, VERIFIED_AT + 1)));
+            for (device, at) in [(&fleet.alice, 1), (&fleet.bob, 2)] {
+                let pinned = pin(&fleet, device, &keys, VERIFIED_AT + at);
+                entries.push(fleet.own(device, 3, &pinned));
+            }
             let read = fleet.read(entries.clone());
-            let Some(PersonState::Connected(pinned)) = state(&read, &MUM) else {
-                panic!("connected");
+            let latest = |read: &FleetRead| match state(read, &mum) {
+                Some(PersonState::Connected(pinned)) => {
+                    (pinned.verified_by(), pinned.verified_at())
+                }
+                other => panic!("connected: {other:?}"),
             };
-            assert_eq!(*pinned.keys(), new);
+            let bobs = (fleet.bob.enrolment.device_id(), VERIFIED_AT + 2);
+            assert_eq!(latest(&read), bobs);
             assert_eq!(
                 read.kept.len(),
-                fleet.read(fleet.enrolled()).kept.len() + 1,
-                "one pin per Person is kept"
+                fleet.read(fleet.enrolled()).kept.len() + 2,
+                "one pin per device is kept"
             );
-            // The newer pin's entry is gone from the document; the older is
-            // put back. The reader keeps the newer.
-            let read = fleet.read(read.kept.into_iter().chain([first]));
-            let Some(PersonState::Connected(pinned)) = state(&read, &MUM) else {
-                panic!("connected");
+            // The newer pins' entries are gone from the document; the oldest
+            // is put back. The reader keeps the newer.
+            let again = fleet.read(read.kept.iter().cloned().chain([first]));
+            assert_eq!(latest(&again), bobs);
+            assert_eq!(again.kept, read.kept);
+        }
+    }
+
+    /// Two devices that verified one friend before either read the other's pin
+    /// made two People of them. Either is verified again as who they are, and
+    /// once one is removed, that one's salt isn't used again.
+    #[test]
+    fn a_verification_again_takes_the_salt_of_the_person_meant() {
+        let fleet = Fleet::new();
+        let keys = their_keys();
+        let salts: [PersonSalt; 2] = [SALT, [0xa5; PERSON_SALT_BYTES]];
+        let ids = salts.map(|salt| person_id_of(&salt, &keys));
+        let mut entries = fleet.enrolled();
+        for (device, salt) in [&fleet.alice, &fleet.bob].into_iter().zip(salts) {
+            let verified = Verified {
+                salt,
+                ..verified(&keys, VERIFIED_AT)
             };
-            assert_eq!(*pinned.keys(), new);
+            let pinned = PersonPin::sign(&fleet.account, device.keys.sync_keys(), verified);
+            let pinned = FleetRecord::PersonPin(pinned.expect("usable keys"));
+            entries.push(fleet.own(device, 3, &pinned));
+        }
+        let people = fleet.read(entries.clone()).view.people;
+        for (id, salt) in ids.iter().zip(&salts) {
+            assert_eq!(people.salt_for(&keys, Some(id)), Ok(Some(salt)));
+            assert_eq!(people.salt_for(&their_keys(), Some(id)), Err(NotThatPerson));
+        }
+        for (sequence, id) in (4..).zip(ids) {
+            entries.push(fleet.own(&fleet.alice, sequence, &removed(&fleet, id)));
+        }
+        let people = fleet.read(entries).view.people;
+        assert_eq!(people.salt_for(&keys, None), Ok(None));
+        assert_eq!(people.salt_for(&keys, Some(&ids[0])), Err(NotThatPerson));
+    }
+
+    /// A Person's pin and a friendship's link count while the device that
+    /// made them is in the account, whoever wrote the entry: once it is
+    /// removed, another device's do, and with none the Person is to be
+    /// verified again, with no friendship to follow.
+    #[test]
+    fn a_pin_and_a_link_count_while_their_device_is_in_the_account() {
+        let fleet = Fleet::new();
+        let keys = their_keys();
+        let mum = id_of(&keys);
+        let (alice, bob) = (&fleet.alice, &fleet.bob);
+        let link = |device| friendship_link(&fleet.account, device, mum, 0, b"ticket");
+        let (alices_link, bobs_link) = (link(alice), link(bob));
+        let alices = pin(&fleet, alice, &keys, VERIFIED_AT + 1);
+        let bobs = pin(&fleet, bob, &keys, VERIFIED_AT);
+        let mut entries = fleet.enrolled();
+        // Bob copied what Alice made, as a removal does.
+        for (sequence, record) in (2..).zip([&alices, &alices_link]) {
+            entries.push(fleet.own(bob, sequence, record));
+        }
+        let read = fleet.read(entries.clone());
+        let person = read.view.people.person(&mum).expect("pinned");
+        assert!(matches!(person.state, PersonState::Connected(_)));
+        assert!(person.friendship.is_some());
+
+        let tombstone = FleetRecord::Tombstone(Tombstone::sign(
+            &fleet.account,
+            &alice.enrolment.device_id(),
+        ));
+        entries.push(fleet.own(bob, 9, &tombstone));
+        let read = fleet.read(entries.clone());
+        let person = read.view.people.person(&mum).expect("pinned");
+        let PersonState::VerifyAgain(pinned) = &person.state else {
+            panic!("to verify again: {:?}", person.state);
+        };
+        assert_eq!(FleetRecord::PersonPin((**pinned).clone()), alices);
+        assert_eq!((&person.friendship, &person.left_link), (&None, &None));
+        assert_eq!(
+            read.view.people.salt_for(&keys, Some(&mum)),
+            Ok(Some(&SALT))
+        );
+        // Read back from what was kept alone, she is the same.
+        assert_eq!(fleet.read(read.kept).view.people, read.view.people);
+
+        // Bob verifies her: the same Person, whose friendship he can link.
+        entries.push(fleet.own(bob, 10, &bobs));
+        let read = fleet.read(entries.clone());
+        let person = read.view.people.person(&mum).expect("pinned");
+        assert!(matches!(&person.state, PersonState::Connected(pinned)
+            if FleetRecord::PersonPin((**pinned).clone()) == bobs));
+        assert_eq!(person.friendship, None);
+        assert_eq!(
+            person.left_link.clone().map(FleetRecord::FriendshipLink),
+            Some(alices_link.clone())
+        );
+
+        // Nothing of Alice's is left once Bob's counts.
+        entries.push(fleet.own(bob, 11, &bobs_link));
+        let read = fleet.read(entries);
+        let person = read.view.people.person(&mum).expect("pinned");
+        assert_eq!(
+            person.friendship.clone().map(FleetRecord::FriendshipLink),
+            Some(bobs_link)
+        );
+        assert_eq!(person.left_link, None);
+        for record in [&alices, &alices_link] {
+            assert!(!read.view.account_records.contains(record));
+        }
+    }
+
+    /// The account's signature alone doesn't make a pin or a link the word
+    /// of the device it names, nor does that device's for another account.
+    #[test]
+    fn a_pin_and_a_link_are_refused_unless_the_device_they_name_made_them() {
+        let fleet = Fleet::new();
+        let other = Fleet::new();
+        let (alice, bob) = (&fleet.alice, &fleet.bob);
+        let keys = their_keys();
+        let mum = id_of(&keys);
+        let identity = fleet.identity();
+        // The record's bytes with `from`'s part (`length` bytes ending where
+        // the account's signature starts) put in, signed by the account.
+        let forged = |record: &FleetRecord, from: &FleetRecord| {
+            let (bytes, from) = (
+                record.encode().expect("encodes"),
+                from.encode().expect("encodes"),
+            );
+            let end = bytes.len() - keys_pairing::keys::SIGNATURE_BYTES;
+            let start = end - keys_pairing::keys::SIGNATURE_BYTES;
+            let mut body = bytes[..end].to_vec();
+            body[start..].copy_from_slice(&from[start..end]);
+            let (statement, version) = match record.kind() {
+                FleetKind::PersonPin => (keys_pairing::SignedStatement::PersonPin, 5),
+                _ => (keys_pairing::SignedStatement::FriendshipLink, 2),
+            };
+            let signature = fleet
+                .account
+                .sign_statement(statement, &[&[version], &body]);
+            body.extend_from_slice(&signature);
+            FleetRecord::decode(record.kind(), &body, &identity).expect("the account signed it")
+        };
+        let place = |record: &FleetRecord| match record {
+            FleetRecord::FriendshipLink(link) => link.place().clone(),
+            _ => panic!("a link"),
+        };
+        let alices_link = friendship_link(&fleet.account, alice, mum, 0, b"ticket");
+        let relink = |account: &AccountKeys, device: &Device| {
+            let device = device.keys.sync_keys();
+            FleetRecord::FriendshipLink(
+                FriendshipLink::sign(account, device, &mum, place(&alices_link)).expect("signs"),
+            )
+        };
+        let alices = pin(&fleet, alice, &keys, VERIFIED_AT);
+        // Alice as another account's device.
+        let elsewhere = FleetRecord::PersonPin(
+            PersonPin::sign(
+                &other.account,
+                alice.keys.sync_keys(),
+                verified(&keys, VERIFIED_AT),
+            )
+            .expect("usable keys"),
+        );
+        for (record, from) in [
+            (&alices, pin(&fleet, bob, &keys, VERIFIED_AT)),
+            (&alices, pin(&fleet, alice, &keys, VERIFIED_AT + 1)),
+            (&alices, elsewhere),
+            (&alices_link, relink(&fleet.account, bob)),
+            (&alices_link, relink(&other.account, alice)),
+        ] {
+            assert_eq!(&forged(record, record).encode(), &record.encode());
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(bob, 2, &forged(record, &from)));
+            let read = fleet.read(entries);
+            assert_eq!(reasons(&read), [FleetRefused::NotItsMaker]);
+            assert_eq!(read.view.people.people, []);
+        }
+    }
+
+    /// A Person's id is their keys', so a pin with others is another Person's.
+    #[test]
+    fn other_keys_are_another_person() {
+        let fleet = Fleet::new();
+        let (keys, others) = (their_keys(), their_keys());
+        let mut entries = fleet.enrolled();
+        for (device, keys, at) in [(&fleet.alice, &keys, 0), (&fleet.bob, &others, 1)] {
+            let pinned = pin(&fleet, device, keys, VERIFIED_AT + at);
+            entries.push(fleet.own(device, 2, &pinned));
+        }
+        let read = fleet.read(entries);
+        for keys in [&keys, &others] {
+            assert!(
+                matches!(state(&read, &id_of(keys)), Some(PersonState::Connected(pinned))
+                    if pinned.keys() == keys)
+            );
+        }
+        // Someone removed is verified again as a new Person.
+        assert_ne!(
+            person_id_of(&[0x5b; PERSON_SALT_BYTES], &keys),
+            id_of(&keys)
+        );
+        // Every key counts towards the id.
+        for changed in [
+            AccountPublicKeys {
+                identity: others.identity,
+                ..keys.clone()
+            },
+            AccountPublicKeys {
+                recovery: others.recovery,
+                ..keys.clone()
+            },
+            AccountPublicKeys {
+                encryption: others.encryption.clone(),
+                ..keys.clone()
+            },
+        ] {
+            assert_ne!(id_of(&changed), id_of(&keys));
         }
     }
 
@@ -3607,7 +4089,7 @@ mod people {
     fn copies_of_a_pin_and_a_retirement_are_kept_once() {
         let fleet = Fleet::new();
         let records = [
-            pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
+            pin(&fleet, &fleet.alice, &their_keys(), VERIFIED_AT),
             retired(&fleet, TOMAS),
         ];
         let mut entries = fleet.enrolled();

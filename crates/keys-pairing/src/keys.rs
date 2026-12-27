@@ -264,6 +264,12 @@ pub enum DeviceStatement {
     /// so no enrolment can name a device's id with keys or ids the device
     /// didn't choose, whoever holds the account identity key.
     Enrolment,
+    /// The device ran a verification of a Person: the account it did so
+    /// for, by its recovery key, and the keys the verification gave.
+    PersonVerified,
+    /// The device took up a friendship: the account it did so for, by its
+    /// recovery key, the Person and the friendship's document and key.
+    FriendshipLinked,
 }
 
 impl DeviceStatement {
@@ -272,6 +278,8 @@ impl DeviceStatement {
             Self::VaultHead => b"keys device vault head",
             Self::FleetRecord => b"keys device fleet record",
             Self::Enrolment => b"keys device enrolment request",
+            Self::PersonVerified => b"keys device person verified",
+            Self::FriendshipLinked => b"keys device friendship linked",
         }
     }
 
@@ -889,6 +897,8 @@ mod tests {
             DeviceStatement::VaultHead.label(),
             DeviceStatement::FleetRecord.label(),
             DeviceStatement::Enrolment.label(),
+            DeviceStatement::PersonVerified.label(),
+            DeviceStatement::FriendshipLinked.label(),
             SignedStatement::PersonKeys.label(),
             SignedStatement::DeviceEnrolment.label(),
             SignedStatement::DeviceTombstone.label(),

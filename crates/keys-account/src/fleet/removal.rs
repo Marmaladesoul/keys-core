@@ -51,6 +51,7 @@ use keys_pairing::{AccountKeys, FleetKey};
 use super::carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 use super::intent::SwitchIntent;
 use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
+use super::people::{PersonId, PersonName, PersonRemoved};
 use super::read::{DeviceWord, FleetVault, FleetView, PersonState};
 use super::record::{
     DeviceId, FleetRecord, LeftDocument, MovedFrom, RecordError, Tombstone, VaultEpoch, VaultId,
@@ -436,11 +437,16 @@ pub fn plan_removal(
     old_doc.push(FleetRecord::FleetSuccessor(successor.clone()));
     old_doc.push(FleetRecord::Tombstone(tombstone.clone()));
 
+    // The end of an invite goes over only while another device could bring
+    // its own older word on it.
+    let another = |device: &DeviceId| remains(device) && *device != by.enrolment.device_id();
+
     // The new document: the successor that names it, the account's own
-    // records (all but older successors, the epochs being replaced, and
-    // what is of a device no longer here), the tombstone, which a device
+    // records (all but older successors, the epochs being replaced, what is
+    // of a device no longer here, and the ends of invites nothing could bring
+    // back), the tombstone, which a device
     // that follows copies into the old document if it isn't there yet, the
-    // re-keyed vaults, then what any device may set.
+    // removals of People, the re-keyed vaults, then what any device may set.
     let mut new_doc = vec![
         FleetRecord::FleetSuccessor(successor.clone()),
         FleetRecord::Tombstone(tombstone),
@@ -451,7 +457,8 @@ pub fn plan_removal(
             .filter(|record| match record {
                 FleetRecord::FleetSuccessor(_)
                 | FleetRecord::AccountReplacement(_)
-                | FleetRecord::Tombstone(_) => false,
+                | FleetRecord::Tombstone(_)
+                | FleetRecord::PersonRemoved(_) => false,
                 FleetRecord::Enrolment(enrolment) => {
                     let device = enrolment.device_id();
                     remains(&device) && !old.is_removed(&device)
@@ -460,10 +467,14 @@ pub fn plan_removal(
                     !replaced(&carried.vault_id()) && ahead_of_index(old, carried)
                 }
                 FleetRecord::VaultEpoch(epoch) => !replaced(&epoch.vault_id()),
+                FleetRecord::PersonRetired(end) => {
+                    old.people.may_come_back(&end.person_id(), another)
+                }
                 _ => true,
             })
             .cloned(),
     );
+    new_doc.extend(removals_kept(old, by.account, &remaining));
     for vault in rekeyed {
         new_doc.extend(rekey(
             old,
@@ -485,6 +496,7 @@ pub fn plan_removal(
         |vault_id| {
             !written_off.contains(vault_id) && old.vaults.iter().any(|v| v.vault_id == *vault_id)
         },
+        |person| old.people.person(person).is_some(),
     ));
     Ok(RemovalPlan {
         epoch,
@@ -503,23 +515,20 @@ pub fn plan_removal(
 /// for the device running the removal to write as its own word in the new
 /// document: the names of the devices that `remains`, the vaults' looks,
 /// whether each device that remains should sync each vault, the settings and
-/// the People's names.
+/// the names of the People who go over.
 pub(super) fn settable(
     old: &FleetView,
     remains: impl Fn(&DeviceId) -> bool,
     counts: impl Fn(&DeviceId) -> bool,
     carried_vault: impl Fn(&VaultId) -> bool,
+    carried_person: impl Fn(&PersonId) -> bool,
 ) -> Vec<FleetRecord> {
     let mut latest: BTreeMap<Vec<u8>, &DeviceWord> = BTreeMap::new();
     for word in old.any_device_words.iter().filter(|word| counts(&word.by)) {
         let goes_over = match &word.record {
             FleetRecord::DeviceName(name) => remains(&name.device_id),
             FleetRecord::VaultLook(look) => carried_vault(&look.vault_id),
-            FleetRecord::PersonName(name) => old
-                .people
-                .people
-                .iter()
-                .any(|person| person.person_id == name.person_id),
+            FleetRecord::PersonName(name) => carried_person(&name.person_id),
             _ => true,
         };
         if goes_over {
@@ -1034,6 +1043,25 @@ pub(super) fn carry_members(
     Ok(records)
 }
 
+/// The removals of People that go along to a new document of the devices
+/// `remaining`, signed by `account`: each while the word it ends is one of
+/// theirs, naming those whose it is.
+pub(super) fn removals_kept(
+    old: &FleetView,
+    account: &AccountKeys,
+    remaining: &[&DeviceEnrolment],
+) -> Vec<FleetRecord> {
+    let mut kept = Vec::new();
+    for (person, mut word_of) in old.people.ended_word() {
+        word_of.retain(|device| remaining.iter().any(|e| e.device_id() == *device));
+        if !word_of.is_empty() {
+            let removals = PersonRemoved::sign(account, &person, &word_of);
+            kept.extend(removals.into_iter().map(FleetRecord::PersonRemoved));
+        }
+    }
+    kept
+}
+
 /// Whether carried members name an epoch above the one `old` has for their
 /// vault: that epoch's record may not have reached the device running the
 /// removal, so it copies them as they are rather than carrying their
@@ -1055,9 +1083,12 @@ fn ahead_of_index(old: &FleetView, carried: &CarriedMembers) -> bool {
 /// the old one (`old`, its last read there) and the new one (`new`): what it
 /// says about itself, what it holds, the secrets it sealed each current
 /// member and the password it wrote of a vault the new one keeps at the same
-/// epoch and document, and the invites it issued or opened; and, not its own
-/// word, the account's record naming the new document, so that it doesn't rest
-/// on the device that made the move alone. None of it needs
+/// epoch and document, the invites it issued or opened, and, unless the
+/// account's keys were replaced on the way, its pins of People and links to
+/// friendships that the new one hasn't got, with the name of whoever has none
+/// there, and each end it wrote of a Person the new one still has; and, not
+/// its own word, the account's record naming the new document, so that it
+/// doesn't rest on the device that made the move alone. None of it needs
 /// the app unlocked: a device that holds a vault but hasn't sealed itself its
 /// secrets there takes its part once it is ([`super::plan_take_part`]).
 #[must_use]
@@ -1112,10 +1143,40 @@ pub fn carry_over(old: &FleetView, new: &FleetView, me: &DeviceEnrolment) -> Vec
             PersonState::TheyInvited(received) => {
                 records.extend(mine(received, &me_id).map(FleetRecord::ReceivedInvite));
             }
-            PersonState::Connected(_) => {}
+            PersonState::Connected(_) | PersonState::VerifyAgain(_) => {}
         }
     }
     records.retain(&newer);
+    // The device that made the move copies those it has read. A replacement
+    // signs again those that go over: under the old key none is read there,
+    // and one written there would take the place of the one signed again.
+    if old.identity == new.identity {
+        let missing = old.account_records.iter().filter(|record| match record {
+            // Of somebody removed there too: the end outranks them, and the
+            // next move takes it along for this device's word as well.
+            FleetRecord::PersonPin(pin) => pin.verified_by() == me_id,
+            FleetRecord::FriendshipLink(link) => link.linked_by() == me_id,
+            // Another device's is for that one to bring: one no longer in the
+            // account may have written it since.
+            FleetRecord::PersonRetired(end) => {
+                old.sequence_of(&me_id, record).is_some()
+                    && new.people.person(&end.person_id()).is_some()
+            }
+            FleetRecord::PersonRemoved(end) => {
+                let person = end.person_id();
+                new.people.person(&person).is_some()
+                    && (old.people.removed.iter())
+                        .any(|ended| ended.removal == *end && ended.written_by.contains(&me_id))
+            }
+            _ => false,
+        });
+        records.extend(
+            missing
+                .filter(|record| !new.account_records.contains(record))
+                .cloned(),
+        );
+        records.extend(names_of_verified_by(&me_id, old, new));
+    }
     records.extend(
         new.account_records
             .iter()
@@ -1139,6 +1200,26 @@ pub fn carry_over(old: &FleetView, new: &FleetView, me: &DeviceEnrolment) -> Vec
         records.push(info);
     }
     records
+}
+
+/// The names `old` has for the People `me` verified who have none in `new`.
+fn names_of_verified_by<'a>(
+    me: &'a DeviceId,
+    old: &'a FleetView,
+    new: &'a FleetView,
+) -> impl Iterator<Item = FleetRecord> + 'a {
+    old.account_records.iter().filter_map(move |record| {
+        let FleetRecord::PersonPin(pin) = record else {
+            return None;
+        };
+        let person_id = pin.person_id();
+        let named = (new.people.person(&person_id)).is_some_and(|person| person.name.is_some());
+        if pin.verified_by() != *me || named || new.people.is_removed(&person_id) {
+            return None;
+        }
+        let name = old.people.person(&person_id)?.name.clone()?;
+        Some(FleetRecord::PersonName(PersonName { person_id, name }))
+    })
 }
 
 /// The invites among `invites` that `me` wrote.

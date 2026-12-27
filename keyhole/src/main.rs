@@ -23,6 +23,7 @@
 mod account;
 mod account_doc;
 mod account_fleet;
+mod account_friend_reverify;
 mod account_friends;
 mod account_last_copy;
 mod account_net;
@@ -1618,6 +1619,15 @@ enum Command {
         #[arg(long, value_enum, default_value_t = account_friends::FriendsCase::Honest)]
         case: account_friends::FriendsCase,
     },
+    /// Two accounts' People as their devices change: who stays verified
+    /// when a device is removed, or the account's keys are replaced, and who
+    /// is to be verified again. Prints one `who: what` line per event. Needs
+    /// no vault and no password.
+    AccountFriendReverify {
+        /// What happens.
+        #[arg(long, value_enum)]
+        case: account_friend_reverify::ReverifyCase,
+    },
     /// Create a throwaway account on a fresh device kept in `dir` (its
     /// stored keys, its node's identity and document store), with the
     /// account's fleet key and document and the device's first records:
@@ -2275,6 +2285,9 @@ async fn main() -> Result<()> {
         Command::AccountLastCopy { case } => return account_last_copy::run(*case).await,
         Command::AccountPeople { case } => return account_people::run(*case).await,
         Command::AccountFriends { case } => return account_friends::run(*case).await,
+        Command::AccountFriendReverify { case } => {
+            return account_friend_reverify::run(*case).await;
+        }
         Command::AccountFleetCreate {
             dir,
             name,
@@ -3391,6 +3404,7 @@ async fn main() -> Result<()> {
         | Command::AccountLastCopy { .. }
         | Command::AccountPeople { .. }
         | Command::AccountFriends { .. }
+        | Command::AccountFriendReverify { .. }
         | Command::AccountFleetCreate { .. }
         | Command::DurableWrite { .. }
         | Command::DurableCheck { .. }

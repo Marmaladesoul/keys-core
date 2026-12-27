@@ -11,8 +11,13 @@ use std::sync::atomic::Ordering;
 use common::{
     Account, Device, FakeNet, Peer, config, devices_seen, enrol, fleet_key, until, vault, wanted,
 };
-use keys_account::fleet::{AccountFull, FleetRecord, MAX_ACCOUNT_VAULTS};
+use keys_account::fleet::{
+    AccountFull, ENTRIES_PER_PERSON, FleetRecord, IssuedInvite, MAX_ACCOUNT_VAULTS,
+    MAX_PEOPLE_ENTRIES, PERSON_ID_BYTES, PersonId, PersonRemoved,
+};
 use keys_pairing::FleetKey;
+use keys_pairing::hybrid::{KeyId, KeyRole};
+use keys_pairing::{Invite, PairingAddress};
 use keys_sync::state_file::{Loaded, load};
 use keys_sync::{
     AccountPhase, AccountProblem, AuthorId, DocId, MAX_FLEET_ENTRIES, NodePhase, Phase,
@@ -508,4 +513,56 @@ async fn a_vault_document_is_made_only_once_read_and_while_the_account_has_room(
     assert_eq!(a.service.account_status().room_for_vault(), Err(full));
     assert_eq!(a.service.create_doc(vault("one too many")).await, Err(full));
     assert_eq!(net.docs_made(), made, "a refused create makes no document");
+}
+
+/// `device`'s invite to `person`, as it writes one it issued.
+fn invite_to(account: &Account, device: &Device, person: PersonId) -> FleetRecord {
+    let identity = account.keys().public_keys().identity;
+    FleetRecord::IssuedInvite(IssuedInvite {
+        person_id: person,
+        invite: Invite {
+            inviter_identity: KeyId::of_signing_key(KeyRole::AccountIdentity, &identity),
+            address: PairingAddress::new(device.enrolment.endpoint_id(), None).expect("address"),
+            invite_id: [person[0]; 16],
+            expires_at: 1_800_000_000,
+            inviter_name: "Someone".to_owned(),
+        },
+        opened_by: None,
+    })
+}
+
+/// Past the most entries about People an account may hold, only the invite
+/// of someone new is refused: what is written about those it has, and the
+/// end of one, still goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_account_refuses_only_the_invite_of_someone_new() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let (a, _, _) = one_device_fleet(&net, &account, &da).await;
+    let write = |record| a.service.write_fleet(record);
+
+    let most = u8::try_from(MAX_PEOPLE_ENTRIES / ENTRIES_PER_PERSON).expect("fits a byte");
+    for n in 0..most {
+        write(invite_to(&account, &da, [n; PERSON_ID_BYTES]))
+            .await
+            .expect("invited");
+    }
+    let full = Err(VerbError::AccountFull(AccountFull::People));
+    until("the account to have the most People it may", || {
+        a.service.account_status().room_for_person() == full
+    })
+    .await;
+    assert_eq!(
+        write(invite_to(&account, &da, [most; PERSON_ID_BYTES])).await,
+        full
+    );
+    assert_eq!(
+        write(invite_to(&account, &da, [0; PERSON_ID_BYTES])).await,
+        Ok(())
+    );
+    let removals = PersonRemoved::sign(&account.keys(), &[1; PERSON_ID_BYTES], &BTreeSet::new());
+    for removal in removals {
+        assert_eq!(write(FleetRecord::PersonRemoved(removal)).await, Ok(()));
+    }
 }

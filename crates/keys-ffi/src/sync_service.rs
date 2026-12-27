@@ -213,7 +213,7 @@ pub enum SyncIngestOutcome {
 }
 
 /// What the account holds the most it may of: nothing more of it can be
-/// added. An account already past either goes on opening, syncing and
+/// added. An account already past one goes on opening, syncing and
 /// removing; only adding is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SyncAccountFull {
@@ -221,6 +221,10 @@ pub enum SyncAccountFull {
     Devices,
     /// It indexes the most vaults it may (50).
     Vaults,
+    /// It holds the most entries about People it may (200, each Person
+    /// counting for four at least). Someone removed counts for one until a
+    /// device is next removed.
+    People,
 }
 
 impl From<keys_account::fleet::AccountFull> for SyncAccountFull {
@@ -228,6 +232,7 @@ impl From<keys_account::fleet::AccountFull> for SyncAccountFull {
         match full {
             keys_account::fleet::AccountFull::Devices => Self::Devices,
             keys_account::fleet::AccountFull::Vaults => Self::Vaults,
+            keys_account::fleet::AccountFull::People => Self::People,
         }
     }
 }

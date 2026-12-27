@@ -19,7 +19,7 @@
 # device, B following.
 #
 # Last, a removal that would carry over more than a reader takes from one
-# device: B writes about 200 and A about 1,900 of 2,150 made-up vaults,
+# device: B writes about 200 and A about 2,150 of 2,400 made-up vaults,
 # which no reader keeps between reads but each reads in full, and A's removal of a made-up
 # device is refused as too large. Nothing is written: no move is named, and
 # the account still lists that device. The same removal, writing off 500 of
@@ -127,7 +127,7 @@ echo "ok: an account past its limits opens, syncs and removes a device"
 # Running, B would be fetching A's thousands for longer than this waits,
 # and nothing here needs it to.
 # Records are written one at a time, and a slow machine writes about 16 a
-# second: two minutes for A's 1,900, and nearly as long for the removal below
+# second: over two minutes for A's 2,150, and nearly as long for the removal below
 # that carries over the rest.
 SYNC_WAIT_SECS=300
 serve b "$B" "$VB" --fill-vaults 250
@@ -136,8 +136,8 @@ serve a "$A" "$VA"
 await a "^serve: account vaults 250$"
 stop a
 stop b
-serve a "$A" "$VA" --fill-vaults 2150
-await a "^serve: filled devices=16 vaults=2150$"
+serve a "$A" "$VA" --fill-vaults 2400
+await a "^serve: filled devices=16 vaults=2400$"
 stop a
 serve a "$A" "$VA" --remove-device "$A/fake-devices/6.id"
 await a "removal refused \(RemovalRefused \{ reason: TooLarge \}\)"
@@ -158,7 +158,7 @@ serve a "$A" "$VA" --remove-device "$A/fake-devices/6.id" --write-off-filled 500
 await a "^serve: removed device epoch=2$"
 stop a
 serve a "$A" "$VA"
-await a "^serve: account vaults 1650$"
+await a "^serve: account vaults 1900$"
 await a "^account: open devices=15 roster=15 "
 stop a
 echo "ok: writing off vaults nobody holds lets the removal run, and it reads in full"
