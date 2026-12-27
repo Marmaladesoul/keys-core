@@ -22,8 +22,8 @@ uniffi = "0.29"
 # (scripts/gates.sh) checks the lockfiles lock exactly this rev and that it is
 # on keepass-core's main. To bump: put the new main commit in both revs, then
 #   cargo update -p keepass-core -p keepass-merge
-keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "5ffe987d09f7873e736ab0e764b14f9534c02409" }
-keepass-merge = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "5ffe987d09f7873e736ab0e764b14f9534c02409" }
+keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "d87bc0e113722734444dda8156ea7f39e674a171" }
+keepass-merge = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "d87bc0e113722734444dda8156ea7f39e674a171" }
 
 # iroh-docs is pinned to an unreleased upstream commit carrying two hardening
 # fixes to its sync path (iroh-docs#117 and #118), not yet in a published

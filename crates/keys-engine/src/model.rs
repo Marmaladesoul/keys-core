@@ -204,7 +204,7 @@ impl fmt::Debug for HistoricCustomField {
 ///
 /// Exposed for clients (e.g. Keys-Mac) that need to read
 /// Keys-namespaced extensions — `keys.field_conflict.v1` on a
-/// parked-conflict history record, `keys.history_tombstones.v1` on
+/// parked-conflict history record, `keys.history_tombstones.v2` on
 /// the live entry — without decoding them through reveal. Opaque
 /// to the engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,7 +353,7 @@ pub struct EntryFull {
     pub history_count: u32,
     /// Per-entry `<CustomData>` items, sorted by `key`. Carries
     /// Keys-namespaced extensions like
-    /// `keys.history_tombstones.v1` so clients can read them without
+    /// `keys.history_tombstones.v2` so clients can read them without
     /// going through reveal.
     pub custom_data: Vec<CustomDataItemRef>,
 }

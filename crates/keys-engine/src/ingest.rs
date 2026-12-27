@@ -19,7 +19,8 @@ use keepass_core::kdbx::{Kdbx, Unlocked, compute_history_drop_count};
 use keepass_core::model::{Binary, CustomDataItem, CustomIcon, Entry, Group, GroupId, Meta, Vault};
 use keepass_core::protector::{FieldProtector, SessionKey, seal_with_key};
 use keepass_merge::{
-    Classification, Granularity, classify, merge_meta_scalars, parse_conflict_resolutions,
+    Classification, Granularity, TombstoneKind, classify, merge_meta_scalars,
+    parse_conflict_resolutions,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -654,7 +655,7 @@ fn insert_entry(
 
     // Per-entry `<CustomData>`. Migration 0006. Each `(key, value)`
     // pair round-trips verbatim — needed for Keys-namespaced
-    // extensions like `keys.history_tombstones.v1` that must survive a
+    // extensions like `keys.history_tombstones.v2` that must survive a
     // reconcile→project→save cycle.
     for cd in &entry.custom_data {
         conn.execute(
@@ -879,7 +880,7 @@ pub struct IngestPeerOutcome {
     pub groups_deleted: Vec<Uuid>,
     /// Shared entries whose persisted history changed: the peer's snapshots
     /// folded in (the lossless history merge), records pruned by a
-    /// `keys.history_tombstones.v1` record this side hadn't applied (a "scrub
+    /// `keys.history_tombstones.v2` record this side hadn't applied (a "scrub
     /// this old version" deletion or a quota trim propagating cross-peer),
     /// and/or the tombstone list grew. The classify verdict for these is often
     /// `InSync` (the live entry is identical; only the history differs), so
@@ -906,7 +907,7 @@ pub struct IngestPeerOutcome {
 /// `owner` is the vault's own file or the peer the sync layer names; it is
 /// the conflict-row key, so the same string must be used across that peer's
 /// pulls for the refresh-in-place semantics to hold. `now` stamps the
-/// `quota_trim` history tombstones a history fold may write (see
+/// history tombstone lists a history fold may write (see
 /// [`fold_entry_history_into_mirror`]).
 // Flat per-entry classification dispatch — one arm per verdict, same shape
 // (and same allow) as `insert_entry` above.
@@ -961,9 +962,6 @@ pub(crate) fn ingest_peer(
         session_key: &session_key,
         max_items: merged_meta.history_max_items,
         max_size: merged_meta.history_max_size,
-        // The vault file is this copy's own: the caps it converges on are
-        // still this copy's, so trimming to them deletes nothing elsewhere.
-        tombstone_trims: owner != Owner::File,
         now,
     };
 
@@ -1265,8 +1263,8 @@ pub(crate) fn ingest_peer(
         // incorporates the peer's current version (InSync, auto-merged, or
         // adopted), the peer's snapshots are part of local's lineage, so fold
         // them into the history the arm just persisted — a set union that
-        // honours both sides' `keys.history_tombstones.v1` lists, trimmed to
-        // the converged history caps with `quota_trim` tombstones. So:
+        // honours both sides' `keys.history_tombstones.v2` lists, trimmed to
+        // the converged history caps, noting what that drops. So:
         //
         //   * a peer edit adopted here brings the peer's snapshots with it
         //     (otherwise every device but the editor loses the old versions);
@@ -1321,6 +1319,7 @@ pub(crate) fn ingest_peer(
                 &local.binaries,
                 &session_key,
                 &local_bin_refs,
+                now,
             )?),
             HistoryBase::Untouched => HistoryFold::LeftForPeer,
             HistoryBase::Local | HistoryBase::Ahead => fold_entry_history_into_mirror(
@@ -2322,17 +2321,7 @@ fn reconcile_entry_location(
     Ok(true)
 }
 
-/// Does `entry` carry a history-tombstone `custom_data` record? The cheap
-/// pre-check that lets the per-entry history reconcile skip the clone +
-/// rewrite for the overwhelmingly common no-tombstone entry.
-fn has_history_tombstone(entry: &Entry) -> bool {
-    entry
-        .custom_data
-        .iter()
-        .any(|c| c.key == keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY)
-}
-
-/// Does `entry` carry a `keys.history_tombstones.v1` list that doesn't parse?
+/// Does `entry` carry a `keys.history_tombstones.v2` list that doesn't parse?
 fn has_unreadable_tombstones(entry: &Entry) -> bool {
     keepass_merge::parse_tombstones(&entry.custom_data).is_err()
 }
@@ -2378,7 +2367,7 @@ fn without_unreadable_tombstones(vault: Cow<'_, Vault>) -> Cow<'_, Vault> {
 /// Reconcile history-snapshot deletions for an entry held in conflict — the
 /// non-additive twin of [`fold_entry_history_into_mirror`], for the one case
 /// where folding the peer's snapshots in would be wrong (see the history pass
-/// in [`ingest_peer`]): the scrubs and quota trims still propagate, the peer's
+/// in [`ingest_peer`]): the peer's deletions still propagate, its
 /// lineage stays out.
 ///
 /// `base` is local's entry (a held conflict leaves the mirror's history equal
@@ -2406,9 +2395,11 @@ fn reconcile_entry_history_tombstones(
     base_binaries: &[Binary],
     session_key: &SessionKey,
     base_bin_refs: &[&[u8]],
+    now: DateTime<Utc>,
 ) -> Result<bool, EngineError> {
-    let deleted = keepass_merge::parse_tombstones(&other.custom_data)
+    let mut deleted = keepass_merge::parse_tombstones(&other.custom_data)
         .map_err(|_| EngineError::HistoryTombstonesUnreadable)?;
+    deleted.retain(|t| t.kind == TombstoneKind::Removed);
     // The common case: nothing to look for, so nothing to hash.
     if deleted.is_empty() {
         return Ok(false);
@@ -2425,9 +2416,8 @@ fn reconcile_entry_history_tombstones(
                 &mut merged,
                 record,
                 base_binaries,
-                tombstone.reason,
-                tombstone.by,
-                tombstone.at,
+                tombstone.kind,
+                now,
             )
             .map_err(|_| EngineError::HistoryTombstonesUnreadable)?;
             changed = true;
@@ -2925,15 +2915,10 @@ fn take_uncompared_from_file(
     Ok(changed)
 }
 
-/// Is this `<CustomData>` item any but the lists keepass-merge keeps there,
-/// which are its to merge?
+/// Is this `<CustomData>` item any but the tombstone list, which is
+/// keepass-merge's to merge?
 fn is_uncompared(item: &CustomDataItem) -> bool {
-    const MERGED: [&str; 3] = [
-        keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY,
-        keepass_merge::ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
-        keepass_merge::TAG_STATE_CUSTOM_DATA_KEY,
-    ];
-    !MERGED.contains(&item.key.as_str())
+    item.key != keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY
 }
 
 /// Settle what `landed`, a merge of `local` with `held`, has of what
@@ -3113,17 +3098,11 @@ impl HistoryFold {
 
 /// What every history fold in one [`ingest_peer`] pass shares: the session key
 /// the rewritten snapshots are sealed under, the converged history caps the
-/// union is trimmed to, whether that trim tombstones what it drops, and the
-/// instant that stamps any `quota_trim` tombstone it writes.
+/// union is trimmed to, and the instant that stamps a tombstone list it writes.
 struct HistoryFoldContext<'a> {
     session_key: &'a SessionKey,
     max_items: i32,
     max_size: i64,
-    /// Only a merge with another copy tombstones its trim. History tombstones
-    /// are grow-only and every copy applies them whatever its own cap, so a
-    /// trim to caps that are only this copy's (its merge with its own vault
-    /// file) must stay local, like the edit-path trim.
-    tombstone_trims: bool,
     now: DateTime<Utc>,
 }
 
@@ -3287,7 +3266,7 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 
 /// Lossless history fold for one shared entry: make the mirror's persisted
 /// history the set-union of `base`'s and `other`'s (minus both sides'
-/// `keys.history_tombstones.v1`), trimmed to the converged caps.
+/// `keys.history_tombstones.v2`), trimmed to the converged caps.
 ///
 /// `base` is the entry whose history the verdict arm just persisted — local
 /// (plus its pre-merge snapshot after an auto-merge), or the **peer** after the
@@ -3298,25 +3277,13 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 ///
 /// Delegates the union + tombstone CRDT to [`keepass_merge::fold_entry_history`]
 /// (so this can't drift from the disk-merge apply path), then trims the union
-/// by the save path's budget rule. In a merge with another copy, each dropped
-/// record this copy held is tombstoned with reason `quota_trim`, so a third
-/// copy that still holds it can't re-add it. A dropped record only the other
-/// side offered gets no tombstone: this copy never held it, and the other side
-/// drops it under the same merged cap when it merges with this copy. "This
-/// copy held" means `base`'s history, the one the verdict arm just left in
-/// the mirror. After the adopt-peer arm that is the peer's history, so a
-/// dropped record that only this copy's overwritten version held is treated
-/// like one only the other side offered: dropped, not tombstoned. Both
-/// replicas trim the same union by the same converged caps, so they drop the
-/// same records. A pass whose union the trim cuts back to exactly the history
-/// and tombstone list the mirror already held (what a copy that is merely
-/// behind offers) is no change and writes nothing. A merge with this copy's
-/// own vault file trims without
-/// tombstones (see [`HistoryFoldContext::tombstone_trims`]). That pass marks
-/// nothing dirty, so the file keeps its longer history until this copy's next
-/// save writes the trimmed one; until then each further external change to
-/// the file re-adds and re-trims the same records. Nothing is lost and nothing
-/// loops: the next save settles it.
+/// by the save path's budget rule. Each dropped record is noted as trimmed
+/// ([`TombstoneKind::Trimmed`]), whichever side held it: no copy drops a
+/// version for that, but a copy still on it then reads as behind and not in
+/// conflict. Both replicas trim the same union by the same converged caps, so
+/// they drop and note the same records. A pass whose union the trim cuts back
+/// to exactly the history and tombstone list the mirror already held (what a
+/// copy that is merely behind offers) is no change and writes nothing.
 ///
 /// The fold **grows** the pool copy to import the other side's history
 /// attachment bytes, and the rewritten snapshots are sealed against the grown
@@ -3340,7 +3307,7 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 /// Known limitation (eventually-consistent): a peer copy this mirror has
 /// fully merged is skipped while its bytes are unchanged (the peer-head memo,
 /// `peer_applied_head`), so this fold never re-runs on it. A version that copy
-/// offered and the trim dropped (without a tombstone, as above) stays dropped
+/// offered and the trim dropped stays dropped
 /// in a warm mirror even once there is room for it (the caps rise, or a
 /// history record deleted here makes room under them), while a mirror rebuilt
 /// from the vault file has no memo, re-merges that copy, and takes the version
@@ -3353,8 +3320,7 @@ fn fold_entry_history_into_mirror(
     (other, other_binaries): (&Entry, &[Binary]),
     other_must_take_base: bool,
 ) -> Result<HistoryFold, EngineError> {
-    if !has_history_tombstone(base)
-        && !has_history_tombstone(other)
+    if tombstone_slot_value(base) == tombstone_slot_value(other)
         && histories_identical((base, base_binaries), (other, other_binaries))
         && compute_history_drop_count(&base.history, ctx.max_items, ctx.max_size) == 0
     {
@@ -3365,28 +3331,14 @@ fn fold_entry_history_into_mirror(
     let folded = keepass_merge::fold_entry_history(&mut merged, other, pool, other_binaries)
         .map_err(|e| EngineError::Serialise(format!("fold_entry_history: {e}")))?;
     // Trim the union to the converged caps (the same budget rule the save
-    // path applies). A version this copy held is tombstoned as it goes, in a
-    // merge with another copy. One only the other side offered is dropped
-    // without a tombstone: this copy already doesn't hold it, and the other
-    // side drops it at the same merged cap when it merges with this copy.
+    // path applies), noting each version dropped, whoever held it: the merged
+    // entry went through it.
     let dropped =
         keepass_merge::drain_history_over_budget(&mut merged.history, ctx.max_items, ctx.max_size);
-    if ctx.tombstone_trims {
-        for record in dropped.iter().filter(|r| {
-            base.history
-                .iter()
-                .any(|h| same_record((h, base_binaries), (r, pool)))
-        }) {
-            keepass_merge::add_history_tombstone(
-                &mut merged,
-                record,
-                pool,
-                keepass_merge::TombstoneReason::QuotaTrim,
-                None,
-                ctx.now,
-            )
+    for record in &dropped {
+        let kind = TombstoneKind::Trimmed;
+        keepass_merge::add_history_tombstone(&mut merged, record, pool, kind, ctx.now)
             .map_err(|e| EngineError::Serialise(format!("add_history_tombstone: {e}")))?;
-        }
     }
     // `fold_entry_history` compares the record sequence, so a record added,
     // pruned, collapsed as a duplicate, or moved all read as changed. The
@@ -3499,7 +3451,7 @@ fn same_record(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
         && same_content(a, b)
 }
 
-/// `entry`'s `keys.history_tombstones.v1` value, if it has one.
+/// `entry`'s `keys.history_tombstones.v2` value, if it has one.
 fn tombstone_slot_value(entry: &Entry) -> Option<&str> {
     entry
         .custom_data
@@ -3509,7 +3461,7 @@ fn tombstone_slot_value(entry: &Entry) -> Option<&str> {
 }
 
 /// Persist `merged`'s history to the mirror: its `entry_history` rows and its
-/// `keys.history_tombstones.v1` custom-data item. `binaries` is the pool its
+/// `keys.history_tombstones.v2` custom-data item. `binaries` is the pool its
 /// history's attachment `ref_id`s index.
 fn persist_entry_history(
     tx: &Connection,
@@ -3592,9 +3544,9 @@ pub(crate) fn store_attachment_blobs<'a>(
 }
 
 /// Upsert (or, when `tombstone_item` is `None`, clear) an entry's
-/// `keys.history_tombstones.v1` row in `entry_custom_data`. Only the
+/// `keys.history_tombstones.v2` row in `entry_custom_data`. Only the
 /// tombstone key is touched — other `custom_data` rows are left alone.
-fn write_entry_tombstone_custom_data(
+pub(crate) fn write_entry_tombstone_custom_data(
     tx: &Connection,
     uuid_str: &str,
     tombstone_item: Option<&keepass_core::model::CustomDataItem>,
@@ -4121,8 +4073,7 @@ mod ingest_peer_tests {
             &mut holder,
             version,
             &[],
-            keepass_merge::TombstoneReason::UserDelete,
-            None,
+            keepass_merge::TombstoneKind::Removed,
             chrono::DateTime::UNIX_EPOCH,
         )
         .expect("add tombstone");
@@ -4311,7 +4262,7 @@ mod ingest_peer_tests {
         )
         .expect("another write");
 
-        let del = crate::mutations::delete_history_versions(&mut conn, id, at, &[0], &[])
+        let del = crate::mutations::delete_history_versions(&mut conn, id, at, &[0], None)
             .expect_err("a moved mirror must refuse a history delete");
         assert!(
             matches!(del, crate::EngineError::MirrorChangedMeanwhile),
@@ -4325,7 +4276,6 @@ mod ingest_peer_tests {
             id,
             at,
             0,
-            1,
             0,
         )
         .expect_err("a moved mirror must refuse a history restore");
@@ -4457,7 +4407,7 @@ mod ingest_peer_tests {
         }
     }
 
-    /// The fixed "now" every test ingest stamps its `quota_trim` tombstones with.
+    /// The fixed "now" every test ingest stamps its tombstone lists with.
     fn ingest_now() -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::<chrono::Utc>::from_timestamp(10_000, 0).expect("ts")
     }
@@ -5439,7 +5389,7 @@ mod ingest_peer_tests {
         assert_eq!(history_rows(&conn, id), 2);
         assert!(
             has_history_tombstone_row(&conn, id),
-            "the trimmed snapshot must leave a quota_trim tombstone"
+            "the trimmed snapshot must be noted"
         );
     }
 
@@ -5592,8 +5542,7 @@ mod ingest_peer_tests {
                 &mut readable,
                 &deleted,
                 &[],
-                keepass_merge::TombstoneReason::UserDelete,
-                None,
+                keepass_merge::TombstoneKind::Removed,
                 chrono::DateTime::from_timestamp(4000, 0).expect("time"),
             )
             .expect("tombstone");
@@ -5609,9 +5558,10 @@ mod ingest_peer_tests {
             let (conn, _) = run(&vault_of(vec![ours]), "peerB", &vault_of(vec![theirs]));
             assert_eq!(history_rows(&conn, id), 1, "ours damaged: {ours_damaged}");
             let list = tombstone_slot(&conn, id).expect("the list that parses");
-            assert!(
-                serde_json::from_str::<Vec<serde_json::Value>>(&list).is_ok_and(|l| l.len() == 1)
-            );
+            let key = keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY.to_owned();
+            let item = keepass_core::model::CustomDataItem::new(key, list, None);
+            let parsed = keepass_merge::parse_tombstones(&[item]).expect("it parses");
+            assert_eq!(parsed.len(), 1);
         }
     }
 

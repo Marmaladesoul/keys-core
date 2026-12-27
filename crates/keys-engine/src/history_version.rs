@@ -11,9 +11,9 @@ use std::fmt;
 use std::ops::Deref;
 
 use chrono::DateTime;
-use keepass_core::model::{Binary, Entry, GroupId, Vault};
+use keepass_core::model::{Binary, CustomDataItem, Entry, EntryId, GroupId, Vault};
 use keepass_core::protector::FieldProtector;
-use keepass_merge::{HistoryTombstone, TombstoneReason, add_history_tombstone, parse_tombstones};
+use keepass_merge::{HistoryTombstone, TombstoneKind, add_history_tombstone, parse_tombstones};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -52,7 +52,10 @@ impl HistoryVersionId {
         let modified = tombstone
             .mtime
             .map_or_else(String::new, |t| t.timestamp().to_string());
-        Self(format!("{modified}:{}", bytes_to_hex(&tombstone.hash)))
+        Self(format!(
+            "{modified}:{}",
+            bytes_to_hex(&tombstone.fingerprint)
+        ))
     }
 }
 
@@ -206,8 +209,7 @@ pub(crate) fn identify(
         &mut probe,
         record,
         binaries,
-        TombstoneReason::UserDelete,
-        None,
+        TombstoneKind::Removed,
         DateTime::UNIX_EPOCH,
     )
     .map_err(|_| unidentified())?;
@@ -216,6 +218,63 @@ pub(crate) fn identify(
         .first()
         .map(HistoryVersionId::from_tombstone)
         .ok_or_else(unidentified)
+}
+
+/// Entry `uuid`'s tombstone list as it is once `records` have left its
+/// history for the reason `kind`, as the custom data item to store.
+///
+/// # Errors
+///
+/// [`EngineError::HistoryTombstonesUnreadable`] when the list it has now
+/// can't be read.
+pub(crate) fn tombstones_with<'a>(
+    conn: &Connection,
+    uuid: Uuid,
+    records: impl IntoIterator<Item = &'a Entry>,
+    binaries: &[Binary],
+    kind: TombstoneKind,
+    now: i64,
+) -> Result<Option<CustomDataItem>, EngineError> {
+    let key = keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY;
+    let now = DateTime::from_timestamp_millis(now).unwrap_or_else(chrono::Utc::now);
+    // Holds only the list, for the merge crate to add to.
+    let mut holder = Entry::empty(EntryId(uuid));
+    holder
+        .custom_data
+        .extend(crate::reads::entry_custom_data_item(conn, uuid, key)?);
+    for record in records {
+        add_history_tombstone(&mut holder, record, binaries, kind, now)
+            .map_err(|_| EngineError::HistoryTombstonesUnreadable)?;
+    }
+    Ok(holder.custom_data.pop())
+}
+
+/// Note that the versions at `indices` are leaving `uuid`'s history to fit
+/// its limits. Call it while their rows are still there.
+///
+/// A list too damaged to read is left as it is: that mustn't stop an edit,
+/// and a merge goes without it too.
+pub(crate) fn note_trimmed(
+    conn: &Connection,
+    uuid: Uuid,
+    indices: &[i64],
+    protector: &dyn FieldProtector,
+    now: i64,
+) -> Result<(), EngineError> {
+    let held = HistoryVersions::load(conn, protector, uuid)?;
+    let trimmed = held
+        .versions
+        .iter()
+        .filter(|v| indices.contains(&i64::from(v.index)))
+        .map(|v| &*v.record);
+    let kind = TombstoneKind::Trimmed;
+    match tombstones_with(conn, uuid, trimmed, &held.binaries, kind, now) {
+        Ok(list) => {
+            crate::ingest::write_entry_tombstone_custom_data(conn, &uuid.to_string(), list.as_ref())
+        }
+        Err(EngineError::HistoryTombstonesUnreadable) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Does `holder`'s copy of an entry know the version `id` names: does its

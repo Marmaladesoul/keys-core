@@ -962,7 +962,7 @@ fn two_engine_move_reconciles_and_converges() {
 /// (the "scrub this old/leaked version" action) must PROPAGATE cross-peer.
 /// The deletion leaves the LIVE entry untouched, so classify verdicts the
 /// entry `InSync` and the per-entry history-tombstone reconcile is what
-/// carries it — `delete_history_version` writes a `keys.history_tombstones.v1`
+/// carries it — `delete_history_version` writes a `keys.history_tombstones.v2`
 /// record (part 1), and `ingest_peer` unions + prunes against it (part 2).
 ///
 /// A builds history [v0, v1, v2] (live v3); B forks with the full history;
@@ -1100,14 +1100,14 @@ fn two_engine_history_delete_propagates() {
 
 /// Engine twin of the keyhole `history-quota-trim-propagates.sh` scenario:
 /// a history snapshot dropped to satisfy the merged `HistoryMaxItems` quota
-/// PROPAGATES cross-peer as a deletion (the `quota_trim` tombstone half of the
-/// history-tombstone story), like the user-delete half above.
+/// goes from every copy with that quota: each trims the same merged history to
+/// it. The note a trim leaves deletes nothing, unlike the user delete above.
 ///
 /// With a cap of 2 on both copies: A builds history [v0, v1] (live v2); B forks
 /// holding that at-cap history; A edits to v3, which pushes v2 onto history →
-/// [v0, v1, v2], over the cap, so A trims the oldest (v0) locally, with no
-/// tombstone. B's merge with A folds the union [v0, v1, v2] and trims it to the
-/// merged cap of 2: that trim drops v0 and tombstones it. After a both-ways
+/// [v0, v1, v2], over the cap, so A trims the oldest (v0). B's merge with A
+/// folds the union [v0, v1, v2] and trims it to the merged cap of 2, which
+/// drops v0 there too. After a both-ways
 /// sync v0 lives on NEITHER replica and the replicas agree on [v1, v2]. Both
 /// survive a fresh disk read on the receiving side.
 #[test]
@@ -1183,7 +1183,7 @@ fn two_engine_history_quota_trim_propagates() {
     );
 
     // One more edit on A pushes v2 onto history → [v0, v1, v2], over the cap of
-    // 2, so the oldest (v0) is trimmed locally (B's merge tombstones it).
+    // 2, so the oldest (v0) is trimmed.
     engine_a
         .update_entry(
             seed,
@@ -1239,7 +1239,7 @@ fn two_engine_history_quota_trim_propagates() {
     );
 
     // Honest disk read: a fresh engine opening B's saved KDBX must see v0 gone —
-    // the tombstone really hit the file, not just B's warm mirror.
+    // the trim really hit the file, not just B's warm mirror.
     let db_b2 = dir.path().join("b2.db");
     let mut engine_b2 =
         Engine::open(&db_b2, &FixedKey(DB_KEY_BYTES), protector()).expect("open b2");
@@ -1255,9 +1255,9 @@ fn two_engine_history_quota_trim_propagates() {
 
 /// Engine twin of the keyhole `ingest-ancestor-settles.sh` scenario's history
 /// half. A copy merely behind still holds a version this copy trimmed at its
-/// own cap (which wrote no tombstone). Pulling it re-adds that version to the
+/// own cap and noted. Pulling it re-adds that version to the
 /// union and the merged-cap trim drops it again: that is no change. It must not
-/// report a change, save, or tombstone a version this copy no longer holds.
+/// report a change, save, or note the version again.
 #[test]
 fn pulling_a_copy_behind_a_local_trim_is_no_change() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1288,7 +1288,7 @@ fn pulling_a_copy_behind_a_local_trim_is_no_change() {
     // B is A's file as it stood: history [v0, v1], live v2.
     std::fs::copy(&kdbx_a, &kdbx_b).expect("fork b");
 
-    // A moves on: v0 drops at A's own cap, with no tombstone.
+    // A moves on: v0 drops at A's own cap.
     set_username(&mut engine_a, seed, "v3");
     engine_a
         .save_to_kdbx(&kdbx_a, &mut reopen_kdbx(&kdbx_a), None)
@@ -1299,6 +1299,8 @@ fn pulling_a_copy_behind_a_local_trim_is_no_change() {
         .into_iter()
         .map(|h| h.username)
         .collect();
+    let noted = history_tombstones(&engine_a, seed);
+    assert_eq!(noted.len(), 1, "v0 is noted");
 
     let result = engine_a
         .ingest_peer_from_kdbx(&kdbx_b, &composite(), "device-b")
@@ -1315,7 +1317,7 @@ fn pulling_a_copy_behind_a_local_trim_is_no_change() {
         .map(|h| h.username)
         .collect();
     assert_eq!(after, held, "the history is as it was");
-    assert_eq!(history_tombstone_slot(&engine_a, seed), None);
+    assert_eq!(history_tombstones(&engine_a, seed), noted);
 }
 
 /// Engine twin of the keyhole `history-propagates-after-fork.sh` scenario:
@@ -2226,9 +2228,9 @@ fn delete_group_cascade_clears_parked_conflict_immediately() {
     );
 }
 
-// ── Local history trims write no tombstone; unreadable tombstone lists ──
+// ── Local history trims are noted; unreadable tombstone lists ──
 
-/// `entry`'s `keys.history_tombstones.v1` value in `engine`'s mirror, if any.
+/// `entry`'s `keys.history_tombstones.v2` value in `engine`'s mirror, if any.
 fn history_tombstone_slot(engine: &Engine, entry: uuid::Uuid) -> Option<String> {
     engine
         .entry(entry)
@@ -2238,6 +2240,32 @@ fn history_tombstone_slot(engine: &Engine, entry: uuid::Uuid) -> Option<String> 
         .into_iter()
         .find(|c| c.key == keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY)
         .map(|c| c.value)
+}
+
+/// `entry`'s tombstones in `engine`'s mirror.
+fn history_tombstones(engine: &Engine, entry: uuid::Uuid) -> Vec<keepass_merge::HistoryTombstone> {
+    let entry = engine.entry(entry).expect("entry").expect("present");
+    let items: Vec<_> = entry
+        .custom_data
+        .into_iter()
+        .map(|c| keepass_core::model::CustomDataItem::new(c.key, c.value, None))
+        .collect();
+    keepass_merge::parse_tombstones(&items).expect("a readable list")
+}
+
+/// Assert that `entry` holds one old version and notes four as trimmed, none
+/// as deleted, and that the version held carries no copy of the list.
+fn assert_four_trims_noted(engine: &Engine, entry: uuid::Uuid) {
+    assert_eq!(engine.history(entry).expect("history").len(), 1);
+    let noted = history_tombstones(engine, entry);
+    assert_eq!(noted.len(), 4);
+    let trimmed = keepass_merge::TombstoneKind::Trimmed;
+    assert!(noted.iter().all(|t| t.kind == trimmed), "{noted:?}");
+    let saved = engine.project_to_vault().expect("project");
+    let versions = &saved.root.entries[0].history;
+    assert_eq!(versions.len(), 1);
+    let list = keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY;
+    assert!(versions[0].custom_data.iter().all(|c| c.key != list));
 }
 
 /// A tombstone list no build can parse: JSON, but not a list.
@@ -2270,30 +2298,27 @@ fn seed_with_history(f: &mut Fixture) -> uuid::Uuid {
     seed
 }
 
-/// An edit that trims history to this copy's own cap writes no history
-/// tombstone: the caps converge on the more generous one, so a tombstone here
-/// would delete those versions on copies that keep more.
+/// An edit that trims history to this copy's own cap notes each version it
+/// drops as trimmed, which deletes it on no copy that keeps more.
 #[test]
-fn an_edit_at_a_low_cap_trims_without_a_tombstone() {
+fn an_edit_at_a_low_cap_notes_what_it_trims() {
     let mut f = fixture();
     let seed = seed_with_history(&mut f);
     f.engine.set_history_max_items(1).expect("cap");
     set_username(&mut f.engine, seed, "v4");
-    assert_eq!(f.engine.history(seed).expect("history").len(), 1);
-    assert_eq!(history_tombstone_slot(&f.engine, seed), None);
+    assert_four_trims_noted(&f.engine, seed);
 }
 
-/// The restore twin of [`an_edit_at_a_low_cap_trims_without_a_tombstone`].
+/// The restore twin of [`an_edit_at_a_low_cap_notes_what_it_trims`].
 #[test]
-fn a_restore_at_a_low_cap_trims_without_a_tombstone() {
+fn a_restore_at_a_low_cap_notes_what_it_trims() {
     let mut f = fixture();
     let seed = seed_with_history(&mut f);
     f.engine.set_history_max_items(1).expect("cap");
     f.engine
         .restore_history_version(seed, &version(&f.engine, seed, 0))
         .expect("restore");
-    assert_eq!(f.engine.history(seed).expect("history").len(), 1);
-    assert_eq!(history_tombstone_slot(&f.engine, seed), None);
+    assert_four_trims_noted(&f.engine, seed);
 }
 
 /// Put `value` in the seed entry's tombstone slot of the fixture's vault file,

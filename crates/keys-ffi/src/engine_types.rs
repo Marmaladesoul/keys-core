@@ -464,7 +464,7 @@ pub struct EntryFull {
     pub attachments: Vec<AttachmentRef>,
     pub history_count: u32,
     /// Per-entry `<CustomData>` items. Carries Keys-namespaced
-    /// extensions like `keys.history_tombstones.v1`. Sorted by `key`.
+    /// extensions like `keys.history_tombstones.v2`. Sorted by `key`.
     pub custom_data: Vec<CustomDataItemFfi>,
 }
 
@@ -1421,7 +1421,7 @@ pub struct MergeStats {
     pub groups_moved: u64,
     /// Entries whose history changed: the peer's snapshots folded in, and/or
     /// records pruned by a propagated history-snapshot deletion or quota trim
-    /// (`keys.history_tombstones.v1`). Often the live entry is `InSync`, so
+    /// (`keys.history_tombstones.v2`). Often the live entry is `InSync`, so
     /// this is the only non-zero count for a history-only change.
     pub history_pruned: u64,
 }

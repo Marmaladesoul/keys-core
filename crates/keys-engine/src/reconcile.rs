@@ -145,7 +145,7 @@ pub struct MergeStats {
     /// Groups that changed parent. Always `0` in v0.1.
     pub groups_moved: usize,
     /// Entries whose history changed: the peer's snapshots folded in, and/or
-    /// records pruned by a peer's `keys.history_tombstones.v1` record (a
+    /// records pruned by a peer's `keys.history_tombstones.v2` record (a
     /// propagated history-snapshot deletion or quota trim). Distinct bucket
     /// because the live entry is often `InSync` — only its history changed —
     /// so it would otherwise be an invisible `Applied`-with-zero-counts. (The

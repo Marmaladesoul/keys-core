@@ -616,7 +616,14 @@ impl Engine {
         value: &str,
     ) -> Result<(), EngineError> {
         let now = self.now_ms();
-        mutations::set_non_protected_custom_field(&mut self.conn, uuid, field_name, value, now)?;
+        mutations::set_non_protected_custom_field(
+            &mut self.conn,
+            &*self.field_protector,
+            uuid,
+            field_name,
+            value,
+            now,
+        )?;
         crate::reconcile::sweep_conflict_rows_after_commit(self, uuid);
         self.emit(ChangeEvent::EntriesUpdated(vec![uuid]));
         Ok(())
@@ -636,7 +643,13 @@ impl Engine {
     /// - [`EngineError::Sqlite`].
     pub fn remove_custom_field(&mut self, uuid: Uuid, field_name: &str) -> Result<(), EngineError> {
         let now = self.now_ms();
-        mutations::remove_custom_field(&mut self.conn, uuid, field_name, now)?;
+        mutations::remove_custom_field(
+            &mut self.conn,
+            &*self.field_protector,
+            uuid,
+            field_name,
+            now,
+        )?;
         crate::reconcile::sweep_conflict_rows_after_commit(self, uuid);
         self.emit(ChangeEvent::EntriesUpdated(vec![uuid]));
         Ok(())
@@ -651,7 +664,7 @@ impl Engine {
     /// - [`EngineError::Sqlite`].
     pub fn set_tags(&mut self, uuid: Uuid, tags: Vec<String>) -> Result<(), EngineError> {
         let now = self.now_ms();
-        mutations::set_tags(&mut self.conn, uuid, tags, now)?;
+        mutations::set_tags(&mut self.conn, &*self.field_protector, uuid, tags, now)?;
         crate::reconcile::sweep_conflict_rows_after_commit(self, uuid);
         // Two events: the tag set changed (`TagsChanged`), and the
         // entry's `modified_at` was bumped (`EntriesUpdated`). Frontends
@@ -699,7 +712,15 @@ impl Engine {
         bytes: &[u8],
     ) -> Result<(), EngineError> {
         let now = self.now_ms();
-        mutations::set_attachment(&mut self.conn, uuid, name, bytes, now, DEFAULT_LIMIT_BYTES)?;
+        mutations::set_attachment(
+            &mut self.conn,
+            &*self.field_protector,
+            uuid,
+            name,
+            bytes,
+            now,
+            DEFAULT_LIMIT_BYTES,
+        )?;
         crate::reconcile::sweep_conflict_rows_after_commit(self, uuid);
         self.emit(ChangeEvent::AttachmentsChanged(vec![uuid]));
         Ok(())
@@ -714,7 +735,7 @@ impl Engine {
     /// - [`EngineError::Sqlite`].
     pub fn remove_attachment(&mut self, uuid: Uuid, name: &str) -> Result<(), EngineError> {
         let now = self.now_ms();
-        mutations::remove_attachment(&mut self.conn, uuid, name, now)?;
+        mutations::remove_attachment(&mut self.conn, &*self.field_protector, uuid, name, now)?;
         crate::reconcile::sweep_conflict_rows_after_commit(self, uuid);
         self.emit(ChangeEvent::AttachmentsChanged(vec![uuid]));
         Ok(())
@@ -1107,35 +1128,20 @@ impl Engine {
         let record = &versions.newest(version)?.record;
         let indices: Vec<u32> = versions.matching(version).iter().map(|v| v.index).collect();
 
-        let now =
-            chrono::DateTime::from_timestamp_millis(self.now_ms()).unwrap_or_else(chrono::Utc::now);
-        // Holds only the entry's tombstone list, for the merge crate to add
-        // to.
-        let mut holder = keepass_core::model::Entry::empty(record.id);
-        holder
-            .custom_data
-            .extend(crate::reads::entry_custom_data_item(
-                &self.conn,
-                entry_uuid,
-                keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY,
-            )?);
-        keepass_merge::add_history_tombstone(
-            &mut holder,
-            record,
+        let tombstones = crate::history_version::tombstones_with(
+            &self.conn,
+            entry_uuid,
+            [&**record],
             &versions.binaries,
-            keepass_merge::TombstoneReason::UserDelete,
-            None,
-            now,
-        )
-        .map_err(|keepass_merge::TombstoneError::Parse(_)| {
-            EngineError::HistoryTombstonesUnreadable
-        })?;
+            keepass_merge::TombstoneKind::Removed,
+            self.now_ms(),
+        )?;
         mutations::delete_history_versions(
             &mut self.conn,
             entry_uuid,
             projected_at_seq,
             &indices,
-            &holder.custom_data,
+            tombstones.as_ref(),
         )?;
         self.emit(ChangeEvent::EntriesUpdated(vec![entry_uuid]));
         Ok(())
@@ -1197,7 +1203,6 @@ impl Engine {
         // `restore_entry_from_history`).
         let projected_at_seq = self.persistence_state()?.mutation_seq;
         let history_index = self.history_versions(entry_uuid)?.newest(version)?.index;
-        let max_items = crate::meta::read_history_max_items(&self.conn)?;
         let now = self.now_ms();
         mutations::restore_entry_from_history(
             &mut self.conn,
@@ -1206,7 +1211,6 @@ impl Engine {
             entry_uuid,
             projected_at_seq,
             history_index,
-            max_items,
             now,
         )?;
         crate::reconcile::sweep_conflict_rows_after_commit(self, entry_uuid);

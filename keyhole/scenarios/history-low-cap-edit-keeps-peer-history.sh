@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 #
 # An edit on a copy that holds a low history cap must not delete history on the
-# other copies. History tombstones are grow-only, and every copy applies them
-# whatever its own cap, so a tombstone means "gone everywhere". The edit path
-# trims an entry's history to the copy's OWN cap; if it tombstoned what it
-# trimmed, one copy at cap 0 (another client's setting, say) would delete every
-# old version on every copy at its next edit. The caps converge on the more
-# generous one, so only the trim in a merge with ANOTHER copy, at that merged
-# cap, may write a tombstone. The edit path trims locally and nothing more.
+# other copies. The edit trims an entry's history to the copy's OWN cap and notes
+# each version it drops on the entry's tombstone list, as trimmed. Every copy
+# takes such a note, but none drops a version for it, so one copy at cap 0
+# (another client's setting, say) can't delete the old versions the others keep.
+# The caps converge on the more generous one, which each copy trims to itself.
 #
 # What we assert, across a fresh disk read:
 #   1. A (cap 1) edits; after A and B (cap 10) sync both ways, B still holds
@@ -15,11 +13,9 @@
 #      Cap 1 rather than 0 keeps the version B holds in A's history, so B's
 #      merge finds the common ancestor and takes A's edit; at cap 0 the merge
 #      parks a conflict instead, which this scenario isn't about.
-#   2. Control: the post-merge trim still tombstones. With both caps lowered to
-#      2, A's next edit trims locally, B's merge with A trims the union to 2 and
-#      tombstones the rest, and a third copy C (cap 10, holding every old
-#      version) loses them on pulling B. Only a tombstone can do that: C's merged
-#      cap stays 10, so C trims nothing itself.
+#   2. Nor do two copies that share a low cap delete them on a third. With both
+#      caps lowered to 2, B's merge with A trims the union to 2, and a third copy
+#      C (cap 10, holding every old version) still has them all on pulling B.
 
 set -euo pipefail
 
@@ -60,7 +56,7 @@ ha="$(hist_users "$A" "$uuid")"; hb="$(hist_users "$B" "$uuid")"
 [ "$hb" = "v0 v1 v2 v3" ] || { echo "FAIL: A's edit at cap 1 deleted history on B — B=[$hb] (expected v0 v1 v2 v3)"; exit 1; }
 [ "$ha" = "$hb" ] || { echo "FAIL: A did not get its old versions back — A=[$ha] B=[$hb]"; exit 1; }
 
-# ── 2. Control: a merge with another copy, at the merged cap, still tombstones ──
+# ── 2. Two copies at a low cap delete nothing on a third ───────────────
 cp "$B" "$C"   # C keeps cap 10 and every old version
 "$KEYHOLE" set-history-max "$A" 2 >/dev/null
 "$KEYHOLE" set-history-max "$B" 2 >/dev/null
@@ -73,6 +69,6 @@ rm -rf "$B.mirror" "$C.mirror"   # honest disk read
 
 hb="$(hist_users "$B" "$uuid")"; hc="$(hist_users "$C" "$uuid")"
 [ "$hb" = "v3 v4" ] || { echo "FAIL: B's merge didn't trim the union to the merged cap of 2 — B=[$hb] (expected v3 v4)"; exit 1; }
-[ "$hc" = "v3 v4" ] || { echo "FAIL: the post-merge trim's tombstones didn't reach C (cap 10) — C=[$hc] (expected v3 v4)"; exit 1; }
+[ "$hc" = "v0 v1 v2 v3 v4" ] || { echo "FAIL: two copies at cap 2 deleted history on C (cap 10) — C=[$hc] (expected v0 v1 v2 v3 v4)"; exit 1; }
 
-echo "PASS: an edit at a low cap deletes no history on other copies, and the post-merge trim at the merged cap still propagates as tombstones, survives a fresh disk read"
+echo "PASS: neither an edit at a low cap nor two copies that share one delete history on other copies, survives a fresh disk read"

@@ -129,13 +129,16 @@ username_conflict nohistory
 xc edit --url https://example.com "$V" Shared
 expect_held "$V"
 # With no history, no copy says which came first, so the address clashes too:
-# two questions, one after the other. Neither value goes while unanswered.
+# two questions, one after the other. Neither value goes while unanswered, and
+# the address, once answered, isn't part of the second.
 "$KEYHOLE" resolve "$V" --entry "$id" --choose remote >/dev/null || fail "$CASE: resolve the address"
 file_has "$V" https://example.com
 expect_theirs "$V" theirs
 xc_resave "$V"
 expect_theirs "$V" theirs
-"$KEYHOLE" resolve "$V" --entry "$id" --choose remote --field URL=local >/dev/null || fail "$CASE: resolve the name"
+"$KEYHOLE" show-conflict "$V" --entry "$id" --fields | grep "^  field URL" >/dev/null \
+    && fail "$CASE: the address is asked about again"
+"$KEYHOLE" resolve "$V" --entry "$id" --choose remote >/dev/null || fail "$CASE: resolve the name"
 expect_ended "$V"
 file_has "$V" theirs
 file_has "$V" https://example.com

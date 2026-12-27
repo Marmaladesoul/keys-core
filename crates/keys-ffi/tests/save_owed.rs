@@ -249,7 +249,7 @@ async fn an_entry_with_a_damaged_deletion_record_is_merged() {
         kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
             e.set_title("theirs");
             e.custom_data_mut().push(CustomDataItem::new(
-                "keys.history_tombstones.v1".to_owned(),
+                "keys.history_tombstones.v2".to_owned(),
                 "not a list this build can read".to_owned(),
                 None,
             ));
