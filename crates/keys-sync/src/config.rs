@@ -136,7 +136,7 @@ pub const FLEET_OTHERS_ALLOWANCE: Rate = FLEET_WRITER_ALLOWANCE;
 /// 10.3 MB.
 const FRIENDSHIP_BURST_BYTES: u64 = 12 * 1024 * 1024;
 /// What a friend's known devices, together, may cost a friendship's reads:
-/// [`FRIENDSHIP_BURST_BYTES`] at once, then 1 MiB an hour. This account's
+/// 12 MiB at once, then 1 MiB an hour. This account's
 /// own writers there are never charged.
 pub const FRIENDSHIP_FRIEND_ALLOWANCE: Rate = Rate {
     burst: FRIENDSHIP_BURST_BYTES / ALLOWANCE_UNIT_BYTES,

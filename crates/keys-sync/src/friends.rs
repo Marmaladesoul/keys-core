@@ -412,7 +412,7 @@ pub(crate) async fn read<T: Transport>(
         allowances: Some(input.allowances),
     };
     let mut fetching = input.fetching.lock().await;
-    fetching.exempt = input.our_writers.clone();
+    fetching.exempt.clone_from(&input.our_writers);
     // Taken afresh: a writer unknown before may be the friend's now.
     fetching.unknown.clear();
     let others = Writers::Except(known);
@@ -504,7 +504,7 @@ pub(crate) async fn hold<T: Transport>(
         allowances: Some(allowances),
     };
     let mut fetching = fetching.lock().await;
-    fetching.exempt = our_writers.clone();
+    fetching.exempt.clone_from(&our_writers);
     let others = Writers::Except(our_writers);
     let keys = &wanted.wanted;
     let unknown = look_at(&transport, doc, keys, &others, &Turn::default(), limits).await?;

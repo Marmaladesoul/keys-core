@@ -2268,6 +2268,36 @@ mod tests {
         }
     }
 
+    /// Known writers that share an allowance wait together once it is
+    /// spent; exempt ones are never charged nor held back.
+    #[tokio::test(start_paused = true)]
+    async fn known_writers_together_wait_and_exempt_ones_never_do() {
+        let limits = metered(2);
+        let mut fetching = Fetching::known_together();
+        fetching.exempt.insert(author(3));
+        // A KiB each: writers 1 and 2 share two KiB; writer 3 is exempt.
+        let mut waiting = entries_of(1, 2, 1024);
+        waiting.extend(entries_of(2, 1, 1024));
+        waiting.extend(entries_of(3, 3, 1024));
+        let writers = waiting.iter().map(|e| e.author).collect();
+        fetching.take_on(&waiting, &writers);
+        let now = Instant::now();
+        let mut started = Vec::new();
+        while let Some(index) = fetching.next(&waiting, limits, now) {
+            let entry = waiting.remove(index);
+            started.push(entry.author);
+            let task = fetching.running.spawn(std::future::pending());
+            let charged = fetching.charge(&entry, limits, now);
+            assert_eq!(charged.is_none(), entry.author == author(3));
+            fetching.under_way(&entry, PATIENCE, &task, charged);
+        }
+        let exempt = started.iter().filter(|w| **w == author(3)).count();
+        let shared = started.len() - exempt;
+        assert_eq!(shared, 2, "two KiB between writers 1 and 2: {started:?}");
+        assert_eq!(exempt, 3);
+        assert!(!fetching.over_allowance.contains(&author(3)));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_writer_past_its_allowance_waits_and_its_failures_cost_nothing() {
         let limits = metered(2);

@@ -633,10 +633,7 @@ impl<B: TransportBinder> Actor<B> {
             tunables.friendship_read_deadline,
         );
         let interval = tunables.fleet_read_interval;
-        let allowances = Allowances {
-            writer: tunables.friendship_friend_allowance,
-            others: tunables.friendship_others_allowance,
-        };
+        let allowances = friendship_allowances(tunables);
         let me = self.me.clone();
         let Some(session) = self.friends.sessions.get_mut(&person) else {
             return;
@@ -1348,4 +1345,13 @@ async fn join<T: Transport>(
         .await
         .unwrap_or(Err(TransportError::Failed))
         .map(|_| ())
+}
+
+/// What a friendship's fetches may cost: the friend's known devices one
+/// allowance between them, its unknown writers another.
+fn friendship_allowances(tunables: &crate::config::Tunables) -> Allowances {
+    Allowances {
+        writer: tunables.friendship_friend_allowance,
+        others: tunables.friendship_others_allowance,
+    }
 }
