@@ -968,6 +968,9 @@ impl IrohNode {
             .await
             .context("creating an author")
             .map_err(SyncError::from)?;
+        // The default-author file is written at once: the author it names
+        // must already be in the store, or the node can't start.
+        self.commit_docs().await?;
         api.author_set_default(new)
             .await
             .context("setting the default author")
@@ -979,7 +982,7 @@ impl IrohNode {
                 .context("deleting a replaced author")
                 .map_err(SyncError::from)?;
         }
-        Ok(())
+        self.commit_docs().await
     }
 
     /// List every entry visible in the named doc, deleted ones excepted.
@@ -2232,7 +2235,7 @@ impl IrohNode {
     }
 
     /// Commits the blob store's pending writes to disk. It holds them for up
-    /// to half a second to batch them, and a crash in that time loses them:
+    /// to a second to batch them, and a crash in that time loses them:
     /// content a peer may already have been told is here.
     async fn commit_blobs(&self) -> Result<()> {
         self.blobs_store
@@ -2263,7 +2266,8 @@ const DEFAULT_AUTHOR_FILE: &str = "default-author";
 
 /// Spawns the docs protocol on `doc_dir` as `Docs::persistent(doc_dir)`
 /// does, and gives back the handle of its store too: the builder keeps that
-/// to itself, and it is the only way to commit the store.
+/// to itself, and it is the only way to commit the store. A copy of the
+/// builder's `spawn`: compare it with iroh-docs' again at each upgrade.
 async fn spawn_docs(
     doc_dir: &std::path::Path,
     protect: ProtectCallbackHandler,
