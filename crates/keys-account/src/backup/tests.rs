@@ -879,7 +879,6 @@ fn a_replacement_signed_again_is_the_same_link() {
             &recovery,
             &new,
             &OLD_DOC,
-            1,
             &fleet_key,
             &NEW_DOC,
             &remover,

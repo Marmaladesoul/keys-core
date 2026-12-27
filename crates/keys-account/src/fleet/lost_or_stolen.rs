@@ -55,13 +55,14 @@ use std::collections::BTreeSet;
 use keys_pairing::AccountKeys;
 
 use super::read::FleetView;
-use super::record::{DeviceId, FleetRecord, RecordError, Tombstone, VaultId};
+use super::record::{DeviceId, FleetRecord, Tombstone, VaultId};
 use super::removal::{
     Counted, NewFleet, ReadCompleteness, RekeyedVault, RemovalRefused, Remover, ahead_of_index,
     carry_members, check_new_document, check_vaults, rekey, settable,
 };
 use super::replacement::{
-    AccountReplacement, CodeAuthority, ReplacementAuthority, ReplacementSigner, SealedAccountKeys,
+    AccountReplacement, CodeAuthority, REPLACEMENT_EPOCH, ReplacementAuthority, ReplacementSigner,
+    SealedAccountKeys,
 };
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::DeviceEnrolment;
@@ -94,8 +95,7 @@ pub struct LostOrStolenPlan {
 }
 
 /// What replacing the account's keys writes, run by the device `by` (its
-/// account keys the ones being replaced), which has accepted fleet epochs
-/// up to `accepted_epoch`, as read from the old document (`old`, a fresh
+/// account keys the ones being replaced), as read from the old document (`old`, a fresh
 /// read by `by`), with the new keys `new_account`, the devices the user
 /// chose to remain `survivors` (`by` remains whether named or not), the new
 /// fleet document `new_fleet` and the vaults re-keyed for it, `rekeyed`.
@@ -140,7 +140,6 @@ pub struct LostOrStolenPlan {
 #[allow(clippy::too_many_arguments)]
 pub fn plan_lost_or_stolen(
     old: &FleetView,
-    accepted_epoch: u64,
     by: &Remover<'_>,
     new_account: &NewAccount<'_>,
     survivors: &[DeviceId],
@@ -157,10 +156,6 @@ pub fn plan_lost_or_stolen(
     let recovery = by.account.recovery_public_key();
     let signer = signer(old, by, new_account, survivors, new_fleet)?;
     let by_id = by.enrolment.device_id();
-    // The epoch comes from what this device accepted, not from the read:
-    // the old identity key can sign a successor naming this document at any
-    // epoch (or, sharing an honest one's slot, a lower one), so a read's own
-    // epoch is the thief's to choose.
     check_new_document(old, new_fleet, &write_access)?;
 
     let remaining = remaining(old, by.enrolment, survivors)?;
@@ -196,14 +191,12 @@ pub fn plan_lost_or_stolen(
         return Err(RemovalRefused::VaultsNotRekeyed(not_rekeyed));
     }
 
-    let epoch = accepted_epoch.checked_add(1).ok_or(RecordError::Invalid)?;
     let replacement = AccountReplacement::sign(
         signer,
         &old_identity,
         &recovery,
         new_account.keys,
         &old.doc_id,
-        epoch,
         new_fleet.key,
         &new_fleet.doc_id,
         by.enrolment,
@@ -248,7 +241,7 @@ pub fn plan_lost_or_stolen(
         &write_access,
     )?;
     Ok(LostOrStolenPlan {
-        epoch,
+        epoch: REPLACEMENT_EPOCH,
         replacement,
         old_doc,
         new_doc,

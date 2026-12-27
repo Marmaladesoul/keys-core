@@ -327,7 +327,8 @@ pub struct FleetRecord {
     /// The highest fleet epoch this device has accepted for the account:
     /// `None` for a document just named, which accepted none, and a move's
     /// epoch once the client names the move (never raised from a read). A
-    /// successor at or below it is refused.
+    /// successor at or below it is refused, unless it replaces the account's
+    /// keys, which starts the epochs again.
     pub accepted_epoch: Option<u64>,
     /// When this device took up the move that made this its fleet document,
     /// in milliseconds since the Unix epoch: the document the move left is

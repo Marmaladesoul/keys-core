@@ -1118,7 +1118,6 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
                 &fleet.account.recovery_public_key(),
                 &fleet.account.replaced().expect("rng"),
                 &DOC,
-                u64::MAX,
                 &fleet.key,
                 &VAULT_DOC,
                 &fleet.alice.enrolment,

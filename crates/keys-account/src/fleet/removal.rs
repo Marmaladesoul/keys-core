@@ -137,8 +137,8 @@ pub enum RemovalRaced {
     /// Lost or Stolen replaced the account's keys from the old document,
     /// which outranks this removal's successor: every device still reading
     /// the old document follows the replacement, and this device, like every
-    /// device that followed this removal, has accepted its epoch already and
-    /// pairs again. One the user didn't run, signed by the old identity key
+    /// device that followed this removal, no longer reads the old document
+    /// and pairs again. One the user didn't run, signed by the old identity key
     /// rather than the recovery key, means that key is in someone else's
     /// hands: the user runs Lost or Stolen from this removal's new document
     /// instead.

@@ -30,7 +30,9 @@
 //!   check names.
 //!
 //! A device follows a successor only if its epoch is above every fleet
-//! epoch the device has accepted, and only to a key and document the
+//! epoch the device has accepted (or it belongs to a replacement of the
+//! account's keys, which starts the epochs again:
+//! [`super::replacement::REPLACEMENT_EPOCH`]), and only to a key and document the
 //! account's check names ([`super::read::FleetView::open_successor`]), so
 //! nobody can lead it back to an older document, or on to a document the
 //! account didn't sign for, whatever envelopes they write.

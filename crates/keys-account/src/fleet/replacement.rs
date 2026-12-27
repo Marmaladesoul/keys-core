@@ -23,7 +23,7 @@
 //!
 //! **Ranking.** A recovery-signed replacement outranks any other, then one
 //! the old identity key signed, then a plain successor; within one
-//! authority the higher epoch, then check. Only a recovery-signed
+//! authority the higher check. Only a recovery-signed
 //! replacement reinstates: the device that ran it, and the remaining
 //! devices it seals the new fleet key to, count for following it even where
 //! the old identity key (which the lost device holds) has tombstoned them.
@@ -31,6 +31,13 @@
 //! current devices, as a plain successor does; and as the lost device holds
 //! that key too, it can race one of its own, which only the recovery code
 //! then outranks.
+//!
+//! **A replacement starts the account's fleet epochs again**
+//! ([`REPLACEMENT_EPOCH`]). Epochs order the moves one identity key signs,
+//! and a replacement is the last thing that key's account reads: it names
+//! the identity key it replaces and the document it leaves, so nothing it
+//! says can count anywhere the account goes afterwards. So however high the
+//! old key took the count, the account can always be moved off it.
 //!
 //! **Sealed account keys** ([`SealedAccountKeys`]): the device that replaces
 //! the account's identity and encryption keys seals the new ones to each
@@ -114,6 +121,9 @@ const REPLACEMENT_FIXED_BYTES: usize = SIGNING_PUBLIC_KEY_BYTES
 /// it among them: enough for an account of the most devices it supports
 /// ([`super::MAX_ACCOUNT_DEVICES`]) to lose one and keep the rest.
 pub const MAX_SURVIVORS: usize = 15;
+/// The fleet epoch of the document a replacement moves the account to: the
+/// first one a move leads to. No replacement has another.
+pub const REPLACEMENT_EPOCH: u64 = 1;
 /// The longest replacement: one the recovery key signed, naming the most
 /// survivors.
 pub(crate) const MAX_REPLACEMENT_BYTES: usize =
@@ -404,7 +414,7 @@ impl AccountReplacement {
     /// The replacement of the account whose identity key is `old_identity`
     /// and recovery key `recovery` by `new`, signed by `signer`: the
     /// successor to document `previous`, naming document `doc_id` under
-    /// fleet key `key` at fleet epoch `epoch`, run by the device enrolled as
+    /// fleet key `key` at [`REPLACEMENT_EPOCH`], run by the device enrolled as
     /// `remover` (under `old_identity`), with `survivors` (`remover` among
     /// them) remaining.
     ///
@@ -424,7 +434,6 @@ impl AccountReplacement {
         recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
         new: &AccountKeys,
         previous: &[u8; DOC_ID_BYTES],
-        epoch: u64,
         key: &FleetKey,
         doc_id: &[u8; DOC_ID_BYTES],
         remover: &DeviceEnrolment,
@@ -446,7 +455,7 @@ impl AccountReplacement {
         {
             return Err(RecordError::Invalid.into());
         }
-        let successor = FleetSuccessor::sign(new, previous, epoch, key, doc_id)?;
+        let successor = FleetSuccessor::sign(new, previous, REPLACEMENT_EPOCH, key, doc_id)?;
         let mut replacement = Self {
             identity: public.identity,
             encryption: public.encryption,

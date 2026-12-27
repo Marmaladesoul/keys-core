@@ -64,8 +64,6 @@ const NEXT_TICKET: &[u8] = b"docaaaaticketforthenextfleetdocument";
 const REPLACED_DOC: [u8; 32] = [0xf3; 32];
 const REPLACED_TICKET: &[u8] = b"docaaaaticketforthereplaceddocument";
 const OLD_KEY_DOC: [u8; 32] = [0xf4; 32];
-/// Lost or Stolen's fleet epoch: above the plain successor's.
-const REPLACED_EPOCH: u64 = 2;
 /// The backup generation the recovery code signs into its replacement: the
 /// one after a first set-up's.
 const CODE_GENERATION: u32 = 1;
@@ -463,7 +461,6 @@ fn fixture() -> &'static Fixture {
                 &recovery.public_key(),
                 &new_keys,
                 &DOC,
-                REPLACED_EPOCH,
                 key,
                 &doc_id,
                 alice_enrolment,
@@ -586,8 +583,11 @@ fn fixture() -> &'static Fixture {
             "the recovery key's replacement outranks the old identity key's"
         );
         assert_eq!(
-            read.view.successor.as_deref().map(|s| s.epoch()),
-            Some(REPLACED_EPOCH),
+            read.view.successor.as_deref().map(FleetSuccessor::check),
+            read.view
+                .replacing
+                .as_deref()
+                .map(|r| r.successor().check()),
             "and the plain successor"
         );
         assert_eq!(

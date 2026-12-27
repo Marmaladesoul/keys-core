@@ -75,7 +75,8 @@
 //!   account's successor records leaving this document, the same one on
 //!   every reader that has them all; a device follows it only to a key and
 //!   document it names, and
-//!   only above every fleet epoch it has accepted
+//!   only above every fleet epoch it has accepted, or if it replaces the
+//!   account's keys
 //!   ([`FleetView::open_successor`]).
 //! - **A removed device's successor secrets aren't kept.**
 //!
@@ -1009,8 +1010,8 @@ impl FleetView {
     ///
     /// # Errors
     /// [`SuccessorRefused::NoSuccessor`] if there is none,
-    /// [`SuccessorRefused::Stale`] if its epoch isn't above
-    /// `accepted_epoch`, [`SuccessorRefused::NothingOpens`] if nothing
+    /// [`SuccessorRefused::Stale`] if it is no replacement and its epoch
+    /// isn't above `accepted_epoch`, [`SuccessorRefused::NothingOpens`] if nothing
     /// sealed for `me` opens to what it names.
     pub fn open_successor(
         &self,
@@ -1022,7 +1023,8 @@ impl FleetView {
             .successor
             .as_deref()
             .ok_or(SuccessorRefused::NoSuccessor)?;
-        if successor.epoch() <= accepted_epoch {
+        // A replacement starts the epochs again, whatever was accepted.
+        if self.replacing.is_none() && successor.epoch() <= accepted_epoch {
             return Err(SuccessorRefused::Stale {
                 epoch: successor.epoch(),
                 accepted: accepted_epoch,
@@ -1899,8 +1901,8 @@ struct Successors {
 
 /// The account's keys replaced from document `doc_id`, if they have been:
 /// the highest of the authorised replacements leaving it, recovery-signed
-/// above signed by the old identity key, then by epoch, then check, then
-/// subject (so a twin, the same successor signed again, can't flap). Its
+/// above signed by the old identity key, then by check, then subject
+/// (so a twin, the same successor signed again, can't flap). Its
 /// remover's enrolment travels in it, so it counts for following the
 /// replacement even if the old identity key signed an enrolment clashing
 /// with it, and, under the recovery key, even if that key tombstoned the
@@ -1925,11 +1927,9 @@ pub(super) fn highest_replacement<'a>(
 ) -> Option<AccountReplacement> {
     replacements
         .max_by_key(|replacement| {
-            let successor = replacement.successor();
             (
                 replacement.authority(),
-                successor.epoch(),
-                successor.check(),
+                replacement.successor().check(),
                 replacement.subject(),
             )
         })
