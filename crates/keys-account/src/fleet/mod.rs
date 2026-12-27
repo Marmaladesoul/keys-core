@@ -62,7 +62,9 @@ pub use index::{
 pub use intent::{DeviceSwitch, SwitchIntent};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
 pub use limits::{AccountFull, MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS};
-pub use lost_or_stolen::{LostOrStolenPlan, NewAccount, plan_lost_or_stolen};
+pub use lost_or_stolen::{
+    LeftOutVault, LostOrStolenPlan, NewAccount, plan_lost_or_stolen, vaults_left_out,
+};
 pub use password::{MAX_VAULT_PASSWORD_BYTES, PasswordSlot, PasswordVersion, VaultPassword};
 pub use people::{
     InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRemoved,

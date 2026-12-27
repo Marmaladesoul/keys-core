@@ -251,6 +251,52 @@ pub fn plan_lost_or_stolen(
     })
 }
 
+/// A vault a replacement of the account's keys leaves out of the new
+/// document ([`vaults_left_out`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOutVault {
+    pub vault_id: VaultId,
+    /// The remaining devices that say themselves they hold it, ascending:
+    /// run from one of these, a replacement could keep it. None, if only
+    /// devices that go, or nobody, may hold it.
+    pub held_by: Vec<DeviceId>,
+}
+
+/// The vaults of `old` a replacement would leave out, in ascending order of
+/// id, if it re-keyed `rekeyed` and kept `survivors`: for a client to show
+/// before it starts, while the user can still run it from another device.
+///
+/// Whoever holds the old identity key can index vaults of its own, which are
+/// listed with nobody holding them: only what a remaining device signed
+/// itself counts in [`LeftOutVault::held_by`].
+#[must_use]
+pub fn vaults_left_out(
+    old: &FleetView,
+    rekeyed: &BTreeSet<VaultId>,
+    survivors: &[DeviceId],
+) -> Vec<LeftOutVault> {
+    let mut left_out: Vec<LeftOutVault> = old
+        .vaults
+        .iter()
+        .filter(|vault| !rekeyed.contains(&vault.vault_id))
+        .map(|vault| {
+            let mut held_by: Vec<DeviceId> = vault
+                .holdings
+                .iter()
+                .filter(|(device, holding)| survivors.contains(device) && holding.has_secrets)
+                .map(|(device, _)| *device)
+                .collect();
+            held_by.sort_unstable();
+            LeftOutVault {
+                vault_id: vault.vault_id,
+                held_by,
+            }
+        })
+        .collect();
+    left_out.sort_unstable_by_key(|vault| vault.vault_id);
+    left_out
+}
+
 /// What signs the replacement: the recovery key, or without it the old
 /// identity key, which then can't reinstate a removed remover or survivor.
 fn signer<'a>(
