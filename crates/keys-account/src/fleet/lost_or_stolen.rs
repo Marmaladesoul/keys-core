@@ -32,8 +32,9 @@
 //!    own, and only the recovery code then outranks that.
 //! 4. **The new document is the new identity key's**: the successor that
 //!    names it, the remaining devices' enrolments and nothing of any other
-//!    device, the vaults' epochs, carried members and the People's pins and
-//!    retirements signed again, the re-keyed vaults, the vaults' remaining
+//!    device, none of the People's pins, retirements, removals or links (the
+//!    user verifies them again), the vaults' epochs and carried members
+//!    signed again, the re-keyed vaults, the vaults' remaining
 //!    holders, the new account keys sealed to each remaining device
 //!    ([`SealedAccountKeys`]), and what any device may set.
 //!
@@ -393,7 +394,13 @@ fn new_document(
                     FleetRecord::Enrolment(_)
                     | FleetRecord::Tombstone(_)
                     | FleetRecord::FleetSuccessor(_)
-                    | FleetRecord::AccountReplacement(_) => false,
+                    | FleetRecord::AccountReplacement(_)
+                    // The old identity key's word on who the account's
+                    // People are is whoever has the lost device's to give.
+                    | FleetRecord::PersonPin(_)
+                    | FleetRecord::PersonRetired(_)
+                    | FleetRecord::PersonRemoved(_)
+                    | FleetRecord::FriendshipLink(_) => false,
                     FleetRecord::CarriedMembers(carried) => {
                         !replaced(&carried.vault_id()) && ahead_of_index(old, carried)
                     }
