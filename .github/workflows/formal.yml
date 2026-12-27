@@ -3,7 +3,11 @@
 #
 # ProVerif is built from the official INRIA release tarball, pinned by
 # SHA-256, without the interactive simulator (which would pull in GTK), on a
-# pinned runner image so the OCaml that builds it doesn't move unannounced. The
+# pinned runner image so the OCaml that builds it doesn't move unannounced.
+# The tarball is fetched from opam's archive, which serves files by their
+# SHA-256, and kept in the Actions cache under its version and SHA-256, so an
+# outage at either site doesn't block a run once it's cached. The checksum is
+# checked on every run, cached or not. The
 # build takes about a minute; the models take about twenty minutes of CPU,
 # spread across the runner's cores (about six minutes of wall time).
 #
@@ -67,13 +71,27 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends ocaml ocaml-findlib ocamlbuild
 
+      - name: Cache the ProVerif tarball
+        id: proverif-tarball
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/proverif-tarball
+          key: proverif-tarball-${{ env.PROVERIF_VERSION }}-${{ env.PROVERIF_SHA256 }}
+
+      - name: Fetch the ProVerif tarball
+        if: steps.proverif-tarball.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/proverif-tarball"
+          curl -fsSL -o "$RUNNER_TEMP/proverif-tarball/proverif.tar.gz" \
+            "https://opam.ocaml.org/cache/sha256/${PROVERIF_SHA256:0:2}/${PROVERIF_SHA256}"
+
       - name: Build ProVerif
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          curl -fsSL -o proverif.tar.gz "https://proverif.inria.fr/proverif${PROVERIF_VERSION}.tar.gz"
-          echo "${PROVERIF_SHA256}  proverif.tar.gz" | sha256sum -c -
-          tar xzf proverif.tar.gz
+          echo "${PROVERIF_SHA256}  proverif-tarball/proverif.tar.gz" | sha256sum -c -
+          tar xzf proverif-tarball/proverif.tar.gz
           cd "proverif${PROVERIF_VERSION}"
           ./build -nointeract
           echo "PROVERIF=$PWD/proverif" >> "$GITHUB_ENV"
