@@ -49,7 +49,7 @@ digest-oracle.sh 1
 dirty-watermark.sh 1
 discard-group.sh 13
 dissolve-after-mirror-moved.sh 1
-durable-before-told.sh 15
+durable-before-told.sh 25
 edit-recycled-stays-in-bin.sh 4
 empty-bin-propagates.sh 4
 ensure-bin-on-add.sh 1

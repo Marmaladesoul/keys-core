@@ -2,8 +2,9 @@
 //! done is on disk when it says so.
 //!
 //! `durable-write` binds a node on `dir`'s stores, makes a document and
-//! prints `write: created doc=<id>`, then writes one entry and prints
-//! `write: wrote doc=<id> hash=<hash>`. With `--stop-after replaced` it
+//! prints `write: created doc=<id>`, then writes `--writes` entries and
+//! prints `write: wrote doc=<id> hash=<hash of the last> writes=<n>
+//! took_ms=<ms>`. With `--stop-after replaced` it
 //! instead replaces the node's author and prints
 //! `write: replaced author=<id>`. After the line `--stop-after` names it
 //! waits, still running, for the scenario to kill it: a crash at the moment
@@ -60,7 +61,7 @@ async fn bind(dir: &Path) -> Result<std::sync::Arc<IrohNode>> {
     .await?)
 }
 
-pub async fn write(dir: &Path, stop_after: StopAfter) -> Result<()> {
+pub async fn write(dir: &Path, stop_after: StopAfter, writes: usize) -> Result<()> {
     let node = bind(dir).await?;
     if stop_after == StopAfter::Replaced {
         node.replace_author().await?;
@@ -71,12 +72,29 @@ pub async fn write(dir: &Path, stop_after: StopAfter) -> Result<()> {
     let doc = node.create_doc().await?;
     println!("write: created doc={doc}");
     if stop_after == StopAfter::Wrote {
-        // Any content will do: each run has stores of its own.
-        let value: Vec<u8> = doc.bytes().cycle().take(ENTRY_BYTES).collect();
-        let hash = node
-            .set_entry(doc.clone(), ENTRY_KEY.to_vec(), value)
-            .await?;
-        println!("write: wrote doc={doc} hash={hash}");
+        let started = std::time::Instant::now();
+        let mut hash = String::new();
+        for n in 1..=writes {
+            // The last is the entry `durable-check` looks for; the others
+            // are each under a key and with content of their own.
+            let key = if n == writes {
+                ENTRY_KEY.to_vec()
+            } else {
+                format!("bulk-{n}").into_bytes()
+            };
+            // Any content will do: each run has stores of its own.
+            let value: Vec<u8> = n
+                .to_string()
+                .bytes()
+                .chain(doc.bytes().cycle())
+                .take(ENTRY_BYTES)
+                .collect();
+            hash = node.set_entry(doc.clone(), key, value).await?;
+        }
+        println!(
+            "write: wrote doc={doc} hash={hash} writes={writes} took_ms={}",
+            started.elapsed().as_millis()
+        );
     }
     tokio::time::sleep(WAIT_TO_BE_KILLED).await;
     anyhow::bail!("nobody stopped the writer")
