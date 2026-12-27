@@ -1758,29 +1758,6 @@ impl Engine {
         crate::conflict_rows::conflict_owners_for(self.conn(), entry_uuid)
     }
 
-    /// Dismiss the held-conflict badge on `entry_uuid` by dropping its owner
-    /// (`conflict_*`) rows across every peer. A version held from the vault's
-    /// own file stays, and the badge with it, as it may be nowhere else: only
-    /// [`Self::apply_conflict_resolution`] ends that one. Cross-peer
-    /// convergence is driven separately by the `keys.conflict_resolutions.v1`
-    /// record that [`Self::apply_conflict_resolution`] writes.
-    ///
-    /// Idempotent: a no-op (returns 0) on entries with no stored conflict
-    /// rows. `now` is unused — retained for FFI-signature stability.
-    ///
-    /// Returns the number of `conflict_entry` rows removed.
-    ///
-    /// # Errors
-    ///
-    /// - [`EngineError::Sqlite`] on storage failure.
-    pub fn clear_parked_conflict_marker(
-        &mut self,
-        entry_uuid: uuid::Uuid,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<u32, EngineError> {
-        reconcile::clear_parked_conflict_marker(self, entry_uuid, now)
-    }
-
     /// HMAC-SHA-256 a plaintext under this vault's persistent
     /// fingerprint key. `plaintext` is a password's bytes, which are UTF-8:
     /// entry revisions use the same key over input opening with `0xFF`,

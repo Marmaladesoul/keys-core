@@ -1797,18 +1797,6 @@ impl Engine {
         self.with_engine(|e| Ok(e.conflict_owners(u)?))
     }
 
-    /// Dismiss the held-conflict badge on `entry_uuid` locally by dropping its
-    /// peers' stored `conflict_*` owner rows. A version held from the vault's
-    /// own file stays, and the badge with it, as it may be nowhere else.
-    /// Cross-peer convergence is driven by
-    /// the resolution record [`Self::apply_conflict_resolution`] writes — not
-    /// by this call. See
-    /// [`keys_engine::Engine::clear_parked_conflict_marker`].
-    pub fn clear_parked_conflict_marker(&self, entry_uuid: String) -> Result<u32, EngineError> {
-        let u = parse_uuid(&entry_uuid, "entry")?;
-        self.with_engine_mut(|e| Ok(e.clear_parked_conflict_marker(u, chrono::Utc::now())?))
-    }
-
     /// Peek the stashed [`ConflictPayloadFfi`] for `id` without
     /// consuming it.
     ///

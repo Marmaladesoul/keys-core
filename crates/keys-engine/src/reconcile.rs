@@ -1607,26 +1607,3 @@ pub(crate) fn entries_with_parked_conflict(
 ) -> Result<Vec<uuid::Uuid>, EngineError> {
     conflict_rows::parked_conflict_uuids(engine.conn())
 }
-
-/// Dismiss the held-conflict badge on the named entry locally by dropping its
-/// owner (`conflict_*`) rows across every peer. Not a version held from the
-/// vault's own file, which may be nowhere else: that one stays, and the badge
-/// with it, until the user resolves it.
-///
-/// This is the **local** dismissal half of hold-open: clearing the rows drops
-/// the entry from the owner-rows badge query immediately on this device.
-/// Cross-peer convergence is driven separately by the
-/// `keys.conflict_resolutions.v1` record that
-/// [`crate::conflict_resolution::apply_conflict_resolution`] writes — merely
-/// clearing the rows here does not resolve the conflict on other peers.
-///
-/// Idempotent: an entry with no stored conflict rows returns 0.
-///
-/// Returns the number of `conflict_entry` rows removed.
-pub(crate) fn clear_parked_conflict_marker(
-    engine: &mut Engine,
-    entry_uuid: uuid::Uuid,
-    _now: chrono::DateTime<chrono::Utc>,
-) -> Result<u32, EngineError> {
-    conflict_rows::drop_peer_conflict_rows(engine.conn(), entry_uuid)
-}
