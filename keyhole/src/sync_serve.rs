@@ -2301,7 +2301,7 @@ fn dir_in(dir: &Path, name: &str) -> Result<String> {
 
 /// Writes `bytes` to `path` whole and owner-only (a ticket is the
 /// document's write capability): a reader never sees part of it.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let mut partial = path.as_os_str().to_owned();
     partial.push(PARTIAL_SUFFIX);

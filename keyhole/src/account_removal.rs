@@ -371,6 +371,9 @@ fn store_held(
 }
 
 /// `vault`'s password, opened from `view` by the device `me` once unlocked.
+/// The harness keeps what this gives in the device's folder, which stands in
+/// for a key store. A client must not: it never stores a password opened this
+/// way (see the seam's `open_password`).
 fn open_password(
     view: &FleetReadResult,
     vault: &Vault,

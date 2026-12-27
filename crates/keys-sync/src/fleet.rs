@@ -1832,6 +1832,14 @@ mod tests {
     /// its own seal of the secrets and the password per vault, and its own
     /// name and info. The remover's entries must also leave the room a move
     /// keeps free for its taking part after.
+    ///
+    /// It counts one removal's tombstone, but not the removed device's
+    /// enrolment, nor earlier removals: each of those adds two entries to the
+    /// remover's, that device's enrolment and tombstone, so an account
+    /// with many past removals can run out of room. It also counts live
+    /// records only: those a later epoch made moot, such as an earlier re-key's
+    /// seals and password, still count against the caps until a removal starts
+    /// a new document.
     #[test]
     fn the_largest_account_supported_fits_every_cap() {
         use keys_account::fleet::{MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS};

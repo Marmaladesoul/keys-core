@@ -1,8 +1,8 @@
 # Re-runs the ProVerif protocol models under formal/ and fails unless every
 # query gives its expected result (formal/run.sh checks each one).
 #
-# ProVerif is built from the official INRIA release tarball, pinned by
-# SHA-256, without the interactive simulator (which would pull in GTK), on a
+# ProVerif is built from the opam archive's copy of INRIA's release tarball,
+# addressed and checked by its SHA-256, without the interactive simulator (which would pull in GTK), on a
 # pinned runner image so the OCaml that builds it doesn't move unannounced. The
 # build takes about a minute; the models take about twenty minutes of CPU,
 # spread across the runner's cores (about six minutes of wall time).
