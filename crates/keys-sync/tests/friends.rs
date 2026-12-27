@@ -1151,6 +1151,37 @@ async fn a_fetch_begun_on_a_lost_node_takes_down_no_other() {
     );
 }
 
+/// Strangers who leave part of every fetch behind, so it costs in full, and
+/// who are there before a new device of the friend's writes, delay its first
+/// records only while the reads go through them: their writes take nothing
+/// the new device's turn needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strangers_who_spend_the_allowance_only_delay_a_new_device() {
+    let net = FakeNet::default();
+    let tuned = Tunables {
+        friendship_others_allowance: keys_sync::Rate {
+            burst: STRANGERS_ALLOWANCE_UNITS,
+            refill: STRANGERS_REFILL,
+        },
+        transport_call_timeout: Duration::from_millis(300),
+        ..tunables()
+    };
+    let f = befriended(&net, tuned.clone()).await;
+    let doc = DocId(f.place.doc_id);
+    let bobs = f.bob.peer.faults();
+    for stranger in net.crowd(doc, 0, STRANGERS_PAST_ALLOWANCE) {
+        net.stall_fetches_by(stranger);
+        lock(&bobs.landed_in_part).extend(net.hashes_by(doc, stranger));
+    }
+    let third = a_third_device(&net, &f.alice, tuned).await;
+    tend(&third, &f.alice.account, "Alice").await;
+    reads(&f.bob.peer, ALICE, 3, "Alice").await;
+}
+
+/// How fast the strangers' allowance comes back in the test above: a turn's
+/// worth well within a read's limit.
+const STRANGERS_REFILL: Duration = Duration::from_millis(20);
+
 /// The unknown writers' allowance in the test below, in units.
 const STRANGERS_ALLOWANCE_UNITS: u64 = 64;
 /// More strangers than that allowance covers, each entry costing a unit.

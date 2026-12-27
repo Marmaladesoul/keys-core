@@ -44,8 +44,17 @@
 //! So while there are more unknown writers than one read looks at, the reads
 //! that follow go through the rest of those there at the first, and then
 //! those that came meanwhile (a sweep). Filling the document puts a record
-//! off for as long as it takes to go through what was there when it came; up
-//! to [`MAX_WRITER_ROLL`] writers, writing more meanwhile hides it no longer.
+//! off for as long as it takes to go through the writers there when the
+//! sweep that finds it began; up to [`MAX_WRITER_ROLL`] writers, those who
+//! come once it has begun wait for the next, and hide it no longer.
+//!
+//! What fetching may cost is metered: the friend's known devices share one
+//! allowance, the writers this reader doesn't know another, and this
+//! account's own devices none. A device the friend's known devices list is
+//! read in their lane, whatever the others spend. The unknown writers are
+//! fetched a whole turn at a time, or not at all until their allowance
+//! covers the turn, so none of them can spend what another's turn needs,
+//! and a sweep that waits for its allowance goes on where it was.
 //!
 //! # Writing
 //!
@@ -345,6 +354,15 @@ impl Sweep {
         ReadAgain::Next
     }
 
+    /// Takes in a read that couldn't fund the turn: the sweep stays where it
+    /// was, on the writers there when it began, and tries again as soon as
+    /// reads allow, so who comes meanwhile never goes ahead.
+    pub(crate) fn unfunded(&mut self, roll: WriterRoll) -> ReadAgain {
+        self.missed = true;
+        self.turn.among.get_or_insert_with(|| Arc::new(roll));
+        ReadAgain::Next
+    }
+
     fn end(&mut self, new: bool) -> ReadAgain {
         if new {
             self.changed();
@@ -373,6 +391,9 @@ pub(crate) struct FriendReadOutcome {
     pub(crate) got_to: Option<AuthorRank>,
     /// The roll it called, if its turn had none.
     pub(crate) roll: WriterRoll,
+    /// The allowance of the writers it doesn't know couldn't fund their
+    /// turn, so it looked at none of them.
+    pub(crate) unfunded: bool,
     /// How long listing the entries of writers it doesn't know took.
     pub(crate) listing: Duration,
 }
@@ -428,6 +449,7 @@ pub(crate) async fn read<T: Transport>(
     let mut listing = Duration::ZERO;
     let mut found = Vec::new();
     let mut incomplete = listed.incomplete;
+    let mut unfunded = false;
     for _ in 0..FETCH_PASSES {
         let keys: BTreeSet<[u8; 32]> = read.wanted.difference(&asked).copied().collect();
         if keys.is_empty() {
@@ -440,10 +462,14 @@ pub(crate) async fn read<T: Transport>(
         got_to = nearer(got_to, unknown.got_to);
         roll.extend(unknown.roll);
         transport::trim(&mut roll);
-        fetching
-            .unknown
-            .extend(unknown.entries.iter().map(|e| e.author));
-        let entries = under(&listed.entries, &keys).chain(unknown.entries);
+        // The writers it doesn't know are fetched a whole turn at a time, or
+        // not at all, so none can take what another's turn needs.
+        let funded = fetching.fund_turn(&unknown.entries, limits);
+        unfunded |= !funded;
+        incomplete |= !funded;
+        let turn = if funded { unknown.entries } else { Vec::new() };
+        fetching.unknown.extend(turn.iter().map(|e| e.author));
+        let entries = under(&listed.entries, &keys).chain(turn);
         let got = fleet::fetch(&transport, doc, entries, limits, &mut fetching).await?;
         incomplete |= got.missed != Missed::Nothing;
         found.extend(got.entries);
@@ -474,6 +500,7 @@ pub(crate) async fn read<T: Transport>(
         got_to,
         roll,
         listing,
+        unfunded,
     })
 }
 
@@ -732,6 +759,20 @@ pub(crate) async fn write<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The unknown writers' allowance funds a whole turn at the largest
+    /// sizes, under every key a read can want, so no turn waits for ever.
+    #[test]
+    fn the_unknown_writers_allowance_funds_a_whole_turn() {
+        let unit = crate::config::ALLOWANCE_UNIT_BYTES;
+        let per_entry = u64::try_from(MAX_FRIENDSHIP_VALUE_BYTES)
+            .expect("fits")
+            .div_ceil(unit);
+        let entries = UNKNOWN_WRITERS_PER_READ * MAX_KEPT_FRIENDSHIP_ENTRIES;
+        let turn = u64::try_from(entries).expect("fits") * per_entry;
+        let burst = crate::config::FRIENDSHIP_OTHERS_ALLOWANCE.burst;
+        assert!(burst >= turn, "a turn costs {turn}, the burst is {burst}");
+    }
     use crate::ids::ContentHash;
 
     fn author(n: u32) -> AuthorId {
