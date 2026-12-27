@@ -173,8 +173,8 @@ impl World {
     }
 }
 
-/// The new document as `followed` reads it: Alice and Bob current, Carol
-/// removed, both vaults re-keyed for Alice and Bob, and Bob's new account
+/// The new document as `followed` reads it: Alice and Bob current, nothing
+/// of any other device, both vaults re-keyed for Alice and Bob, and Bob's new account
 /// keys there for him to take up.
 fn assert_moved(w: &World, new: Vec<FleetEntry>, followed: &Followed, replaced: &AccountKeys) {
     let read = read_fleet(
@@ -191,7 +191,8 @@ fn assert_moved(w: &World, new: Vec<FleetEntry>, followed: &Followed, replaced: 
         sorted(ids(&view.devices)),
         sorted(vec![w.alice.id(), w.bob.id()])
     );
-    assert!(view.is_removed(&w.carol.id()));
+    assert!(view.removed.is_empty());
+    assert_eq!(view.enrolled.len(), view.devices.len());
     for (vault, doc_id) in [(SHARED, SHARED_NEXT_DOC), (MINE, MINE_NEXT_DOC)] {
         let at = view
             .vaults
