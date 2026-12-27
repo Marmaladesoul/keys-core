@@ -712,6 +712,12 @@ async fn a_claim_from_before_the_file_was_replaced_is_taken_back() {
     let doc = syncing(&p, &v, None).await;
     let fleet_vault = index_alone(&p, &v, doc).await;
     naming(&p.b, &v, doc, fleet_vault).await;
+    // b takes part on its own read, which may trail a's write: a vault it
+    // names that its read doesn't index yet is left out unlisted.
+    until("b to read the vault indexed", || {
+        indexed(&p.b, fleet_vault).is_some()
+    })
+    .await;
     let engine_a = p.a.unlock(&v).await;
     engine_a.script(|_| Ok(IngestOutcome::NoChange));
     let engine_b = p.b.unlock(&v).await;

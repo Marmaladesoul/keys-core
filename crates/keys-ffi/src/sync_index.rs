@@ -34,7 +34,11 @@
 //! keyfile. Before a removal, a client offers to re-key every indexed vault
 //! this device holds that the removed device may have synced, not only
 //! those `vaults_to_rekey` names. If `take_part` neither returns nor lists
-//! a vault the client keeps an id for, its status says why: a vault the
+//! a vault the client keeps an id for, either something changed while it
+//! ran (a switch-off of the vault here was under way, or the vault was
+//! moved, written off or named by another id meanwhile: a client asks
+//! again once it has taken up a move, or once a switch-off fails), or the
+//! account no longer indexes it. Its status says so: a vault the
 //! account no longer indexes reports [`crate::SyncPublishStatus::NotIndexed`]
 //! (a move wrote it off, or carried over a read from before it was
 //! indexed), and indexing it again under that id is refused
