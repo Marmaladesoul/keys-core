@@ -47,9 +47,9 @@ use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::write_ticket_document;
 use keys_ffi::{
     BACKUP_HEADER_BYTES, BACKUP_SEALED_CHUNK_BYTES, BackupChoice, BackupFfiError, BackupKey,
-    BackupVaultInput, BackupVaultKind, BackupVaultOrigin, FleetReadResult, PairingAccountKeys,
-    PairingRecoverySecret, RecoveryCodeCheck, choose_backup, open_backup, read_recovery_code,
-    set_up_backup_key, set_up_backup_key_again, write_backup,
+    BackupVaultInput, BackupVaultKind, BackupVaultOrigin, FleetReadResult, FleetSuccession,
+    PairingAccountKeys, PairingRecoverySecret, RecoveryCodeCheck, choose_backup, open_backup,
+    read_recovery_code, set_up_backup_key, set_up_backup_key_again, write_backup,
 };
 
 use keys_account::fleet::DeviceId;
@@ -137,6 +137,34 @@ pub(crate) fn stored(dir: &Path) -> Result<Option<Arc<BackupKey>>> {
         return Ok(None);
     }
     Ok(Some(BackupKey::from_stored(read(dir, BACKUP_KEY_FILE)?)?))
+}
+
+/// Locked or not, the backup key stored in `dir`, if any, follows the
+/// replacement of the account's keys `succession`'s read shows, and vouches
+/// for the new keys once they are taken up. One out of step with the code's
+/// replacement stays as it is until the code sets it up again
+/// (`backup-setup`).
+pub(crate) fn carry(
+    dir: &Path,
+    who: &str,
+    succession: &FleetSuccession,
+    recovery: &[u8],
+) -> Result<()> {
+    let Some(key) = stored(dir)? else {
+        return Ok(());
+    };
+    match succession.carry_backup_key(key, recovery.to_vec()) {
+        Ok(Some(carried)) => {
+            write_whole(dir, BACKUP_KEY_FILE, &carried.stored_form())?;
+            println!("{who}: backup-key carried");
+        }
+        Ok(None) => {}
+        Err(BackupFfiError::BackupKeyOutOfStep) => {
+            println!("{who}: backup-key out-of-step");
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 /// Keeps the backup key a pairing bundle carried, if it carried one.

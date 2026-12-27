@@ -396,6 +396,11 @@ pub async fn take_up_move(
     };
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let recovery = account.public_keys().recovery;
+    // Only the document moved from shows the replacement, and naming the
+    // move leaves it: the device that ran it waits for its own to be read.
+    if moved.new_identity.is_some() && !carry_backup_key(service, dir, &recovery)? {
+        return Ok(false);
+    }
     let identity = moved
         .new_identity
         .clone()
@@ -498,6 +503,19 @@ pub fn removed_from_account(service: &SyncService, me: &[u8]) -> Option<u64> {
         return None;
     }
     read.successor_epoch
+}
+
+/// Carries the backup key, if this device has one, past the replacement of
+/// the account's keys the service's read shows; whether it shows one.
+fn carry_backup_key(service: &SyncService, dir: &Path, recovery: &[u8]) -> Result<bool> {
+    let Some(read) = service.account_status().read else {
+        return Ok(false);
+    };
+    if read.replacement.is_some() {
+        crate::backup::carry(dir, "serve", &read.succession, recovery)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Stores a named move's fleet key and document in place of the old.
