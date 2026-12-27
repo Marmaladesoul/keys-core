@@ -816,10 +816,11 @@ async fn plan<T: Transport>(
 /// of its part comes with the move, so that adds entries only for a vault it
 /// had yet to take part in: its holding, its own secrets and the password. A
 /// move that filled the cap exactly would overflow it then, and no device
-/// would read the account in full again. An account within its limits can't,
-/// whatever this is: with its part taken in every vault, the device that
-/// writes the most still leaves about 70 entries free (16 devices and 50
-/// vaults). One held past them may need more than this.
+/// would read the account in full again. With its part taken in every vault, the
+/// device that writes the most in an account of 16 devices and 50 vaults leaves
+/// about 70 entries free, and past removals come out of those too: a move
+/// carries on each removed device's enrolment and tombstone, two entries, as
+/// its own. So an account with many past removals can run out.
 pub(crate) const MOVE_HEADROOM_ENTRIES: usize = keys_account::fleet::MAX_ACCOUNT_VAULTS;
 
 /// Refuses what this device would write to a move's new document if it

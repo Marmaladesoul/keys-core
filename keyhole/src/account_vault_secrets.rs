@@ -50,6 +50,7 @@ use crate::account_net::{
     Device, Fleet, FleetState, Names, Written, signed_epoch_records, unhex, wait_for_all,
 };
 use crate::pairing::kebab;
+use crate::sync_serve::write_whole;
 
 /// The vault, and another for a record moved to it.
 const VAULT_ID: [u8; 16] = [0x7a; 16];
@@ -443,8 +444,10 @@ async fn bob_joins(world: &World, stores: &MemberStores<'_>) -> Result<()> {
 
     let keyfile_key = keyfile_key.context("Bob's keyfile key didn't open")?;
     let password = password.context("the vault's password didn't open for Bob")?;
+    // These files stand in for Bob's key store. A client must not copy this: it
+    // never stores a password opened this way (see the seam's `open_password`).
     for (path, secret) in [(stores.keyfile, keyfile_key), (stores.password, password)] {
-        std::fs::write(path, secret).with_context(|| format!("write {}", path.display()))?;
+        write_whole(path, &secret)?;
     }
     let unlocked = bob.holds(world, true).await?;
     world.alice.wait_for(world, &[unlocked]).await?;
