@@ -1121,6 +1121,39 @@ async fn a_flood_by_strangers_hides_nothing_a_known_writer_says() {
     reads(&f.alice.a, BOB, 1, "Robert").await;
 }
 
+/// The unknown writers' allowance in the test below, in units.
+const STRANGERS_ALLOWANCE_UNITS: u64 = 64;
+/// More strangers than that allowance covers, each entry costing a unit.
+const STRANGERS_PAST_ALLOWANCE: u32 = 40;
+
+/// Strangers past their allowance wait, read after read, and can't spend
+/// the friend's: what the friend says next is still read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strangers_past_their_allowance_wait_and_spend_none_of_the_friends() {
+    let net = FakeNet::default();
+    // Enough for the friend's first records, which come from writers not
+    // yet known, and refilled far slower than the test.
+    let few = keys_sync::Rate {
+        burst: STRANGERS_ALLOWANCE_UNITS,
+        refill: Duration::from_secs(3600),
+    };
+    let tuned = Tunables {
+        friendship_others_allowance: few,
+        ..tunables()
+    };
+    let f = befriended(&net, tuned).await;
+    // Each writes a small entry, one unit, under every key read.
+    net.crowd(DocId(f.place.doc_id), 0, STRANGERS_PAST_ALLOWANCE);
+    let incomplete = || {
+        friendship(&f.alice.a, BOB)
+            .is_some_and(|f| f.problems.contains(&FriendshipProblem::Incomplete))
+    };
+    until("the strangers to wait", incomplete).await;
+    tend(&f.bob.peer, &f.bob.account, "Robert").await;
+    reads(&f.alice.a, BOB, 1, "Robert").await;
+    assert!(incomplete(), "the strangers still wait");
+}
+
 /// Strangers whose entries nobody serves don't keep a new device from what
 /// the friend said for longer than going through them once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
