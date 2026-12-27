@@ -752,7 +752,10 @@ pub struct FleetReadResult {
     /// The removed devices Lost or Stolen can keep, with the recovery code
     /// only ([`crate::SyncService::lost_or_stolen`]), ascending. Any other
     /// removed device pairs again. The lost device can be one of them, and
-    /// this device too.
+    /// this device too. It still lists devices once a replacement has left
+    /// this document ([`Self::replacement`]): offer none where the recovery
+    /// key signed that, but go on offering them where the old identity key
+    /// did, which the code can still put right from here.
     pub can_bring_back_with_code: Vec<Vec<u8>>,
     /// Vaults with an epoch, ascending by vault id.
     pub vaults: Vec<FleetVaultRecord>,

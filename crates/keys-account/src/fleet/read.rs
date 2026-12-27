@@ -1022,7 +1022,10 @@ impl FleetView {
     /// keep ([`super::plan_lost_or_stolen`]), ascending: those this document
     /// still enrols. One an earlier removal left behind isn't among them, as a
     /// removal's new document has its tombstone and not its enrolment; it
-    /// pairs again.
+    /// pairs again. It still lists devices once a replacement has left this
+    /// document ([`Self::replacing`]): one the recovery key signed is final,
+    /// so none can be kept from here then, but past one the old identity key
+    /// signed they still can.
     #[must_use]
     pub fn can_bring_back_with_code(&self) -> Vec<DeviceId> {
         self.enrolled

@@ -204,7 +204,7 @@ pub fn plan_vault_rekey(
 /// `backup_key` is the account's as this device keeps it: a vault is put back
 /// only where it shows that the recovery code signed the last replacement of
 /// the account's keys ([`BackupKeyRecord::replaced_by_code`]), so that whoever
-/// had the code chose the devices it is sealed to.
+/// had the code chose the devices that stayed.
 ///
 /// `vault.factors` and `write_access` are as for [`plan_vault_rekey`]. Cut
 /// short before the epoch is in, nothing has moved: ask again.
