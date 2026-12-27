@@ -279,21 +279,7 @@ impl VaultEpoch {
         Self::sign_checked(account, &binding, &checks, proofs)
     }
 
-    /// This epoch as `account` signs it: the same document, number, checks
-    /// and proofs, copied verbatim. For carrying an epoch the signer doesn't
-    /// hold into another document.
-    #[must_use]
-    pub fn signed_again(&self, account: &AccountKeys) -> Self {
-        Self::sign_checked(
-            account,
-            &self.binding,
-            &self.checks,
-            self.moved_from.clone(),
-        )
-    }
-
-    /// The epoch with these fields as `account` signs them, verbatim: what
-    /// [`Self::sign`] and [`Self::signed_again`] share.
+    /// The epoch with these fields as `account` signs them, verbatim.
     pub(super) fn sign_checked(
         account: &AccountKeys,
         binding: &EpochBinding,
@@ -704,66 +690,6 @@ impl FleetRecord {
                 | Self::PersonRemoved(_)
                 | Self::FriendshipLink(_)
         )
-    }
-
-    /// The same statement signed by `account` instead: what replacing the
-    /// account's keys re-issues. `None` for a record a device makes (its
-    /// own word, which the account key never signed) and for a fleet
-    /// successor or replacement (which names the document it leaves, so the
-    /// replacement writes its own).
-    ///
-    /// # Errors
-    /// [`RecordError::Invalid`] if `account` can't sign it: an enrolment or
-    /// pin whose keys are `account`'s own.
-    pub fn signed_again(&self, account: &AccountKeys) -> Result<Option<Self>, RecordError> {
-        Ok(Some(match self {
-            Self::Enrolment(enrolment) => Self::Enrolment(
-                DeviceEnrolment::sign(account, &enrolment.request())
-                    .map_err(|_| RecordError::Invalid)?,
-            ),
-            Self::Tombstone(tombstone) => {
-                Self::Tombstone(Tombstone::sign(account, &tombstone.device_id()))
-            }
-            Self::VaultEpoch(epoch) => Self::VaultEpoch(epoch.signed_again(account)),
-            Self::PersonPin(pin) => Self::PersonPin(PersonPin::sign(
-                account,
-                &pin.person_id(),
-                pin.keys(),
-                &pin.verified_by(),
-                pin.verified_at(),
-            )?),
-            Self::PersonRetired(retired) => {
-                Self::PersonRetired(PersonRetired::sign(account, &retired.person_id()))
-            }
-            Self::CarriedMembers(carried) => Self::CarriedMembers(CarriedMembers::sign(
-                account,
-                &carried.binding(),
-                carried.members().iter().copied(),
-            )?),
-            Self::PersonRemoved(removed) => {
-                Self::PersonRemoved(PersonRemoved::sign(account, &removed.person_id()))
-            }
-            Self::FriendshipLink(link) => Self::FriendshipLink(FriendshipLink::sign(
-                account,
-                &link.person_id(),
-                link.place().clone(),
-            )?),
-            Self::FleetSuccessor(_)
-            | Self::AccountReplacement(_)
-            | Self::DeviceInfo(_)
-            | Self::DeviceName(_)
-            | Self::VaultLook(_)
-            | Self::Holding(_)
-            | Self::Setting(_)
-            | Self::PersonName(_)
-            | Self::IssuedInvite(_)
-            | Self::ReceivedInvite(_)
-            | Self::VaultSecrets(_)
-            | Self::SuccessorSecrets(_)
-            | Self::SealedAccountKeys(_)
-            | Self::SwitchIntent(_)
-            | Self::VaultPassword(_) => return Ok(None),
-        }))
     }
 
     /// What the record is about: its kind's wire byte and its subject. A

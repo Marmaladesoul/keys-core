@@ -52,7 +52,7 @@ use std::collections::BTreeSet;
 use keys_pairing::AccountKeys;
 
 use super::read::FleetView;
-use super::record::{DeviceId, FleetRecord, VaultId};
+use super::record::{DeviceId, FleetRecord, RecordError, VaultId};
 use super::removal::{
     Counted, NewFleet, RekeyedVault, RemovalRefused, Remover, check_new_document, rekey, settable,
 };
@@ -333,7 +333,10 @@ fn new_document(
 ) -> Result<(Vec<FleetRecord>, BTreeSet<VaultId>), RemovalRefused> {
     let mut new_doc = vec![FleetRecord::FleetSuccessor(successor.clone())];
     for enrolment in remaining {
-        new_doc.extend(FleetRecord::Enrolment((*enrolment).clone()).signed_again(new_keys)?);
+        // The device's own request, unchanged, under the new identity key.
+        let enrolment = DeviceEnrolment::sign(new_keys, &enrolment.request())
+            .map_err(|_| RecordError::Invalid)?;
+        new_doc.push(FleetRecord::Enrolment(enrolment));
     }
     let mut rekeyed_ids = BTreeSet::new();
     for vault in rekeyed {
