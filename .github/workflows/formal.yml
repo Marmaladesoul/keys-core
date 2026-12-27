@@ -71,7 +71,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          curl -fsSL -o proverif.tar.gz "https://proverif.inria.fr/proverif${PROVERIF_VERSION}.tar.gz"
+          # The opam archive's copy of INRIA's release, addressed by its hash.
+          curl -fsSL -o proverif.tar.gz "https://opam.ocaml.org/cache/sha256/${PROVERIF_SHA256:0:2}/${PROVERIF_SHA256}"
           echo "${PROVERIF_SHA256}  proverif.tar.gz" | sha256sum -c -
           tar xzf proverif.tar.gz
           cd "proverif${PROVERIF_VERSION}"
