@@ -10,6 +10,18 @@
 #
 # Builds keyhole first: a stale binary lies.
 #
+# CI splits the scenarios across machines, each running one part:
+#  - KEYHOLE_BUILD_ONLY=1 builds keyhole and runs nothing;
+#  - KEYHOLE_PREBUILT=1 doesn't build, and fails unless keyhole is already
+#    at $CARGO_TARGET_DIR/debug/keyhole (built once and handed on);
+#  - KEYHOLE_PART=<i>/<n> runs part i of n. The parts are balanced by each
+#    scenario's time in PART_TIMES, longest first onto the part with least
+#    so far; one not listed there counts DEFAULT_PART_SECONDS. Every
+#    scenario is in exactly one part;
+#  - KEYHOLE_VERDICTS=<file> writes "<scenario> PASS|FAIL" for each scenario
+#    run, so a later step can check that the parts ran every scenario
+#    (scripts/check-keyhole-parts.sh).
+#
 # fuzz-replay-determinism.sh is a full CI gate: the cross-run replay
 # residual (the per-device op count drawn in a $(seq …) subshell) is fixed,
 # and it sweeps seeds 42/43/777 × 6 rounds proving byte-for-byte replay
@@ -65,14 +77,66 @@ if grep -nE "$EARLY_EXIT_READER" "$DIR"/*.sh "$DIR"/*.inc; then
     exit 2
 fi
 
-echo "building keyhole…"
-( cd "$ROOT" && cargo build ) || { echo "BUILD FAILED"; exit 2; }
+if [ -n "${KEYHOLE_PREBUILT:-}" ]; then
+    [ -x "$CARGO_TARGET_DIR/debug/keyhole" ] ||
+        { echo "KEYHOLE_PREBUILT is set, but there is no keyhole at $CARGO_TARGET_DIR/debug/keyhole"; exit 2; }
+else
+    echo "building keyhole…"
+    ( cd "$ROOT" && cargo build ) || { echo "BUILD FAILED"; exit 2; }
+fi
+[ -z "${KEYHOLE_BUILD_ONLY:-}" ] || exit 0
 
+# Every *.sh here but this one is a scenario (scripts/check-keyhole-parts.sh
+# counts them the same way).
 scenarios=()
 for s in "$DIR"/*.sh; do
     [ "$(basename "$s")" = "run-all.sh" ] && continue
     scenarios+=("$s")
 done
+
+# Each scenario's time on a CI machine, one at a time, in seconds: "<name>
+# <seconds>" a line. Refresh it from a run's log when the times move
+# (grep the "PASS <name> (<n>s)" lines).
+PART_TIMES="$DIR/part-times.txt"
+# What a scenario not yet in PART_TIMES counts for: about a slow one's time,
+# so a new scenario doesn't pile onto one part unnoticed.
+DEFAULT_PART_SECONDS=120
+
+if [ -n "${KEYHOLE_PART:-}" ]; then
+    case "$KEYHOLE_PART" in
+        [1-9]*/[1-9]*) ;;
+        *) echo "KEYHOLE_PART must be <part>/<parts>, as 2/6, not '$KEYHOLE_PART'"; exit 2 ;;
+    esac
+    part="${KEYHOLE_PART%%/*}"
+    parts="${KEYHOLE_PART#*/}"
+    case "$part$parts" in
+        *[!0-9]*) echo "KEYHOLE_PART must be <part>/<parts>, as 2/6, not '$KEYHOLE_PART'"; exit 2 ;;
+    esac
+    [ "$part" -le "$parts" ] || { echo "KEYHOLE_PART: part $part of only $parts"; exit 2; }
+    [ -r "$PART_TIMES" ] || { echo "can't read $PART_TIMES"; exit 2; }
+    # Longest first (then by name, so every part reads the same plan), each
+    # onto the part with the least time so far (the lowest-numbered on a
+    # tie); this part's are kept.
+    chosen="$(for s in "${scenarios[@]}"; do basename "$s"; done |
+        awk -v times="$PART_TIMES" -v default="$DEFAULT_PART_SECONDS" '
+            BEGIN { while ((getline line < times) > 0) { split(line, f, " "); t[f[1]] = f[2] } }
+            { print (($0 in t) ? t[$0] : default), $0 }' |
+        sort -k1,1nr -k2,2 |
+        awk -v parts="$parts" -v part="$part" '
+            {
+                best = 1
+                for (p = 2; p <= parts; p++) if (load[p] < load[best]) best = p
+                load[best] += $1
+                if (best == part) print $2
+            }')"
+    picked=()
+    for s in "${scenarios[@]}"; do
+        grep -qxF "$(basename "$s")" <<<"$chosen" && picked+=("$s")
+    done
+    [ "${#picked[@]}" -gt 0 ] || { echo "part $part of $parts has no scenarios: fewer parts, then"; exit 2; }
+    scenarios=("${picked[@]}")
+    printf 'part %s of %s\n' "$part" "$parts"
+fi
 
 LOGS="$(mktemp -d "${TMPDIR:-/tmp}/keyhole-scenarios.XXXXXX")"
 export LOGS
@@ -104,7 +168,9 @@ for s in "${scenarios[@]}"; do
     # A scenario that left no verdict (its runner was killed) failed too.
     if [ "$(cat "$LOGS/$name.verdict" 2>/dev/null)" = "PASS" ]; then
         pass=$((pass + 1))
+        [ -z "${KEYHOLE_VERDICTS:-}" ] || echo "$name PASS" >>"$KEYHOLE_VERDICTS"
     else
+        [ -z "${KEYHOLE_VERDICTS:-}" ] || echo "$name FAIL" >>"$KEYHOLE_VERDICTS"
         fail=$((fail + 1))
         failed_names+=("$name")
         printf '\n── %s (FAILED) ─────────────────────────\n' "$name"
