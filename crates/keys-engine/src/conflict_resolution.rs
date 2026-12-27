@@ -26,15 +26,20 @@
 //!    rides as ordinary protected entry data that step 2 already set.
 //! 4. Reconcile timestamps and re-ingest the merged [`Vault`] into
 //!    `SQLite` in a single transaction, which lands only if the mirror's
-//!    `mutation_seq` hasn't moved since the projection it was merged from: that is a
-//!    whole-vault snapshot and would discard whatever moved it. In the
-//!    same transaction, drop only the owner (`conflict_*`) rows the
+//!    `mutation_seq` hasn't moved since the projection it was merged from:
+//!    that is a whole-vault snapshot and would discard whatever moved it. In
+//!    the same transaction, drop only the owner (`conflict_*`) rows the
 //!    resolver read — the surfaced row and any other owner's row with the
-//!    same value, as stashed — so a row the user never saw stays parked.
-//! 5. If the mirror had moved, project it again. With the entry in conflict and
-//!    the version held against it both as the resolver showed them, go back to
-//!    step 2 on the fresh projection, a bounded number of times. Otherwise
-//!    refuse.
+//!    same value, as last read — so a row the user never saw stays parked.
+//! 5. If the mirror had moved, project it and read the rows again. With the
+//!    entry in conflict and the version held against it both as the resolver
+//!    showed them, go back to step 2 on the fresh projection, a bounded number
+//!    of times. Otherwise refuse.
+//!
+//!    The same re-reading comes before step 2 if one of those rows was stored
+//!    again meanwhile, which doesn't move the mirror. If the version held is
+//!    no longer as shown and the mirror hasn't moved, the choice goes ahead on
+//!    what was shown, and the newer row stays parked.
 //! 6. Emit [`crate::events::ChangeEvent::ExternalChangeMerged`] with
 //!    empty `conflicts`.
 //!
@@ -151,6 +156,17 @@ pub(crate) fn apply_conflict_resolution(
     // (Finding #9). Production (SystemClock) is unaffected.
     let now = engine.now();
     let mut shown = ctx;
+    // A sync while the resolver was open can have stored the version held
+    // again, sealed afresh, which doesn't move the mirror. The choice answers
+    // that row too, so read the rows again, or it would be left held.
+    for row in &shown.remote_rows {
+        if !row.is_as_read(engine.conn())? {
+            if let Some(again) = conflict_as_shown(engine, &shown)? {
+                shown = again;
+            }
+            break;
+        }
+    }
     for _ in 0..MERGE_REPROJECT_ATTEMPTS {
         let merged = resolved_vault(&shown, resolution, now)?;
         // 4. Re-ingest the merged vault directly. No KDBX envelope needed: the
@@ -176,7 +192,7 @@ pub(crate) fn apply_conflict_resolution(
             // 5. Something else changed the vault meanwhile. The choice still
             //    stands if what it was made on hasn't changed.
             ProjectedIngest::MirrorMoved => {
-                shown = conflict_as_shown(engine, shown)?.ok_or_else(|| {
+                shown = conflict_as_shown(engine, &shown)?.ok_or_else(|| {
                     EngineError::ResolutionMismatch {
                         reason: "the entry changed after the resolver opened".to_owned(),
                     }

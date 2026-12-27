@@ -158,6 +158,14 @@ pub(crate) struct ParkedRow {
     entry_json: String,
 }
 
+impl ParkedRow {
+    /// Whether this is still the stored row for its owner and entry.
+    pub(crate) fn is_as_read(&self, conn: &Connection) -> Result<bool, EngineError> {
+        Ok(read_peer_row(conn, &self.owner, self.entry_uuid)?
+            .is_some_and(|now| now.entry_json == self.entry_json))
+    }
+}
+
 /// Read `owner`'s conflict row for `uuid`, or `None` when there is none.
 pub(crate) fn read_peer_row(
     conn: &Connection,

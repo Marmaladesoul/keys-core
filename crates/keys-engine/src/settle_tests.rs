@@ -938,6 +938,89 @@ fn a_choice_lands_over_a_sync_that_brought_the_same_version_again() {
     );
 }
 
+/// Any owner's sync can store its row again, and with a later date once it has
+/// synced with a peer that made the same edit. Neither moves the mirror.
+#[test]
+fn a_choice_answers_the_same_version_stored_again_by_any_owner() {
+    for (synced_again, moves) in [("b", false), ("c", false), ("b", true), ("c", true)] {
+        let mut f = fixture();
+        let mut held = peer(&f, "seed", "u-peer");
+        set_username(&mut f, "u-local");
+        f.engine.ingest_peer("c", &held).expect("ingest c");
+        f.engine.ingest_peer("b", &held).expect("ingest b");
+        let payload = f
+            .engine
+            .held_conflict_payload(&f.kdbx_path, &composite(), Some(f.seed))
+            .expect("held payload")
+            .expect("a clash to resolve");
+        let shown_at = f.engine.persistence_state().expect("state").mutation_seq;
+        for entry in held.root.entries.iter_mut().filter(|e| e.id.0 == f.seed) {
+            let edited = entry.times.last_modification_time.expect("dated");
+            entry.times.last_modification_time = Some(edited + chrono::Duration::seconds(1));
+        }
+        sidecar(&f.db_path)
+            .ingest_peer(synced_again, &held)
+            .expect("sync again");
+        if moves {
+            edit_other(f.db_path.clone(), f.other, "meanwhile")();
+        }
+        let now_at = f.engine.persistence_state().expect("state").mutation_seq;
+        assert_eq!(now_at != shown_at, moves, "whether the mirror moved");
+        f.engine
+            .apply_conflict_resolution(payload.id, &choosing(&payload, ConflictSide::Local))
+            .expect("the choice lands");
+        assert_eq!(notes_and_username(&f, f.seed).1, "u-local");
+        assert_eq!(
+            f.engine.conflict_owners(f.seed).expect("owners"),
+            Vec::<String>::new(),
+            "{synced_again}'s row was left behind (mirror moved: {moves})"
+        );
+    }
+}
+
+/// What the resolver doesn't ask about, such as the expiry, comes from the
+/// side edited last. A later date on the same version, which the user was
+/// never shown, mustn't change which side that is.
+#[test]
+fn a_choice_keeps_to_the_dates_shown_when_the_version_held_comes_back_later() {
+    for moves in [false, true] {
+        let mut f = fixture();
+        let shown = chrono::Utc::now() - chrono::Duration::hours(1);
+        let later = chrono::Utc::now() + chrono::Duration::hours(1);
+        let mut held = peer(&f, "seed", "u-peer");
+        let seed = f.seed;
+        let held_on = |held: &mut Vault, date| {
+            for entry in held.root.entries.iter_mut().filter(|e| e.id.0 == seed) {
+                entry.times.last_modification_time = Some(date);
+                entry.times.expires = true;
+                entry.times.expiry_time = Some(shown);
+            }
+        };
+        held_on(&mut held, shown);
+        let payload = open_clash_with(&mut f, &held);
+        held_on(&mut held, later);
+        sidecar(&f.db_path)
+            .ingest_peer("peer", &held)
+            .expect("sync again");
+        if moves {
+            edit_other(f.db_path.clone(), f.other, "meanwhile")();
+        }
+        f.engine
+            .apply_conflict_resolution(payload.id, &choosing(&payload, ConflictSide::Local))
+            .expect("the choice lands");
+        let entry = f.engine.entry(f.seed).expect("entry").expect("present");
+        assert_eq!(entry.username, "u-local");
+        assert_eq!(
+            entry.expires_at, None,
+            "the held version's expiry came with a choice of local (mirror moved: {moves})"
+        );
+        assert_eq!(
+            f.engine.conflict_owners(f.seed).expect("owners"),
+            Vec::<String>::new()
+        );
+    }
+}
+
 /// A choice gives up on a mirror that never settles, with nothing applied.
 #[test]
 fn a_choice_over_a_mirror_that_keeps_moving_is_refused() {

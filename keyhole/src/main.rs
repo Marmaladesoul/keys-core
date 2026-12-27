@@ -73,6 +73,9 @@ const SKIP_OPEN_SYNC_ENV: &str = "KEYHOLE_SKIP_OPEN_SYNC";
 /// an empty value leaves the open-time sync on).
 const SKIP_OPEN_SYNC_ON: &str = "1";
 
+/// The owner id a peer's copy is ingested under unless a command names one.
+const DEFAULT_PEER_OWNER: &str = "keyhole-peer";
+
 #[derive(Parser)]
 #[command(
     name = "keyhole",
@@ -533,7 +536,7 @@ enum Command {
         /// Path to the peer's .kdbx (e.g. a diverged copy).
         peer_kdbx: PathBuf,
         /// Owner id the peer's rows land under (its device id in real sync).
-        #[arg(long, default_value = "keyhole-peer")]
+        #[arg(long, default_value = DEFAULT_PEER_OWNER)]
         owner: String,
         /// Name of an environment variable holding the password to open the
         /// peer copy with, instead of this vault's. Replicas share the
@@ -555,7 +558,7 @@ enum Command {
         /// Path to the peer's .kdbx with the changed KDF settings.
         peer_kdbx: PathBuf,
         /// Owner id the peer's rows land under (its device id in real sync).
-        #[arg(long, default_value = "keyhole-peer")]
+        #[arg(long, default_value = DEFAULT_PEER_OWNER)]
         owner: String,
     },
     /// Print the KDF settings a vault file demands, read from its header
@@ -1168,6 +1171,10 @@ enum Command {
         /// conflict being decided changes underneath the choice.
         #[arg(long, value_name = "NOTES")]
         while_open_notes: Option<String>,
+        /// Ingest this peer copy while the resolver is open, as a sync
+        /// arriving meanwhile would, under `ingest-peer`'s default owner.
+        #[arg(long, value_name = "PEER_KDBX")]
+        while_open_ingest: Option<PathBuf>,
     },
     /// Re-key the vault: rotate its master key material and re-encrypt
     /// the KDBX so the OLD password no longer opens it and the NEW one
@@ -3212,6 +3219,7 @@ async fn main() -> Result<()> {
             field,
             while_open_create,
             while_open_notes,
+            while_open_ingest,
         } => {
             let side = parse_side(&choose)?;
             let overrides = field
@@ -3228,6 +3236,7 @@ async fn main() -> Result<()> {
             let while_open = WhileResolverOpen {
                 create: while_open_create,
                 notes: while_open_notes,
+                ingest: while_open_ingest,
             };
             let resolved = session.resolve(entry, side, &overrides, while_open).await;
             // Saved even when the resolution is refused, as a client's flush
@@ -3826,7 +3835,7 @@ impl Session {
             custom_fields.push(field);
         }
         if let Some((peer, peer_password)) = peer_arrives {
-            self.ingest_peer("keyhole-peer".to_owned(), &peer, peer_password)
+            self.ingest_peer(DEFAULT_PEER_OWNER.to_owned(), &peer, peer_password)
                 .await?;
         }
         let save = EntrySave {
@@ -3918,7 +3927,7 @@ impl Session {
             custom_fields.push(field);
         }
         if let Some((peer, peer_password)) = peer_arrives {
-            self.ingest_peer("keyhole-peer".to_owned(), &peer, peer_password)
+            self.ingest_peer(DEFAULT_PEER_OWNER.to_owned(), &peer, peer_password)
                 .await?;
         }
         let save = EntrySave {
@@ -4920,6 +4929,10 @@ impl Session {
             };
             self.update_entry(&entry, update)?;
         }
+        if let Some(peer) = while_open.ingest {
+            self.ingest_peer(DEFAULT_PEER_OWNER.to_owned(), &peer, self.password.clone())
+                .await?;
+        }
 
         self.engine
             .apply_conflict_resolution(payload.id, resolution)
@@ -4943,6 +4956,8 @@ struct WhileResolverOpen {
     create: Option<String>,
     /// Notes to set on the held entry.
     notes: Option<String>,
+    /// A peer copy to ingest.
+    ingest: Option<PathBuf>,
 }
 
 /// UUID of `engine`'s root group (the parentless node).
