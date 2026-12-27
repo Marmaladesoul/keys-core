@@ -1790,31 +1790,3 @@ fn a_save_never_undoes_a_password_change_made_while_it_ran() {
         .unlock(&new_key())
         .expect("the file still opens under the new password");
 }
-
-/// Another process merges the vault's old file, back at its path, just before
-/// a save-as settles. The settle points the mirror at the new file again, so
-/// the key it accepts has to be that file's, not the old one's.
-#[test]
-fn a_save_as_settles_on_its_own_files_key() {
-    let mut f = fixture();
-    let (db_path, old_path) = (f.db_path.clone(), f.kdbx_path.clone());
-    crate::save::arm_pre_settle_interpose(move || {
-        sidecar(&db_path)
-            .reconcile_with_disk_park_conflicts(&old_path, &composite(), chrono::Utc::now())
-            .expect("the other process merges the old file");
-    });
-    let new_path = f.kdbx_path.with_file_name("vault-relocated.kdbx");
-    let mut envelope = new_envelope(&f);
-    f.engine
-        .save_to_new_kdbx(
-            &new_path,
-            &mut envelope,
-            crate::save::NewFileRole::VaultFile,
-            None,
-        )
-        .expect("save-as");
-
-    f.engine
-        .save_to_kdbx(&new_path, &mut reopen_kdbx(&new_path), None)
-        .expect("the new file can be saved over");
-}

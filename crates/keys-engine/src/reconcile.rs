@@ -1280,10 +1280,8 @@ pub(crate) fn adopt_peer_kdf(
     // approved cost) accepts a file already at that cost. Surface it typed so
     // the caller keeps the adopted file rather than treating the adoption as
     // failed.
-    crate::save::KeyFactorRecord::of(&template)
-        .and_then(|factors| {
-            engine.settle_new_file(&written, template.outer_header(), seq_at_start, &factors)
-        })
+    engine
+        .settle_new_file(&written, template.outer_header(), seq_at_start)
         .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;
     // Only now, so a failed save leaves this copy to be asked about again.
     if ingested.settled {

@@ -1455,7 +1455,8 @@ impl Engine {
     /// # Errors
     ///
     /// [`EngineError::OtherKeyFactors`] if the previous set isn't the vault's
-    /// either; nothing is merged or written. Otherwise as
+    /// either, or, with [`KeyToKeep::Previous`], if the vault has no record of
+    /// its set to check it against; nothing is merged or written. Otherwise as
     /// [`Self::sync_with_disk`] and [`Self::rekey_to_kdbx_with_keyfile`].
     #[uniffi::method(default(approved_kdf = None))]
     #[allow(clippy::too_many_arguments)] // two sets of key factors, flat like the other verbs'
