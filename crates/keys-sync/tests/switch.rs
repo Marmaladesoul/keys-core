@@ -18,10 +18,10 @@ use keys_sync::Tunables;
 use keys_sync::host::{KeyError, VaultKey};
 use keys_sync::state_file::{Loaded, Proof, load};
 use keys_sync::{
-    ContentHash, CopiesSkipped, CopyOpener, CopyOpens, DocId, FirstCopyRefused, IndexedVault,
-    MergeStatus, MoveWord, NodeId, Phase, PublishStatus, RekeyedVault, Removal, SwitchOffRefused,
-    SwitchOn, SwitchedOn, SwitchedOnVault, TakePart, TakeUpRefused, VaultId, VaultSyncWanted,
-    VerbError,
+    AccountPhase, ContentHash, CopiesSkipped, CopyOpener, CopyOpens, DocId, FirstCopyRefused,
+    IndexedVault, MergeStatus, MoveWord, NodeId, Phase, PublishStatus, RekeyedVault, Removal,
+    RoundEnd, SwitchOffRefused, SwitchOn, SwitchedOn, SwitchedOnVault, SyncHint, TakePart,
+    TakeUpRefused, VaultId, VaultSyncWanted, VerbError,
 };
 
 /// a syncs `v` alone, on a document of its own.
@@ -154,6 +154,61 @@ async fn a_vault_switched_on_for_another_device_is_taken_up_there() {
         })
     })
     .await;
+}
+
+/// What this device last read of the account can name a document the others
+/// have left while it was off or asleep: nothing is given or joined from it
+/// until a round with a peer has finished and the account was read after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_taken_up_before_a_round_with_a_peer_and_a_read_after_it() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing_on_a(&p, &v).await;
+    let fleet_vault = index_alone(&p, &v, doc).await;
+    once_read(|| {
+        p.a.service
+            .switch_on(switch_on_for(&p, &v, p.db.fleet_id()))
+    })
+    .await
+    .expect("switched on");
+    until("b to find the vault switched on", || {
+        indexed(&p.b, fleet_vault)
+            .is_some_and(|vault| vault.member_state(&p.db.fleet_id()).is_some())
+    })
+    .await;
+    b_names(&p, &v, fleet_vault).await;
+    let factors = || p.b.service.switched_on_factors(b_takes_up(&p, &v));
+    let take_up = || p.b.service.take_up_switch_on(b_takes_up(&p, &v));
+    once_read(factors).await.expect("given once in touch");
+
+    net.hold_rounds();
+    let [a, b] = [&p.a, &p.b].map(|peer| peer.node().expect("a node"));
+    let asleep = [SyncHint::NetworkChanged];
+    let stopped = [SyncHint::AppBackground, SyncHint::AppForeground];
+    for hints in [&asleep[..], &stopped[..]] {
+        for hint in hints {
+            p.b.service.hint(hint.clone());
+        }
+        // The account is open again, and lists the vault as before.
+        tokio::time::sleep(SETTLE).await;
+        until("b's account to open", || {
+            p.b.service.account_status().phase == AccountPhase::Open
+        })
+        .await;
+        assert_eq!(once_read(|| p.b.service.switched_on()).await, Ok(vec![]));
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(factors().await.map(|_| ()), Err(VerbError::FleetUnread));
+        assert_eq!(take_up().await, Err(VerbError::FleetUnread));
+
+        net.round_ended(b, p.fleet, a, RoundEnd::Failed);
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(take_up().await, Err(VerbError::FleetUnread));
+
+        net.round_ended(b, p.fleet, a, RoundEnd::Synced);
+        once_read(factors).await.expect("given after a round");
+    }
+    assert_eq!(once_read(take_up).await, Ok(doc));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

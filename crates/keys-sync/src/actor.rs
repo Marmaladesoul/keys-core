@@ -929,6 +929,8 @@ struct AccountSlot {
     /// The newest read, with the fleet key it was made with (which a
     /// later key given for the same document doesn't change).
     read: Option<(Arc<FleetRead>, Arc<FleetKey>)>,
+    /// The generation that read was made in.
+    read_generation: u64,
     /// Which entries that read couldn't fetch. Held with it, never stored.
     missed: Missed,
     /// Which of that read's listings were past their cap. Held with it,
@@ -1001,6 +1003,7 @@ impl AccountSlot {
             read_retry_at: None,
             read_not_before: None,
             read: None,
+            read_generation: 0,
             missed: Missed::Nothing,
             overflowed: Overflowed::default(),
             listing: Arc::default(),
@@ -1270,6 +1273,12 @@ struct Actor<B: TransportBinder> {
     network_due: Option<Instant>,
     next_safety_tick: Instant,
     generations: u64,
+    /// The documents a round with a peer has finished on since the node
+    /// started or the network last changed, each with the last generation
+    /// begun before the first did: a read of a later one saw what that peer
+    /// had. Kept for every document, as a device joins an account's before
+    /// it is named the account's.
+    rounds_finished: BTreeMap<DocId, u64>,
     stopped: bool,
 }
 
@@ -1322,6 +1331,7 @@ impl<B: TransportBinder> Actor<B> {
             network_due: None,
             next_safety_tick,
             generations: 0,
+            rounds_finished: BTreeMap::new(),
             stopped: false,
         }
     }
@@ -2503,6 +2513,9 @@ impl<B: TransportBinder> Actor<B> {
                 self.mark_all_dirty();
             }
             SyncHint::NetworkChanged => {
+                // The device may have slept: what its peers had before says
+                // nothing of now. The change dials them all again.
+                self.rounds_finished.clear();
                 self.network_due = Some(now + self.config.tunables.network_debounce);
             }
             SyncHint::AppForeground => {
@@ -2820,6 +2833,7 @@ impl<B: TransportBinder> Actor<B> {
             account.answers = DocAnswers::default();
             self.account_version += 1;
         }
+        self.rounds_finished.clear();
         self.reset_friend_sessions(generation);
         // The next node opens nothing it isn't asked to.
         self.serving = None;
@@ -2868,31 +2882,50 @@ impl<B: TransportBinder> Actor<B> {
             .map(|(v, _)| v.clone())
     }
 
+    /// Something happened to the account's fleet document.
+    fn account_event(&mut self, event: &DocEvent) {
+        let Some(account) = self.account.as_mut() else {
+            return;
+        };
+        let after = self.config.tunables.not_served_after;
+        let before = account.no_longer_served_by(after);
+        account.answers.note(event, Instant::now(), after);
+        if account.no_longer_served_by(after) != before {
+            self.account_version += 1;
+        }
+        if matches!(
+            event,
+            DocEvent::EntriesChanged
+                | DocEvent::ContentReady
+                | DocEvent::NeighborUp(_)
+                | DocEvent::SyncFinished {
+                    end: RoundEnd::Synced,
+                    ..
+                }
+        ) {
+            account.dirty = true;
+        }
+    }
+
+    /// Keeps when `doc`'s first round with a peer finished.
+    fn note_round(&mut self, doc: DocId, event: &DocEvent) {
+        if let DocEvent::SyncFinished {
+            end: RoundEnd::Synced,
+            ..
+        } = event
+        {
+            self.rounds_finished.entry(doc).or_insert(self.generations);
+        }
+    }
+
     fn event(&mut self, event: TransportEvent) {
         let (doc, event) = match event {
             TransportEvent::NodeLost => return self.node_lost(),
             TransportEvent::Doc { doc, event } => (doc, event),
         };
-        if let Some(account) = self.account.as_mut().filter(|a| a.config.doc == doc) {
-            let after = self.config.tunables.not_served_after;
-            let before = account.no_longer_served_by(after);
-            account.answers.note(&event, Instant::now(), after);
-            if account.no_longer_served_by(after) != before {
-                self.account_version += 1;
-            }
-            if matches!(
-                event,
-                DocEvent::EntriesChanged
-                    | DocEvent::ContentReady
-                    | DocEvent::NeighborUp(_)
-                    | DocEvent::SyncFinished {
-                        end: RoundEnd::Synced,
-                        ..
-                    }
-            ) {
-                account.dirty = true;
-            }
-            return;
+        self.note_round(doc, &event);
+        if self.account.as_ref().is_some_and(|a| a.config.doc == doc) {
+            return self.account_event(&event);
         }
         if self.is_a_friendships(doc) {
             if matches!(
@@ -3492,6 +3525,7 @@ impl<B: TransportBinder> Actor<B> {
             }
         }
         account.read = Some((Arc::new(read), key));
+        account.read_generation = generation;
         if account.own_writes == OwnWrites::BeingRead {
             account.own_writes = OwnWrites::Read;
         }

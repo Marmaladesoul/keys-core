@@ -185,7 +185,7 @@ impl<B: TransportBinder> Actor<B> {
         if request.take_up == TakeUp::SwitchOn {
             let sealed = self
                 .node_ready()
-                .and_then(|()| self.read_to_take_up())
+                .and_then(|()| self.read_to_switch_on_from())
                 .and_then(|read| self.switched_on_sealed(&read, &request));
             let _ = reply.send(sealed);
             return;
@@ -261,7 +261,10 @@ impl<B: TransportBinder> Actor<B> {
     ) {
         let asked = (|| {
             self.node_ready()?;
-            let read = self.read_to_take_up()?;
+            let read = match request.take_up {
+                TakeUp::SwitchOn => self.read_to_switch_on_from()?,
+                TakeUp::Rekey(_) => self.read_to_take_up()?,
+            };
             self.sealed_to_take_up(&read, &request, None)?;
             let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
             let synced_doc = if request.take_up == TakeUp::Rekey(MoveWord::Proof) {
@@ -491,6 +494,26 @@ impl<B: TransportBinder> Actor<B> {
     pub(super) fn node_ready(&self) -> Result<(), VerbError> {
         self.node_unavailable()
             .map_or(Ok(()), |reason| Err(VerbError::NodeUnavailable(reason)))
+    }
+
+    /// [`Self::read_to_take_up`] for a switch-on: a read made after a round
+    /// of the account's document finished with a peer, since the node
+    /// started or the network changed. One before that can be from before
+    /// this device was last off or asleep, and name a document of the
+    /// vault's the others have left since, which no one would serve. A
+    /// device that has left it says so in the account's document, so a round
+    /// with it brings that here; one with a peer that is itself behind may
+    /// not, and the join then fails, keeping nothing. This waits for nothing
+    /// a switch-on doesn't need anyway: it joins a document another device
+    /// made, which takes a peer. (A re-key can be this device's own, taken up with no other on.)
+    fn read_to_switch_on_from(&mut self) -> Result<Arc<FleetRead>, VerbError> {
+        let read = self.read_to_take_up()?;
+        let account = self.account.as_ref().ok_or(VerbError::NoAccount)?;
+        self.rounds_finished
+            .get(&account.config.doc)
+            .filter(|before| account.read_generation > **before)
+            .map(|_| read)
+            .ok_or(VerbError::FleetUnread)
     }
 
     /// The latest complete read, with this device's own writes in it, to
