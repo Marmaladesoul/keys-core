@@ -3719,8 +3719,6 @@ impl<B: TransportBinder> Actor<B> {
         self.desired.as_ref()?.get(vault)?.fleet_vault
     }
 
-    /// The account's latest fleet read, whatever it missed: what the room
-    /// left in the account is counted from ([`room_in`]).
     /// The endpoints of the other current devices that may hold `doc` as a
     /// vault's document, by the latest fleet read ([`FleetVault::holders`]): a
     /// vault join dials them as well as its ticket's peers, as a ticket names
@@ -3741,6 +3739,8 @@ impl<B: TransportBinder> Actor<B> {
             .collect()
     }
 
+    /// The account's latest fleet read, whatever it missed: what the room
+    /// left in the account is counted from ([`room_in`]).
     fn latest_read(&self) -> Option<&FleetRead> {
         self.account
             .as_ref()
