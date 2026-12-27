@@ -1116,9 +1116,9 @@ pub(crate) fn ingest_peer(
                 )?;
                 // The live entry — history included — now holds the peer's
                 // copy, so the history pass must fold from the PEER's history,
-                // not our stale local one. The version overwritten here needs
-                // no record of its own: the peer knows it, so its history
-                // holds it or its tombstones delete it.
+                // not our stale local one. The version overwritten here gets no
+                // record of its own: the peer knows it, so its history holds
+                // it, or it was deleted or trimmed there.
                 history_base = HistoryBase::Peer;
                 outcome.auto_merged.push(uuid);
             }
