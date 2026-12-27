@@ -413,6 +413,7 @@ pub(crate) async fn read<T: Transport>(
             .extend(unknown.entries.iter().map(|e| e.author));
         let entries = under(&listed.entries, &keys).chain(unknown.entries);
         let got = fleet::fetch(&transport, doc, entries, limits, &mut fetching).await?;
+        let got = fleet::gather(&transport, doc, got, limits).await?;
         incomplete |= got.missed != Missed::Nothing;
         found.extend(got.entries.into_iter().map(|(entry, value)| FriendEntry {
             key: entry.key,

@@ -462,6 +462,18 @@ impl Missed {
         }
     }
 
+    /// This and one of `author`'s entries.
+    fn and_one_by(self, author: AuthorId) -> Self {
+        match self {
+            Self::Nothing => Self::Writers(BTreeSet::from([author])),
+            Self::Writers(mut missed) => {
+                missed.insert(author);
+                Self::Writers(missed)
+            }
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
     /// Whether no entry missed was written by one of `writers`.
     pub(crate) fn spares(&self, writers: &BTreeSet<AuthorId>) -> bool {
         match self {
@@ -592,24 +604,21 @@ pub(crate) async fn read<T: Transport>(
     // From here: checking what was kept and listing take what they take, and
     // mustn't leave no time to read the values.
     let deadline = Instant::now() + deadline;
-    let fetched = fetch(
-        &transport,
-        config.doc,
-        listed
-            .entries
-            .into_iter()
-            .filter(|e| fleet_entry_to_fetch(e.size)),
-        FetchLimits {
-            max_bytes: MAX_SEALED_BYTES,
-            call_timeout,
-            patience,
-            quiet: patience,
-            deadline,
-            allowances: Some(allowances),
-        },
-        &mut fetching,
-    )
-    .await?;
+    let limits = FetchLimits {
+        max_bytes: MAX_SEALED_BYTES,
+        call_timeout,
+        patience,
+        quiet: patience,
+        deadline,
+        allowances: Some(allowances),
+    };
+    let entries = listed
+        .entries
+        .into_iter()
+        .filter(|e| fleet_entry_to_fetch(e.size));
+    let fetched = fetch(&transport, config.doc, entries, limits, &mut fetching).await?;
+    // Bounded already by the read's byte cap, so gathered at once.
+    let fetched = gather(&transport, config.doc, fetched, limits).await?;
     let missed = if listed.incomplete {
         Missed::Unknown
     } else {
@@ -708,10 +717,54 @@ fn cost(entry: &Entry, limits: FetchLimits) -> u64 {
     max_bytes(entry, limits).div_ceil(ALLOWANCE_UNIT_BYTES)
 }
 
-/// The entries fetched, in no order.
+/// The entries this node's own store held whole when fetching ended, in no
+/// order, and their values not yet read: [`gather`] reads them.
 pub(crate) struct Fetched {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) missed: Missed,
+}
+
+/// The values of the entries fetched.
+pub(crate) struct Gathered {
     pub(crate) entries: Vec<(Entry, Vec<u8>)>,
     pub(crate) missed: Missed,
+}
+
+/// Reads back from this node's own store the values `fetched` found there.
+/// One no longer there whole, or no longer the one its entry names (replaced
+/// or gone since), is missed for its writer, never read as its old value.
+pub(crate) async fn gather<T: Transport>(
+    transport: &Arc<T>,
+    doc: DocId,
+    fetched: Fetched,
+    limits: FetchLimits,
+) -> Result<Gathered, ReadFailure> {
+    gather_by(fetched, |entry| async move {
+        // The store's own wait, not the fetching's, which may have run out.
+        let limits = FetchLimits {
+            deadline: Instant::now() + limits.call_timeout,
+            ..limits
+        };
+        held(transport, doc, &entry, limits).await
+    })
+    .await
+}
+
+/// [`gather`], reading each value back with `read_back`.
+async fn gather_by<F, Fut>(fetched: Fetched, read_back: F) -> Result<Gathered, ReadFailure>
+where
+    F: Fn(Entry) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Vec<u8>>, ReadFailure>>,
+{
+    let mut missed = fetched.missed;
+    let mut entries = Vec::with_capacity(fetched.entries.len());
+    for entry in fetched.entries {
+        match read_back(entry.clone()).await? {
+            Some(value) => entries.push((entry, value)),
+            None => missed = missed.and_one_by(entry.author),
+        }
+    }
+    Ok(Gathered { entries, missed })
 }
 
 /// An entry's place and content: a newer one there is another entry.
@@ -1167,15 +1220,15 @@ pub(crate) async fn fetch<T: Transport>(
 ) -> Result<Fetched, ReadFailure> {
     fetching.clear_ended()?;
     fetching.over_allowance.clear();
-    let mut with_values = Vec::new();
+    let mut held_whole = Vec::new();
     let mut outstanding = Outstanding::default();
     let mut writers = BTreeSet::new();
     let mut waiting = Vec::new();
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
         writers.insert(entry.author);
-        if let Some(value) = held(transport, doc, &entry, limits).await? {
-            with_values.push((entry, value));
+        if held(transport, doc, &entry, limits).await?.is_some() {
+            held_whole.push(entry);
         } else {
             outstanding.add(entry.author);
             waiting.push(entry);
@@ -1183,7 +1236,7 @@ pub(crate) async fn fetch<T: Transport>(
         if limits.deadline <= Instant::now() {
             entries.for_each(|entry| outstanding.add(entry.author));
             return Ok(Fetched {
-                entries: with_values,
+                entries: held_whole,
                 missed: outstanding.missed(),
             });
         }
@@ -1221,9 +1274,9 @@ pub(crate) async fn fetch<T: Transport>(
                     continue;
                 };
                 // Its fetch may have begun long before this read listed it.
-                if let Some(value) = held(transport, doc, &entry, limits).await? {
+                if held(transport, doc, &entry, limits).await?.is_some() {
                     outstanding.done(author);
-                    with_values.push((entry, value));
+                    held_whole.push(entry);
                 }
             }
             // Over the cap: never a record, so skipped.
@@ -1237,7 +1290,7 @@ pub(crate) async fn fetch<T: Transport>(
         }
     }
     Ok(Fetched {
-        entries: with_values,
+        entries: held_whole,
         missed: outstanding.missed(),
     })
 }
@@ -1636,6 +1689,29 @@ mod fetching_tests {
             fetching.under_way(&entry, PATIENCE, &task, None);
         }
         started
+    }
+
+    /// A value found whole but gone or replaced by the time it is read back
+    /// is missed for its writer, never read.
+    #[tokio::test]
+    async fn a_value_gone_before_it_is_gathered_is_missed() {
+        let fetched = Fetched {
+            entries: vec![entry(1, 0), entry(2, 0), entry(2, 1)],
+            missed: Missed::Writers(BTreeSet::from([AuthorId([3; 32])])),
+        };
+        let gone = entry(2, 1);
+        let gathered = gather_by(fetched, |e| {
+            let held = (e != gone).then(|| vec![e.key[0]]);
+            async move { Ok(held) }
+        })
+        .await
+        .expect("gathered");
+        let read: Vec<_> = gathered.entries.iter().map(|(e, _)| e.clone()).collect();
+        assert_eq!(read, [entry(1, 0), entry(2, 0)]);
+        assert_eq!(
+            gathered.missed,
+            Missed::Writers(BTreeSet::from([AuthorId([2; 32]), AuthorId([3; 32])]))
+        );
     }
 
     #[tokio::test(start_paused = true)]
