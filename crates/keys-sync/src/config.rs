@@ -212,7 +212,9 @@ pub struct Tunables {
     pub fleet_others_allowance: Rate,
     /// A friend's known devices', together, in each friendship.
     pub friendship_friend_allowance: Rate,
-    /// A friendship's unknown writers', together.
+    /// A friendship's unknown writers', together. Its burst must cover a
+    /// whole turn of theirs, or their turns are never fetched: the default
+    /// does, by a wide margin.
     pub friendship_others_allowance: Rate,
 }
 

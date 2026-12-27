@@ -145,7 +145,9 @@ pub enum FriendshipProblem {
     Mismatch,
     /// A writer holds more entries than a read takes from it, so some were
     /// skipped, or there are more writers this device doesn't know than one
-    /// read looks at, and the reads that follow are still going through them.
+    /// read looks at, and the reads that follow are still going through them,
+    /// or waiting for their allowance to go through the next. The friend's
+    /// known devices are read meanwhile.
     TooManyEntries,
     /// Some entries couldn't be fetched; the read is tried again.
     Incomplete,
@@ -354,13 +356,11 @@ impl Sweep {
         ReadAgain::Next
     }
 
-    /// Takes in a read that couldn't fund the turn: the sweep stays where it
-    /// was, on the writers there when it began, and tries again as soon as
-    /// reads allow, so who comes meanwhile never goes ahead.
-    pub(crate) fn unfunded(&mut self, roll: WriterRoll) -> ReadAgain {
-        self.missed = true;
+    /// Takes in a read that left the turn out for its allowance: the sweep
+    /// stays where it was, on the writers there when it began, so who comes
+    /// meanwhile never goes ahead.
+    pub(crate) fn unfunded(&mut self, roll: WriterRoll) {
         self.turn.among.get_or_insert_with(|| Arc::new(roll));
-        ReadAgain::Next
     }
 
     fn end(&mut self, new: bool) -> ReadAgain {
@@ -391,9 +391,9 @@ pub(crate) struct FriendReadOutcome {
     pub(crate) got_to: Option<AuthorRank>,
     /// The roll it called, if its turn had none.
     pub(crate) roll: WriterRoll,
-    /// The allowance of the writers it doesn't know couldn't fund their
-    /// turn, so it looked at none of them.
-    pub(crate) unfunded: bool,
+    /// When the allowance of the writers it doesn't know will cover the
+    /// turn it left out, if it left one out.
+    pub(crate) unfunded: Option<tokio::time::Instant>,
     /// How long listing the entries of writers it doesn't know took.
     pub(crate) listing: Duration,
 }
@@ -449,7 +449,7 @@ pub(crate) async fn read<T: Transport>(
     let mut listing = Duration::ZERO;
     let mut found = Vec::new();
     let mut incomplete = listed.incomplete;
-    let mut unfunded = false;
+    let mut unfunded = None;
     for _ in 0..FETCH_PASSES {
         let keys: BTreeSet<[u8; 32]> = read.wanted.difference(&asked).copied().collect();
         if keys.is_empty() {
@@ -462,16 +462,13 @@ pub(crate) async fn read<T: Transport>(
         got_to = nearer(got_to, unknown.got_to);
         roll.extend(unknown.roll);
         transport::trim(&mut roll);
-        // The writers it doesn't know are fetched a whole turn at a time, or
-        // not at all, so none can take what another's turn needs.
-        let funded = fetching.fund_turn(&unknown.entries, limits);
-        unfunded |= !funded;
-        incomplete |= !funded;
-        let turn = if funded { unknown.entries } else { Vec::new() };
-        fetching.unknown.extend(turn.iter().map(|e| e.author));
-        let entries = under(&listed.entries, &keys).chain(turn);
+        fetching
+            .unknown
+            .extend(unknown.entries.iter().map(|e| e.author));
+        let entries = under(&listed.entries, &keys).chain(unknown.entries);
         let got = fleet::fetch(&transport, doc, entries, limits, &mut fetching).await?;
         incomplete |= got.missed != Missed::Nothing;
+        unfunded = unfunded.or(fetching.turn_covered_at);
         found.extend(got.entries);
         asked.extend(keys);
         // Values are in memory only here, and found again each pass.
@@ -918,6 +915,37 @@ mod tests {
             sweep.read(None, WriterRoll::new(), false, false),
             ReadAgain::No
         );
+    }
+
+    /// A turn left out for its allowance is looked at again where it was,
+    /// among those there when the sweep began, and the sweep then ends as if
+    /// it had never waited: nothing was missed.
+    #[test]
+    fn a_turn_waiting_for_its_allowance_keeps_its_place() {
+        let mut sweep = Sweep::default();
+        let mut written: BTreeSet<_> = (0..20).map(author).collect();
+        let (first, got_to, roll) = look(&sweep, &written);
+        assert_eq!(sweep.read(got_to, roll, false, false), ReadAgain::Next);
+        // Its next turn waits, twice, while others come.
+        let (waiting, _, roll) = look(&sweep, &written);
+        sweep.unfunded(roll);
+        written.extend((100..200).map(author));
+        let (again, _, roll) = look(&sweep, &written);
+        sweep.unfunded(roll);
+        assert_eq!(again, waiting, "the same turn, none ahead of it");
+        let mut seen: BTreeSet<_> = first.into_iter().collect();
+        loop {
+            let (looked_at, got_to, roll) = look(&sweep, &written);
+            seen.extend(looked_at);
+            match sweep.read(got_to, roll, false, false) {
+                ReadAgain::Next => {}
+                end => {
+                    assert_eq!(end, ReadAgain::No);
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen, (0..20).map(author).collect());
     }
 
     #[test]

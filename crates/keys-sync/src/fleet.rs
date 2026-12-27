@@ -832,9 +832,13 @@ pub(crate) struct Fetching {
     allowances: BTreeMap<AuthorId, Budget>,
     /// The unknown writers', together.
     others_allowance: Option<Budget>,
-    /// Whether the known writers share one allowance, rather than have one
-    /// each. Fixed when made.
-    known_together: bool,
+    /// A friendship's: the known writers share one allowance, rather than
+    /// have one each, and the unknown writers are fetched a whole turn at a
+    /// time. Fixed when made.
+    friendship: bool,
+    /// When the unknown writers' allowance will cover the turn the last
+    /// fetching left out, if it left one out.
+    pub(crate) turn_covered_at: Option<Instant>,
     /// The known writers', together, should they share one.
     known_allowance: Option<Budget>,
     /// The writers whose fetches are never charged nor held back.
@@ -868,7 +872,8 @@ impl Fetching {
             unknown: BTreeSet::new(),
             allowances: BTreeMap::new(),
             others_allowance: None,
-            known_together: false,
+            friendship: false,
+            turn_covered_at: None,
             known_allowance: None,
             exempt: BTreeSet::new(),
             over_allowance: BTreeSet::new(),
@@ -877,11 +882,10 @@ impl Fetching {
         }
     }
 
-    /// Fetches whose known writers share one allowance, and that tell no one
-    /// as entries arrive.
-    pub(crate) fn known_together() -> Self {
+    /// A friendship's fetches, which tell no one as entries arrive.
+    pub(crate) fn friendship() -> Self {
         Self {
-            known_together: true,
+            friendship: true,
             ..Self::default()
         }
     }
@@ -1038,7 +1042,7 @@ impl Fetching {
             None
         } else if self.unknown.contains(&author) {
             Some(Pool::Others)
-        } else if self.known_together {
+        } else if self.friendship {
             Some(Pool::Known)
         } else {
             Some(Pool::Writer(author))
@@ -1074,21 +1078,39 @@ impl Fetching {
         Some(Charge { cost, rate, pool })
     }
 
-    /// Funds `entries` by writers it doesn't know as one turn, from their
-    /// allowance: all of them if it covers them all, else none. Funded,
-    /// their writers aren't charged again in this read.
-    pub(crate) fn fund_turn(&mut self, entries: &[Entry], limits: FetchLimits) -> bool {
+    /// Leaves the entries by writers it doesn't know out of `waiting`, all
+    /// of them, unless their allowance covers them all (those already being
+    /// fetched aside): fetched a whole turn at a time, none of them can take
+    /// what another's turn needs. Left out, they aren't missed; when they can
+    /// be fetched is noted.
+    fn hold_back_turn(
+        &mut self,
+        waiting: &mut Vec<Entry>,
+        outstanding: &mut Outstanding,
+        limits: FetchLimits,
+    ) {
         let Some(allowances) = limits.allowances else {
-            return true;
+            return;
         };
+        let in_turn = |f: &Self, e: &Entry| f.unknown.contains(&e.author) && !f.is_fetching(e);
+        let turn = waiting
+            .iter()
+            .filter(|e| in_turn(self, e))
+            .map(|e| cost(e, limits))
+            .sum();
         let now = Instant::now();
-        let turn = entries.iter().map(|entry| cost(entry, limits)).sum();
         let (budget, rate) = self.allowance(Pool::Others, allowances, now);
-        let funded = budget.take_some(rate, now, turn);
-        if funded {
-            self.exempt.extend(entries.iter().map(|entry| entry.author));
+        if budget.affords(rate, now, turn) {
+            return;
         }
-        funded
+        self.turn_covered_at = Some(budget.covers_at(rate, turn));
+        waiting.retain(|e| {
+            let keep = !in_turn(self, e);
+            if !keep {
+                outstanding.done(e.author);
+            }
+            keep
+        });
     }
 
     /// Whether `entry`'s writer can afford it, noting the writer if not.
@@ -1305,6 +1327,10 @@ pub(crate) async fn fetch<T: Transport>(
                 missed: outstanding.missed(),
             });
         }
+    }
+    fetching.turn_covered_at = None;
+    if fetching.friendship {
+        fetching.hold_back_turn(&mut waiting, &mut outstanding, limits);
     }
     fetching.take_on(&waiting, &writers);
     let mut wanted: BTreeMap<Named, Entry> =
@@ -2300,7 +2326,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn known_writers_together_wait_and_exempt_ones_never_do() {
         let limits = metered(2);
-        let mut fetching = Fetching::known_together();
+        let mut fetching = Fetching::friendship();
         fetching.exempt.insert(author(3));
         // A KiB each: writers 1 and 2 share two KiB; writer 3 is exempt.
         let mut waiting = entries_of(1, 2, 1024);
@@ -2323,6 +2349,87 @@ mod tests {
         assert_eq!(shared, 2, "two KiB between writers 1 and 2: {started:?}");
         assert_eq!(exempt, 3);
         assert!(!fetching.over_allowance.contains(&author(3)));
+    }
+
+    /// At the shipped rates, with the unknown writers' allowance spent: their
+    /// turn is left out whole, and not missed, until the allowance covers it,
+    /// at the time it says; then it is fetched, and fetches that land nothing
+    /// give back all they took.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_waits_whole_for_the_shipped_allowance_and_unserved_costs_nothing() {
+        let allowances = Allowances {
+            writer: crate::config::FRIENDSHIP_FRIEND_ALLOWANCE,
+            others: crate::config::FRIENDSHIP_OTHERS_ALLOWANCE,
+        };
+        let limits = FetchLimits {
+            allowances: Some(allowances),
+            ..unmetered()
+        };
+        let strangers = 1..=8;
+        let turn_of = || -> Vec<Entry> {
+            strangers
+                .clone()
+                .flat_map(|w| entries_of(w, 2, 64 * 1024))
+                .collect()
+        };
+        let mut fetching = Fetching::friendship();
+        fetching.unknown.extend(strangers.clone().map(author));
+        let turn: u64 = turn_of().iter().map(|e| cost(e, limits)).sum();
+        let begun = Instant::now();
+        let (budget, rate) = fetching.allowance(Pool::Others, allowances, begun);
+        assert!(budget.take_some(rate, begun, rate.burst), "spent");
+
+        // What a fetch with the whole turn waiting leaves to fetch, and when
+        // the allowance covers what it leaves out.
+        let held_back = |fetching: &mut Fetching| {
+            let mut waiting = turn_of();
+            let mut outstanding = Outstanding::default();
+            for entry in &waiting {
+                outstanding.add(entry.author);
+            }
+            fetching.turn_covered_at = None;
+            fetching.hold_back_turn(&mut waiting, &mut outstanding, limits);
+            let missed = outstanding.missed();
+            if waiting.is_empty() {
+                assert_eq!(missed, Missed::Nothing, "left out isn't missed");
+            }
+            (waiting, fetching.turn_covered_at)
+        };
+        let (waiting, covered_at) = held_back(&mut fetching);
+        assert!(waiting.is_empty(), "all of the turn or none");
+        let refills = u32::try_from(turn).expect("fits");
+        assert_eq!(covered_at, Some(begun + rate.refill * refills));
+
+        tokio::time::advance(rate.refill * (refills - 1)).await;
+        assert!(held_back(&mut fetching).0.is_empty(), "one short");
+        tokio::time::advance(rate.refill).await;
+        let (mut waiting, covered_at) = held_back(&mut fetching);
+        assert_eq!((waiting.len(), covered_at), (turn_of().len(), None));
+
+        // Fetched, and none of it landed: all given back.
+        let writers = waiting.iter().map(|e| e.author).collect();
+        fetching.take_on(&waiting, &writers);
+        let now = Instant::now();
+        while !waiting.is_empty() {
+            while let Some(index) = fetching.next(&waiting, limits, now) {
+                let entry = waiting.remove(index);
+                let task = fetching.running.spawn(std::future::pending());
+                let charged = fetching.charge(&entry, limits, now);
+                assert!(charged.is_some(), "charged as it starts");
+                fetching.under_way(&entry, PATIENCE, &task, charged);
+            }
+            let ids: Vec<_> = fetching.flights.keys().copied().collect();
+            assert!(!ids.is_empty(), "the turn's allowance stays whole");
+            for id in ids {
+                let failed = FetchEnd {
+                    result: Err(TransportError::ContentUnavailable),
+                    landed: false,
+                };
+                assert!(fetching.settle(Ok((id, failed))).is_some());
+            }
+        }
+        let (budget, rate) = fetching.allowance(Pool::Others, allowances, now);
+        assert!(budget.affords(rate, now, turn) && !budget.affords(rate, now, turn + 1));
     }
 
     #[tokio::test(start_paused = true)]

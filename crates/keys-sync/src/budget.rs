@@ -87,7 +87,12 @@ impl Budget {
 
     /// When it holds all it can: from then on it is what a new one is.
     pub(crate) fn full_at(&self, rate: Rate) -> Instant {
-        let missing = rate.burst.saturating_sub(self.tokens);
+        self.covers_at(rate, rate.burst)
+    }
+
+    /// When it will hold `cost`, should nothing more be taken.
+    pub(crate) fn covers_at(&self, rate: Rate, cost: u64) -> Instant {
+        let missing = cost.saturating_sub(self.tokens);
         self.refilled_at + times(rate.refill, missing)
     }
 

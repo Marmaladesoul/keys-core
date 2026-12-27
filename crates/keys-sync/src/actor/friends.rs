@@ -126,7 +126,7 @@ impl Session {
             // The first read lists whatever an earlier run wrote.
             own_writes: OwnWrites::Read,
             writes: Arc::default(),
-            fetching: Arc::new(tokio::sync::Mutex::new(Fetching::known_together())),
+            fetching: Arc::new(tokio::sync::Mutex::new(Fetching::friendship())),
             fetches_stale: false,
         }
     }
@@ -492,14 +492,18 @@ impl<B: TransportBinder> Actor<B> {
                 Some(session) => match &session.purpose {
                     Purpose::Serve(_) => continue,
                     // Its allowances go on, not afresh.
-                    Purpose::Read(_) => (session.read.clone(), Some(Arc::clone(&session.fetching))),
+                    Purpose::Read(_) => (
+                        session.read.clone(),
+                        Some((Arc::clone(&session.fetching), session.fetches_stale)),
+                    ),
                 },
                 None => (None, None),
             };
             let generation = self.next_generation();
             let mut serving = Session::new(doc, Purpose::Serve(last), generation);
-            if let Some(fetching) = fetching {
+            if let Some((fetching, stale)) = fetching {
                 serving.fetching = fetching;
+                serving.fetches_stale = stale;
             }
             self.friends.sessions.insert(person, serving);
             self.account_version += 1;
@@ -774,17 +778,18 @@ impl<B: TransportBinder> Actor<B> {
         let rested = Instant::now() + outcome.listing * LISTING_REST_FACTOR;
         session.read_not_before = session.read_not_before.max(Some(rested));
         let (got_to, roll) = (outcome.got_to, outcome.roll);
-        let again = if outcome.unfunded {
-            session.sweep.unfunded(roll)
+        if let Some(covered_at) = outcome.unfunded {
+            // Only the writers it doesn't know wait; a change still reads.
+            session.sweep.unfunded(roll);
+            session.read_retry_at = session.read_not_before.max(Some(covered_at));
         } else {
-            session.sweep.read(got_to, roll, outcome.incomplete, new)
-        };
-        match again {
-            ReadAgain::No => session.attempt = 0,
-            ReadAgain::Next => session.read_retry_at = session.read_not_before,
-            ReadAgain::Later => session.read_retry_at = Some(session.back_off(&tunables)),
+            match session.sweep.read(got_to, roll, outcome.incomplete, new) {
+                ReadAgain::No => session.attempt = 0,
+                ReadAgain::Next => session.read_retry_at = session.read_not_before,
+                ReadAgain::Later => session.read_retry_at = Some(session.back_off(&tunables)),
+            }
         }
-        if outcome.overflowed || session.sweep.under_way() {
+        if outcome.overflowed || outcome.unfunded.is_some() || session.sweep.under_way() {
             session.problems.insert(FriendshipProblem::TooManyEntries);
         }
         session.last_read_ms = Some(now_ms);

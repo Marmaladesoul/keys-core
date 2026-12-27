@@ -1175,12 +1175,26 @@ async fn strangers_who_spend_the_allowance_only_delay_a_new_device() {
     }
     let third = a_third_device(&net, &f.alice, tuned).await;
     tend(&third, &f.alice.account, "Alice").await;
-    reads(&f.bob.peer, ALICE, 3, "Alice").await;
+    let read = || {
+        friendship(&f.bob.peer, ALICE)
+            .and_then(|f| f.read)
+            .is_some_and(|read| read.theirs.devices.len() == 3)
+    };
+    let reading = until("the new device", read);
+    let done = tokio::time::timeout(THROUGH_THE_STRANGERS, reading).await;
+    assert!(
+        done.is_ok(),
+        "never read: {:?}",
+        friendship(&f.bob.peer, ALICE)
+    );
 }
 
 /// How fast the strangers' allowance comes back in the test above: a turn's
 /// worth well within a read's limit.
 const STRANGERS_REFILL: Duration = Duration::from_millis(20);
+/// How long the reads in the test above may take to go through the
+/// strangers there before the new device: a turn of theirs at a time.
+const THROUGH_THE_STRANGERS: Duration = Duration::from_secs(30);
 
 /// The unknown writers' allowance in the test below, in units.
 const STRANGERS_ALLOWANCE_UNITS: u64 = 64;
@@ -1188,7 +1202,8 @@ const STRANGERS_ALLOWANCE_UNITS: u64 = 64;
 const STRANGERS_PAST_ALLOWANCE: u32 = 40;
 
 /// Strangers past their allowance wait, read after read, and can't spend
-/// the friend's: what the friend says next is still read.
+/// the friend's: what the friend's known device says next is still read at
+/// once, while their turn waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strangers_past_their_allowance_wait_and_spend_none_of_the_friends() {
     let net = FakeNet::default();
@@ -1205,15 +1220,78 @@ async fn strangers_past_their_allowance_wait_and_spend_none_of_the_friends() {
     let f = befriended(&net, tuned).await;
     // Each writes a small entry, one unit, under every key read.
     net.crowd(DocId(f.place.doc_id), 0, STRANGERS_PAST_ALLOWANCE);
-    let incomplete = || {
+    // Waiting on strangers shows as too many entries, not as broken.
+    let waiting = || {
         friendship(&f.alice.a, BOB)
-            .is_some_and(|f| f.problems.contains(&FriendshipProblem::Incomplete))
+            .is_some_and(|f| f.problems.contains(&FriendshipProblem::TooManyEntries))
     };
-    until("the strangers to wait", incomplete).await;
+    until("the strangers to wait", waiting).await;
     tend(&f.bob.peer, &f.bob.account, "Robert").await;
     reads(&f.alice.a, BOB, 1, "Robert").await;
-    assert!(incomplete(), "the strangers still wait");
+    assert!(waiting(), "the strangers still wait");
 }
+
+/// Strangers whose entries are already held cost nothing to look at
+/// again: read after read, at the shipped refill, none waits for the
+/// allowance, which their first fetches left most of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strangers_already_held_cost_nothing_read_after_read() {
+    let net = FakeNet::default();
+    let tuned = Tunables {
+        friendship_others_allowance: keys_sync::Rate {
+            burst: STRANGERS_ALLOWANCE_UNITS,
+            ..Tunables::default().friendship_others_allowance
+        },
+        ..tunables()
+    };
+    let f = befriended(&net, tuned).await;
+    net.crowd(DocId(f.place.doc_id), 0, STRANGERS_HELD);
+    let waiting = || friendship(&f.alice.a, BOB).is_some_and(|f| !f.problems.is_empty());
+    for read in 0..READS_OVER_HELD_STRANGERS {
+        let name = format!("Robert {read}");
+        tend(&f.bob.peer, &f.bob.account, &name).await;
+        reads(&f.alice.a, BOB, 1, &name).await;
+        assert!(!waiting(), "read {read}: {:?}", friendship(&f.alice.a, BOB));
+    }
+}
+
+/// Strangers in the test above: their entries take far less than the
+/// allowance once, and more than it if charged again on every read.
+const STRANGERS_HELD: u32 = 4;
+/// Reads over them in the test above.
+const READS_OVER_HELD_STRANGERS: u32 = 6;
+
+/// A fetch begun on a lost node, by a friendship that ends before its next
+/// read, takes no later node down either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_begun_on_a_lost_node_by_a_friendship_since_ended_takes_down_no_other() {
+    let net = FakeNet::default();
+    let f = befriended(&net, tunables()).await;
+    let bob = &f.bob.peer;
+    for author in [f.alice.da.author, f.alice.db.author] {
+        net.stall_fetches_by(author);
+    }
+    tend(&f.alice.a, &f.alice.account, "Alicia").await;
+    until("Bob's read to miss Alice's entry", || {
+        friendship(bob, ALICE).is_some_and(|f| f.problems.contains(&FriendshipProblem::Incomplete))
+    })
+    .await;
+    net.lose(bob.node().expect("bound"));
+    asked(|| bob.service.end_friendship(ALICE, f.bob.account.keys()))
+        .await
+        .expect("ended");
+    until("a rebind", || bob.binds.load(Ordering::SeqCst) == 2).await;
+    tokio::time::sleep(AFTER_THE_REBIND).await;
+    assert_eq!(
+        bob.binds.load(Ordering::SeqCst),
+        2,
+        "the next node was lost too"
+    );
+}
+
+/// Long enough after a rebind for the ended friendship's sessions to have
+/// run on the new node.
+const AFTER_THE_REBIND: Duration = Duration::from_secs(3);
 
 /// Strangers whose entries nobody serves don't keep a new device from what
 /// the friend said for longer than going through them once.
