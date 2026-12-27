@@ -227,6 +227,24 @@ impl FriendDoc {
     }
 }
 
+/// How many friendship reads may hold fetched values in memory at once.
+/// Waiting on peers holds almost none, so a read waits for a place only
+/// to read back what it found.
+const FRIENDSHIP_READS_HOLDING_VALUES: usize = 2;
+
+/// The places for friendship reads to hold values in, shared by them all,
+/// longest-waiting first.
+#[derive(Clone)]
+pub(crate) struct HoldingPlaces(Arc<tokio::sync::Semaphore>);
+
+impl Default for HoldingPlaces {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(
+            FRIENDSHIP_READS_HOLDING_VALUES,
+        )))
+    }
+}
+
 /// What a read is given.
 pub(crate) struct FriendReadInput {
     pub(crate) friend: FriendDoc,
@@ -241,6 +259,7 @@ pub(crate) struct FriendReadInput {
     /// once it ends, so its allowances carry over.
     pub(crate) fetching: Arc<tokio::sync::Mutex<Fetching>>,
     pub(crate) allowances: Allowances,
+    pub(crate) holding: HoldingPlaces,
 }
 
 /// Which of the writers it doesn't know a read looks at: the next few in
@@ -420,14 +439,27 @@ pub(crate) async fn read<T: Transport>(
             .extend(unknown.entries.iter().map(|e| e.author));
         let entries = under(&listed.entries, &keys).chain(unknown.entries);
         let got = fleet::fetch(&transport, doc, entries, limits, &mut fetching).await?;
-        let got = fleet::gather(&transport, doc, got, limits).await?;
         incomplete |= got.missed != Missed::Nothing;
-        found.extend(got.entries.into_iter().map(|(entry, value)| FriendEntry {
-            key: entry.key,
-            value,
-        }));
+        found.extend(got.entries);
         asked.extend(keys);
-        read = read_off_thread(&reader, found.clone()).await?;
+        // Values are in memory only here, and found again each pass.
+        let Ok(_place) = input.holding.0.acquire().await else {
+            unreachable!("the places are never closed");
+        };
+        let all_found = fleet::Fetched {
+            entries: found.clone(),
+            missed: Missed::Nothing,
+        };
+        let gathered = fleet::gather(&transport, doc, all_found, limits).await?;
+        incomplete |= gathered.missed != Missed::Nothing;
+        let values = gathered
+            .entries
+            .into_iter()
+            .map(|(entry, value)| FriendEntry {
+                key: entry.key,
+                value,
+            });
+        read = read_off_thread(&reader, values.collect()).await?;
     }
     Ok(FriendReadOutcome {
         read,

@@ -39,6 +39,7 @@ const REMOVAL_WRITERS: usize = 2;
 /// The account's friendships on this device.
 #[derive(Default)]
 pub(super) struct Friends {
+    holding: friends::HoldingPlaces,
     /// A session for each friendship the fleet links and this device
     /// follows, and each ended one it still serves.
     sessions: BTreeMap<PersonId, Session>,
@@ -657,6 +658,7 @@ impl<B: TransportBinder> Actor<B> {
             };
         }
         let (doc, fetching) = (session.doc, Arc::clone(&session.fetching));
+        let holding = self.friends.holding.clone();
         match &session.purpose {
             Purpose::Read(friend) => {
                 let input = FriendReadInput {
@@ -670,6 +672,7 @@ impl<B: TransportBinder> Actor<B> {
                     deadline,
                     fetching,
                     allowances,
+                    holding,
                 };
                 tokio::spawn(async move {
                     let result = friends::read(transport, input)
