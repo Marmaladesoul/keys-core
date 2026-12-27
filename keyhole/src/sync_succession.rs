@@ -48,8 +48,8 @@ use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 
 use keys_ffi::{
-    DeviceSyncKeys, DeviceVaultKey, FleetKey, PairingAccountKeys, SyncAccount, SyncFleetMove,
-    SyncRekeyedVault, SyncService, SyncVerbError,
+    DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetVaultHere, PairingAccountKeys, SyncAccount,
+    SyncFleetMove, SyncRekeyedVault, SyncService, SyncVerbError,
 };
 
 use crate::account::{
@@ -256,19 +256,30 @@ pub struct LostOrStolenArgs {
 
 /// Says which vaults Lost or Stolen would leave out, as a client does before
 /// it starts, and how many of the devices that stay hold each.
-fn print_left_out(
+async fn print_left_out(
     service: &SyncService,
     dir: &Path,
+    vault: &str,
     rekeyed: Option<&Vec<u8>>,
     survivors: &[Vec<u8>],
 ) -> Result<()> {
+    let mut here = Vec::new();
+    if let Some(vault_id) = rekeyed {
+        here.push(FleetVaultHere {
+            vault_id: vault_id.clone(),
+            doc_id: service
+                .doc_of(vault.to_owned())
+                .await?
+                .context("a vault to re-key that isn't synced here")?,
+        });
+    }
     let fleet = service
         .account_status()
         .read
         .context("no read of the fleet")?;
     let left_out = fleet.succession.vaults_left_out(
         DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?,
-        rekeyed.into_iter().cloned().collect(),
+        here,
         survivors.to_vec(),
     )?;
     for vault in left_out {
@@ -287,6 +298,7 @@ fn print_left_out(
 pub async fn lost_or_stolen(
     service: &SyncService,
     dir: &Path,
+    vault: &str,
     args: &LostOrStolenArgs,
     rekeyed: Option<Vec<u8>>,
 ) -> Result<()> {
@@ -296,7 +308,7 @@ pub async fn lost_or_stolen(
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let listed: Vec<Vec<u8>> = survivors.iter().cloned().chain([me]).collect();
     wait_until_listed(service, &listed, deadline).await?;
-    print_left_out(service, dir, rekeyed.as_ref(), &survivors)?;
+    print_left_out(service, dir, vault, rekeyed.as_ref(), &survivors).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let new_account = if dir.join(NEW_ACCOUNT_FILE).exists() {
         PairingAccountKeys::from_stored(read(dir, NEW_ACCOUNT_FILE)?)?

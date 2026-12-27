@@ -14,7 +14,7 @@ use crate::test_support::{
 };
 use crate::ticket::WriteAccess;
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod rekey;
 
