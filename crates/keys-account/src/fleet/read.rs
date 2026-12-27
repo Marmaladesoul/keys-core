@@ -795,6 +795,15 @@ pub struct FleetSetting {
     pub value: Vec<u8>,
 }
 
+/// One device's word on something any device may set: a device's name, a
+/// vault's look, a setting or a Person's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceWord {
+    pub by: DeviceId,
+    pub sequence: u64,
+    pub record: FleetRecord,
+}
+
 /// One of the account's People, and where the connection stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FleetPerson {
@@ -896,6 +905,10 @@ pub struct FleetView {
     pub unindexed: Vec<UnindexedVault>,
     /// Settings, in ascending order of name.
     pub settings: Vec<FleetSetting>,
+    /// Each current device's newest word on each thing any device may set,
+    /// of which the view gives the latest: what a move carries is the latest
+    /// by the devices whose word it takes.
+    pub any_device_words: Vec<DeviceWord>,
     /// The People index.
     pub people: PeopleIndex,
     /// The current devices as a roster, for checking vault documents.
@@ -2121,6 +2134,7 @@ fn view(
         .collect();
 
     let settings = settings(kept);
+    let any_device_words = any_device_words(kept);
 
     let sealed_account_keys = sealed_account_keys(kept, &roster_devices);
     let roster = Roster::from_checked(roster_devices.into_values().collect())
@@ -2137,6 +2151,7 @@ fn view(
         vaults,
         unindexed,
         settings,
+        any_device_words,
         people: PeopleIndex {
             people: people(kept),
             spent_invites,
@@ -2189,6 +2204,26 @@ fn settings(kept: &[Opened]) -> Vec<FleetSetting> {
                 name: setting.name.clone(),
                 value: setting.value.clone(),
             })
+        })
+        .collect()
+}
+
+/// What each device last said of each thing any device may set.
+fn any_device_words(kept: &[Opened]) -> Vec<DeviceWord> {
+    kept.iter()
+        .filter(|o| {
+            matches!(
+                o.record,
+                FleetRecord::DeviceName(_)
+                    | FleetRecord::VaultLook(_)
+                    | FleetRecord::Setting(_)
+                    | FleetRecord::PersonName(_)
+            )
+        })
+        .map(|o| DeviceWord {
+            by: o.signer,
+            sequence: o.sequence,
+            record: o.record.clone(),
         })
         .collect()
 }
