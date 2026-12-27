@@ -55,7 +55,6 @@ async fn engine_over(
         path_str(dir, db_name),
         Arc::new(FixedDbKey),
         Arc::new(FixedProtector),
-        None,
     )?;
     engine
         .ingest_from_kdbx_with_keyfile(kdbx_path.to_owned(), PASSWORD.to_owned(), keyfile, None)

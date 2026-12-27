@@ -98,7 +98,6 @@ async fn bound_engine(
         path_string(&dir.join("keys.db")),
         Arc::new(FixedDbKey),
         Arc::new(FixedProtector),
-        None,
     )
     .expect("open engine");
     engine

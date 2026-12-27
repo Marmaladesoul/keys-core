@@ -113,14 +113,14 @@ fn a_failed_rebuild_leaves_the_old_mirror_as_it_was() {
     let path = dir.path().join("keys.db");
     let key = FixedKey([0x42; 32]);
     {
-        let mut engine = Engine::open(&path, &key, protector(), None).expect("open");
+        let mut engine = Engine::open(&path, &key, protector()).expect("open");
         engine.ingest_from_kdbx(&fresh_kdbx()).expect("ingest");
         engine.close().expect("close");
     }
     let before = std::fs::read(&path).expect("read mirror");
 
     // The new mirror opens, then its ingest fails for want of a session key.
-    Engine::rebuild_local_data(&path, &key, Arc::new(NoSessionKey), None, &fresh_kdbx())
+    Engine::rebuild_local_data(&path, &key, Arc::new(NoSessionKey), &fresh_kdbx())
         .expect_err("no session key must fail the ingest");
 
     assert_eq!(std::fs::read(&path).expect("read mirror"), before);
@@ -148,7 +148,6 @@ fn a_rebuild_asks_for_the_db_key_once() {
         &dir.path().join("keys.db"),
         &key,
         protector(),
-        None,
         &fresh_kdbx(),
     )
     .expect("rebuild");
@@ -170,7 +169,7 @@ fn a_rebuild_keeps_the_db_key_and_drops_the_old_wal() {
 
     // A mirror whose process was killed: a group is in the WAL alone.
     {
-        let mut engine = Engine::open(&live, &key, protector(), None).expect("open");
+        let mut engine = Engine::open(&live, &key, protector()).expect("open");
         let kdbx = fresh_kdbx();
         engine.ingest_from_kdbx(&kdbx).expect("ingest");
         engine
@@ -195,7 +194,7 @@ fn a_rebuild_keeps_the_db_key_and_drops_the_old_wal() {
     assert!(std::fs::metadata(&wal).expect("old WAL").len() > 0);
 
     let (engine, replaced) =
-        Engine::rebuild_local_data(&path, &key, protector(), None, &fresh_kdbx()).expect("rebuild");
+        Engine::rebuild_local_data(&path, &key, protector(), &fresh_kdbx()).expect("rebuild");
     engine.close().expect("close");
 
     assert_eq!(replaced, 2, "the old database and its WAL");
@@ -219,7 +218,7 @@ fn rebuild_local_data_recovers_a_stale_keyed_sidecar() {
     // Seed a mirror sealed under key A.
     let key_a = FixedKey([0x42; 32]);
     {
-        let mut engine = Engine::open(&path, &key_a, protector(), None).expect("open A");
+        let mut engine = Engine::open(&path, &key_a, protector()).expect("open A");
         engine.ingest_from_kdbx(&fresh_kdbx()).expect("ingest A");
         engine.close().expect("close A");
     }
@@ -228,7 +227,7 @@ fn rebuild_local_data_recovers_a_stale_keyed_sidecar() {
     // The ordinary open must fail with the recoverable WrongKey signal.
     let key_b_bytes = [0x11; 32];
     let key_b = FixedKey(key_b_bytes);
-    let err = Engine::open(&path, &key_b, protector(), None).expect_err("stale key must fail open");
+    let err = Engine::open(&path, &key_b, protector()).expect_err("stale key must fail open");
     assert!(
         matches!(err, EngineError::WrongKey),
         "a stale db key opens as WrongKey, got {err:?}",
@@ -241,8 +240,7 @@ fn rebuild_local_data_recovers_a_stale_keyed_sidecar() {
     // Rebuild from the KDBX under key B: a fresh sidecar, sealed under B,
     // takes the stale one's place.
     let (engine, discarded) =
-        Engine::rebuild_local_data(&path, &key_b, protector(), None, &fresh_kdbx())
-            .expect("rebuild");
+        Engine::rebuild_local_data(&path, &key_b, protector(), &fresh_kdbx()).expect("rebuild");
     assert!(
         discarded >= 1,
         "rebuild replaces the stale sidecar (>= 1 file), got {discarded}",
@@ -251,7 +249,7 @@ fn rebuild_local_data_recovers_a_stale_keyed_sidecar() {
 
     // The rebuilt sidecar is now sealed under key B and repopulated: a
     // fresh ordinary open under B succeeds (no second heal needed)...
-    Engine::open(&path, &key_b, protector(), None).expect("rebuilt sidecar opens under key B");
+    Engine::open(&path, &key_b, protector()).expect("rebuilt sidecar opens under key B");
 
     // ...and the root group from the ingested KDBX actually landed.
     assert_eq!(

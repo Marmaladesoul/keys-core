@@ -65,7 +65,7 @@ fn engine_with_empty_vault() -> (Engine, Uuid, tempfile::TempDir) {
     let path = dir.path().join("keys.db");
     let kdbx = fresh_kdbx(protector());
     let root_uuid = kdbx.vault().root.id.0;
-    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     (engine, root_uuid, dir)
 }
@@ -257,7 +257,7 @@ fn an_edit_of_anything_corrects_an_old_flag() {
     engine.close().expect("close");
 
     let path = dir.path().join("keys.db");
-    let reopen = || Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let reopen = || Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     let forget_flag = || {
         let conn = rusqlite::Connection::open(&path).expect("open raw");
         let mut hex = String::new();
@@ -515,7 +515,7 @@ fn ingest_from_kdbx_with_totp_fields_sets_flag() {
     let mut kdbx = kdbx;
     kdbx.replace_vault(vault);
 
-    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let rows = engine.list_entries(None, Pagination::all()).expect("list");

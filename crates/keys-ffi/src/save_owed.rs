@@ -792,7 +792,6 @@ pub(crate) mod written_not_recorded_tests {
             db_path.to_string_lossy().into_owned(),
             Arc::new(FixedKeys),
             Arc::new(FixedKeys),
-            None,
         )
         .expect("open engine");
         let vault_path = vault_path.to_string_lossy().into_owned();
@@ -1147,7 +1146,6 @@ pub(crate) mod written_not_recorded_tests {
             s.db_path.to_string_lossy().into_owned(),
             Arc::new(FixedKeys),
             busy.clone(),
-            None,
         )
         .expect("open a second engine");
 

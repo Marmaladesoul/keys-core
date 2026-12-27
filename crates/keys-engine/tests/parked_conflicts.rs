@@ -87,7 +87,7 @@ fn fixture() -> Fixture {
     kdbx.add_entry(root, NewEntry::new("seed"))
         .expect("seed entry");
     let mut engine =
-        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine");
+        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -705,8 +705,7 @@ fn two_engine_one_sided_password_edit_propagates() {
 
     // Engine A: ingests, saves the kdbx to disk.
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -716,8 +715,7 @@ fn two_engine_one_sided_password_edit_propagates() {
     // re-reading from disk so its baseline equals the disk bytes.
     let kdbx_b_view = reopen_kdbx(&kdbx_path);
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b.ingest_from_kdbx(&kdbx_b_view).expect("b ingest");
     // Run an initial reconcile so B picks up the current disk bytes as
     // its baseline. (Without this, B's `last_saved_kdbx_bytes` is None
@@ -787,8 +785,7 @@ fn empty_outcome_after_byte_different_input_returns_no_change() {
     let root = kdbx.vault().root.id;
     kdbx.add_entry(root, NewEntry::new("seed")).expect("seed");
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -867,8 +864,7 @@ fn two_engine_one_sided_title_edit_updates_without_parking() {
 
     // Mac-A engine: owns the kdbx, will edit and save.
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -877,8 +873,7 @@ fn two_engine_one_sided_title_edit_updates_without_parking() {
     // Mac-B engine: ingests from the same disk file.
     let kdbx_b_view = reopen_kdbx(&kdbx_path);
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b.ingest_from_kdbx(&kdbx_b_view).expect("b ingest");
 
     let summaries = engine_a
@@ -962,8 +957,7 @@ fn two_engine_move_reconciles_and_converges() {
     let kdbx_a = dir.path().join("a.kdbx");
     let kdbx_b = dir.path().join("b.kdbx");
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_a, &mut kdbx, None)
@@ -971,8 +965,7 @@ fn two_engine_move_reconciles_and_converges() {
 
     // B forks from the same on-disk base and keeps its own KDBX file.
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -1046,8 +1039,7 @@ fn two_engine_history_delete_propagates() {
     let kdbx_a = dir.path().join("a.kdbx");
     let kdbx_b = dir.path().join("b.kdbx");
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
 
     let seed = engine_a
@@ -1089,8 +1081,7 @@ fn two_engine_history_delete_propagates() {
 
     // B forks from A's on-disk base with the full history, keeps its own file.
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -1152,7 +1143,7 @@ fn two_engine_history_delete_propagates() {
     // warm mirror.
     let db_b2 = dir.path().join("b2.db");
     let mut engine_b2 =
-        Engine::open(&db_b2, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b2");
+        Engine::open(&db_b2, &FixedKey(DB_KEY_BYTES), protector()).expect("open b2");
     engine_b2
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_b))
         .expect("b2 ingest");
@@ -1189,8 +1180,7 @@ fn two_engine_history_quota_trim_propagates() {
     let kdbx_a = dir.path().join("a.kdbx");
     let kdbx_b = dir.path().join("b.kdbx");
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     // Cap history at 2 snapshots so a single extra edit trips the quota trim.
     engine_a.set_history_max_items(2).expect("set cap");
@@ -1234,8 +1224,7 @@ fn two_engine_history_quota_trim_propagates() {
 
     // B forks from A's on-disk base holding the at-cap history {v0, v1}.
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -1309,7 +1298,7 @@ fn two_engine_history_quota_trim_propagates() {
     // the tombstone really hit the file, not just B's warm mirror.
     let db_b2 = dir.path().join("b2.db");
     let mut engine_b2 =
-        Engine::open(&db_b2, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b2");
+        Engine::open(&db_b2, &FixedKey(DB_KEY_BYTES), protector()).expect("open b2");
     engine_b2
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_b))
         .expect("b2 ingest");
@@ -1338,7 +1327,6 @@ fn pulling_a_copy_behind_a_local_trim_is_no_change() {
         &dir.path().join("a.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
@@ -1410,8 +1398,7 @@ fn two_engine_history_created_after_fork_propagates() {
     let kdbx_a = dir.path().join("a.kdbx");
     let kdbx_b = dir.path().join("b.kdbx");
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     let seed = engine_a
         .list_entries(None, keys_engine::Pagination::all())
@@ -1423,8 +1410,7 @@ fn two_engine_history_created_after_fork_propagates() {
 
     // B forks: the entry (v0) with no history.
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -1458,13 +1444,8 @@ fn two_engine_history_created_after_fork_propagates() {
         e.save_to_kdbx(path, &mut handle, None).expect("save");
     };
     let fresh_read = |name: &str, path: &std::path::Path| -> Engine {
-        let mut e = Engine::open(
-            &dir.path().join(name),
-            &FixedKey(DB_KEY_BYTES),
-            protector(),
-            None,
-        )
-        .expect("open fresh");
+        let mut e = Engine::open(&dir.path().join(name), &FixedKey(DB_KEY_BYTES), protector())
+            .expect("open fresh");
         e.ingest_from_kdbx(&reopen_kdbx(path))
             .expect("fresh ingest");
         e
@@ -1538,16 +1519,14 @@ fn two_engine_custom_icon_pool_unions() {
     let kdbx_a = dir.path().join("a.kdbx");
     let kdbx_b = dir.path().join("b.kdbx");
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_a, &mut kdbx, None)
         .expect("a save");
 
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -1613,16 +1592,14 @@ fn two_engine_recycle_bin_meta_converges() {
     let kdbx_a = dir.path().join("a.kdbx");
     let kdbx_b = dir.path().join("b.kdbx");
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_a, &mut kdbx, None)
         .expect("a save");
 
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -1678,8 +1655,7 @@ fn two_engine_adopts_peer_only_group() {
         .0;
 
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_a, &mut kdbx, None)
@@ -1687,8 +1663,7 @@ fn two_engine_adopts_peer_only_group() {
 
     let kdbx_b = dir.path().join("b.kdbx");
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -1783,8 +1758,7 @@ fn two_engine_group_rename_reconciles_and_converges() {
     kdbx.add_entry(root, NewEntry::new("seed")).expect("seed");
 
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     // Create the shared group on A, save — both replicas fork from this.
     let shared = engine_a
@@ -1802,8 +1776,7 @@ fn two_engine_group_rename_reconciles_and_converges() {
         .expect("a save");
 
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -1884,8 +1857,7 @@ fn two_engine_group_move_reconciles_and_converges() {
     kdbx.add_entry(root, NewEntry::new("seed")).expect("seed");
 
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     let mk = |name: &str| NewGroupFields {
         name: name.into(),
@@ -1899,8 +1871,7 @@ fn two_engine_group_move_reconciles_and_converges() {
         .expect("a save");
 
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -1968,16 +1939,14 @@ fn two_engine_group_delete_propagates_and_converges() {
     kdbx.add_entry(doomed, NewEntry::new("inside")).expect("e");
 
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_a, &mut kdbx, None)
         .expect("a save");
 
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -2055,16 +2024,14 @@ fn two_engine_group_delete_content_saves_group() {
     let loose = kdbx.add_entry(root, NewEntry::new("Loose")).expect("e").0;
 
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     engine_a
         .save_to_kdbx(&kdbx_a, &mut kdbx, None)
         .expect("a save");
 
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -2146,8 +2113,7 @@ fn two_engine_empty_recycle_bin_propagates() {
         .0;
 
     let db_a = dir.path().join("a.db");
-    let mut engine_a =
-        Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open a");
+    let mut engine_a = Engine::open(&db_a, &FixedKey(DB_KEY_BYTES), protector()).expect("open a");
     engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
     // Enable the bin (a bare `create_empty` vault leaves it off, where a
     // "recycle" would be a permanent delete) so recycling soft-deletes into a
@@ -2166,8 +2132,7 @@ fn two_engine_empty_recycle_bin_propagates() {
         .expect("a save recycled");
 
     let db_b = dir.path().join("b.db");
-    let mut engine_b =
-        Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open b");
+    let mut engine_b = Engine::open(&db_b, &FixedKey(DB_KEY_BYTES), protector()).expect("open b");
     engine_b
         .ingest_from_kdbx(&reopen_kdbx(&kdbx_a))
         .expect("b ingest");
@@ -2255,7 +2220,7 @@ fn delete_group_cascade_clears_parked_conflict_immediately() {
         .0;
     let group = group.0;
     let mut engine =
-        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine");
+        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
@@ -2615,7 +2580,7 @@ struct EditsOnMerge {
 impl DataChangeObserver for EditsOnMerge {
     fn on_event(&self, event: ChangeEvent) {
         if matches!(event, ChangeEvent::ExternalChangeMerged { .. }) {
-            let mut other = Engine::open(&self.db, &FixedKey(DB_KEY_BYTES), protector(), None)
+            let mut other = Engine::open(&self.db, &FixedKey(DB_KEY_BYTES), protector())
                 .expect("a second engine");
             let seed = other
                 .list_entries(None, keys_engine::Pagination::all())
@@ -2857,7 +2822,6 @@ fn two_devices_with_different_icons_stop_writing_one_file() {
         &dir.path().join("b.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open b");
     b.ingest_from_kdbx(&reopen_kdbx(&a.kdbx_path))

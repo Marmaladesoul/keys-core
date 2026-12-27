@@ -1207,7 +1207,6 @@ async fn engine_over_file(kdbx: &Path, db: &Path) -> Arc<Engine> {
         path_string(db),
         Arc::new(FixedDbKey),
         Arc::new(FixedProtector),
-        None,
     )
     .expect("open engine");
     engine

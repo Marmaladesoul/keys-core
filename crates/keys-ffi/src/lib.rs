@@ -13,7 +13,6 @@ mod backup;
 mod db_key_provider;
 mod engine;
 mod engine_error;
-mod engine_file_watcher;
 mod engine_observer;
 mod engine_portable;
 mod engine_types;
@@ -63,7 +62,6 @@ pub use engine::{
     purge_vault_local_data, rebuild_vault_local_data,
 };
 pub use engine_error::EngineError;
-pub use engine_file_watcher::{FileWatcherEvent, VaultFileWatcher, VaultFileWatcherObserver};
 pub use engine_observer::{
     ChangeEvent, EntryDeletion, EntryMoveInfo, GroupDeletion, GroupMoveInfo,
     VaultDataChangeObserver,
@@ -78,7 +76,7 @@ pub use engine_types::{
     NewAttachment, NewCustomField, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
     ParkedConflictsSummaryFfi, PermanentDelete, PersistenceStateFfi, Predicate, RecycleBinFilter,
     SaveOutcome, SearchScope, SmartFolder, StoredAttachment, Strength, StrengthBucket,
-    SyncWithDiskFfi, TagUsageCount, VaultState,
+    SyncWithDiskFfi, TagUsageCount,
 };
 pub use error::VaultError;
 pub use fleet::{

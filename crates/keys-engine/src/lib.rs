@@ -8,7 +8,6 @@ pub mod error;
 pub mod events;
 mod facets;
 pub use facets::FacetCapture;
-pub mod file_watcher;
 pub mod fingerprint;
 mod history_snapshot;
 mod history_version;
@@ -41,16 +40,11 @@ pub mod url_matcher;
 mod util;
 pub mod uuid_source;
 
-pub use engine::{
-    DisconnectReason, Engine, FileStanding, ReconcileTrigger, SessionKeyStatus, VaultState,
-};
+pub use engine::{Engine, FileStanding, SessionKeyStatus};
 pub use error::{EngineError, IngestError, ProjectionError, RevealError};
 pub use events::{
     ChangeEvent, ConflictPayload, DataChangeObserver, EntryDeletionInfo, EntryMove,
     EntryParentGroups, GroupDeletionInfo, GroupMove,
-};
-pub use file_watcher::{
-    FileWatcher, FileWatcherError, FileWatcherEvent, FileWatcherObserver, NotifyFileWatcher,
 };
 pub use fingerprint::fingerprint;
 pub use kdf_cost::{KdfCeiling, KdfCost, KdfEstimate, KdfPolicy, KdfWeakening};
@@ -85,7 +79,7 @@ pub use keepass_merge::{
 };
 pub use save::{
     EndOn, KdbxStateSignature, KeyChange, MirrorHeld, PersistenceReport, PersistenceState,
-    PersistenceTap, SelfWriteSignature, VouchedFile,
+    PersistenceTap, VouchedFile,
 };
 pub use strength::{Strength, strength};
 pub use totp::{

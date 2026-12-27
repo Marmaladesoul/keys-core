@@ -453,7 +453,6 @@ mod tests {
             dir.path().join("keys.db").to_string_lossy().into_owned(),
             Arc::new(FixedKeys),
             Arc::new(FixedKeys),
-            None,
         )
         .expect("open engine");
         let save_owed = || {
@@ -543,7 +542,6 @@ mod tests {
             dir.path().join("keys.db").to_string_lossy().into_owned(),
             Arc::new(FixedKeys),
             Arc::new(FixedKeys),
-            None,
         )
         .expect("open engine");
         let path = vault.to_string_lossy().into_owned();
@@ -591,7 +589,6 @@ mod tests {
             dir.path().join("keys.db").to_string_lossy().into_owned(),
             Arc::new(FixedKeys),
             Arc::new(FixedKeys),
-            None,
         )
         .expect("open engine");
         runtime

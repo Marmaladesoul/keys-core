@@ -162,7 +162,7 @@ fn engine_open_applies_migrations() {
     let path = dir.path().join("keys.db");
     let key = FixedKey([0x33; 32]);
 
-    let engine = Engine::open(&path, &key, protector(), None).expect("open fresh");
+    let engine = Engine::open(&path, &key, protector()).expect("open fresh");
     engine.close().expect("close");
 
     // Reopen and verify the schema is present via a direct rusqlite
@@ -202,7 +202,7 @@ fn engine_open_enables_wal_journal_mode() {
     let path = dir.path().join("keys.db");
     let key = FixedKey([0xa5; 32]);
 
-    Engine::open(&path, &key, protector(), None)
+    Engine::open(&path, &key, protector())
         .expect("open fresh")
         .close()
         .expect("close");
@@ -224,7 +224,7 @@ fn engine_open_enables_wal_journal_mode() {
 
     // Reopen via the engine — should remain WAL.
     drop(raw);
-    Engine::open(&path, &key, protector(), None)
+    Engine::open(&path, &key, protector())
         .expect("reopen")
         .close()
         .expect("close again");
@@ -246,15 +246,15 @@ fn engine_open_idempotent_on_existing() {
     let path = dir.path().join("keys.db");
     let key = FixedKey([0x77; 32]);
 
-    Engine::open(&path, &key, protector(), None)
+    Engine::open(&path, &key, protector())
         .expect("first")
         .close()
         .unwrap();
-    Engine::open(&path, &key, protector(), None)
+    Engine::open(&path, &key, protector())
         .expect("second")
         .close()
         .unwrap();
-    Engine::open(&path, &key, protector(), None)
+    Engine::open(&path, &key, protector())
         .expect("third")
         .close()
         .unwrap();

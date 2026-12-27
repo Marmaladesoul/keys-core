@@ -108,7 +108,6 @@ impl Synced {
             self.db_path.to_string_lossy().into_owned(),
             std::sync::Arc::new(FixedKeys),
             std::sync::Arc::new(FixedKeys),
-            None,
         )
         .expect("reopen the engine");
     }

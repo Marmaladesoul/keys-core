@@ -100,7 +100,7 @@ fn protector() -> Arc<dyn FieldProtector> {
 /// pages), with the connection released — the state a vault is in at
 /// teardown time.
 fn seed_closed_mirror(path: &std::path::Path, key: &dyn KeyProvider) {
-    let engine = Engine::open(path, key, protector(), None).expect("open");
+    let engine = Engine::open(path, key, protector()).expect("open");
     engine.close().expect("close");
 }
 

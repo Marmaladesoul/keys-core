@@ -14,7 +14,7 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{CustomDataItem, CustomIcon, DeletedObject, MemoryProtection, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, DisconnectReason, Engine, KeyProvider, KeyProviderError, VaultState};
+use keys_engine::{DbKey, Engine, KeyProvider, KeyProviderError};
 use rusqlite::Connection;
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -179,7 +179,7 @@ fn dt(secs: i64) -> chrono::DateTime<chrono::Utc> {
 fn migration_0003_creates_tables() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine_path = dir.path().join("engine.sqlite");
-    Engine::open(&engine_path, &FixedKey(DB_KEY_BYTES), protector(), None)
+    Engine::open(&engine_path, &FixedKey(DB_KEY_BYTES), protector())
         .expect("engine open")
         .close()
         .expect("close");
@@ -205,7 +205,7 @@ fn migration_0003_creates_tables() {
 
 fn ingested_engine(kdbx: &Kdbx<Unlocked>, engine_path: &Path) -> Engine {
     let mut engine =
-        Engine::open(engine_path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("engine open");
+        Engine::open(engine_path, &FixedKey(DB_KEY_BYTES), protector()).expect("engine open");
     engine.ingest_from_kdbx(kdbx).expect("ingest");
     engine
 }
@@ -539,8 +539,8 @@ fn save_to_kdbx_without_live_handle_preserves_meta() {
 
     // Reopen the engine (in-memory state = none) and synthesise a
     // fresh empty kdbx whose Meta is default.
-    let mut engine = Engine::open(&engine_path, &FixedKey(DB_KEY_BYTES), protector(), None)
-        .expect("reopen engine");
+    let mut engine =
+        Engine::open(&engine_path, &FixedKey(DB_KEY_BYTES), protector()).expect("reopen engine");
     let mut fresh_kdbx =
         Kdbx::create_empty_v4_with_protector(&composite(), "blank", Some(protector()))
             .expect("fresh kdbx");
@@ -588,44 +588,4 @@ fn save_to_kdbx_without_live_handle_preserves_meta() {
         reopened_meta.custom_data.len(),
         source_meta.custom_data.len()
     );
-}
-
-// ─────────────────────── vault state tests ───────────────────────
-
-#[test]
-fn state_is_active_on_fresh_open() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let engine_path = dir.path().join("engine.sqlite");
-    let engine = Engine::open(&engine_path, &FixedKey(DB_KEY_BYTES), protector(), None)
-        .expect("engine open");
-    assert_eq!(engine.state(), VaultState::Active);
-}
-
-#[test]
-fn state_enum_variants_match_design() {
-    // Sanity: confirm the three variants exist and the Disconnected
-    // payload carries a DisconnectReason. The match is exhaustive at
-    // the surface we own; `#[non_exhaustive]` means callers see the
-    // wildcard arm.
-    let states = [
-        VaultState::Active,
-        VaultState::Disconnected {
-            reason: DisconnectReason::FileMissing,
-        },
-        VaultState::Disconnected {
-            reason: DisconnectReason::FileUnreadable("perm denied".into()),
-        },
-        VaultState::Disconnected {
-            reason: DisconnectReason::NetworkUnavailable,
-        },
-        VaultState::Disconnected {
-            reason: DisconnectReason::Other("eg".into()),
-        },
-        VaultState::Error,
-    ];
-    for s in &states {
-        // Equality on Clone — exercise PartialEq + Clone derive at
-        // least once.
-        assert_eq!(s, &s.clone());
-    }
 }

@@ -52,7 +52,7 @@ fn engine_with_empty_vault() -> (Engine, Uuid, tempfile::TempDir) {
     let path = dir.path().join("keys.db");
     let kdbx = fresh_kdbx(protector());
     let root_uuid = kdbx.vault().root.id.0;
-    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     (engine, root_uuid, dir)
 }

@@ -55,7 +55,7 @@ a migration candidate.
 
 ## Ports / adapters
 
-`Engine::open` injects three platform *ports*; a fourth, the clock, is
+`Engine::open` injects two platform *ports*; a third, the clock, is
 injected via `Engine::open_with_clock` (the no-clock `open` defaults to
 `SystemClock`):
 
@@ -63,7 +63,6 @@ injected via `Engine::open_with_clock` (the no-clock `open` defaults to
 | --------------------- | -------------------------- | ----------------------------------- |
 | `VaultDbKeyProvider`  | Keychain-stored mirror key | fixed 32-byte key                   |
 | `VaultFieldProtector` | Secure Enclave session key | fixed 32-byte key                   |
-| `VaultFileWatcher`    | NSFilePresenter            | `None` (keyhole drives state)       |
 | `Clock` (engine)      | `SystemClock`              | `SystemClock`, or `FixedClock` via `--at` |
 
 keyhole is just *another platform*. Its adapters are deliberately boring

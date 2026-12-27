@@ -219,7 +219,7 @@ pub enum EngineError {
 
     /// Catch-all for internal engine errors that aren't user-actionable.
     /// SQLite errors, migration runner failures, RNG failures, IO,
-    /// projection, serialise, reveal-decode, file-watcher-init —
+    /// projection, serialise, reveal-decode —
     /// everything that boils down to "something broke; reopen and
     /// retry" — collapses to this variant.
     #[error("internal engine error: {0}")]
@@ -510,7 +510,7 @@ impl From<keys_engine::EngineError> for EngineError {
             // date" rather than a bare internal error.
             E::OtherKeyFactors => Self::OtherKeyFactors,
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
-            // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
+            // Reveal, Serialise, Wrap, SessionKey —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on
             // the engine side; the catch-all guards against future
             // variants we haven't classified.

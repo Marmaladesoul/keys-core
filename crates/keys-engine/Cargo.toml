@@ -27,7 +27,6 @@ getrandom = { version = "0.2", features = ["std"] }
 hmac = { version = "0.13", features = ["zeroize"] }
 keepass-core = { workspace = true }
 keepass-merge = { workspace = true }
-notify = "6"
 psl = "2"
 rand = "0.8"
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }

@@ -53,7 +53,7 @@ fn engine_with_three_siblings() -> (Engine, Uuid, [Uuid; 3], tempfile::TempDir) 
     let path = dir.path().join("keys.db");
     let kdbx = fresh_kdbx(protector());
     let root = kdbx.vault().root.id.0;
-    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     let a = engine
         .create_group(root, new_group_fields("A"))
@@ -216,7 +216,7 @@ fn ingest_preserves_kdbx_positional_order() {
         .add_group(root, NewGroup::new("Bravo"))
         .expect("add Bravo");
 
-    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let tree = engine.group_tree().expect("tree");
@@ -240,8 +240,7 @@ fn save_writes_groups_in_sort_order() {
     let b = kdbx.add_group(root, NewGroup::new("B")).expect("add B");
     let _c = kdbx.add_group(root, NewGroup::new("C")).expect("add C");
 
-    let mut engine =
-        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let mut engine = Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     // Move B to the front: expected [B, A, C].
     engine.reorder_group(b.0, 0).expect("reorder");
@@ -263,8 +262,7 @@ fn save_writes_groups_in_sort_order() {
         .expect("unlock");
 
     let db2 = dir.path().join("keys2.db");
-    let mut engine2 =
-        Engine::open(&db2, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open 2");
+    let mut engine2 = Engine::open(&db2, &FixedKey(DB_KEY_BYTES), protector()).expect("open 2");
     engine2.ingest_from_kdbx(&reopened).expect("re-ingest");
 
     let tree = engine2.group_tree().expect("tree");

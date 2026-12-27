@@ -49,7 +49,7 @@ fn fresh_kdbx_at(path: &Path) -> Kdbx<Unlocked> {
 }
 
 fn open_engine(path: &Path) -> Engine {
-    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open engine")
+    Engine::open(path, &FixedKey(DB_KEY_BYTES), protector()).expect("open engine")
 }
 
 /// Stat `path` and return the same `(mtime_ms, byte_count)` the engine

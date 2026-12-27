@@ -242,7 +242,6 @@ impl Device {
             &dir.path().join("keys.db"),
             &FixedKey,
             Arc::new(FixedProtector),
-            None,
         )
         .expect("open engine");
         engine.ingest_from_kdbx(&read(&file)).expect("ingest");

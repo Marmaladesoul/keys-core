@@ -72,7 +72,6 @@ fn fixture() -> Fixture {
         &dir.path().join("keys.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open engine");
     engine

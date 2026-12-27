@@ -86,7 +86,6 @@ fn recorded_summary(vault: &Path) -> Result<Option<KdfSummary>> {
         db.to_string_lossy().into_owned(),
         std::sync::Arc::new(FixedDbKey),
         std::sync::Arc::new(FixedProtector),
-        None,
     )
     .map_err(|e| anyhow::anyhow!("engine open: {e:?}"))?;
     engine

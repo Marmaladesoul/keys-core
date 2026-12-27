@@ -50,7 +50,6 @@ fn open_fresh_engine(db_path: &std::path::Path) -> Arc<Engine> {
         db_path.to_string_lossy().into_owned(),
         Arc::new(FixedDbKey),
         Arc::new(FixedProtector),
-        None,
     )
     .expect("open engine")
 }

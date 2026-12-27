@@ -63,8 +63,7 @@ fn seed_with_password(password: &str) -> Fixture {
             NewEntry::new("seed").password(SecretString::new(password.to_owned().into())),
         )
         .expect("seed");
-    let mut engine =
-        Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let mut engine = Engine::open(&db_path, &FixedKey(DB_KEY_BYTES), protector()).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     Fixture {
         _dir: dir,
@@ -338,7 +337,6 @@ fn round_trip_history_via_kdbx() {
         &dir2.path().join("k2.db"),
         &FixedKey(DB_KEY_BYTES),
         protector(),
-        None,
     )
     .expect("open2");
     let kdbx2 = Kdbx::open(&kdbx_path)

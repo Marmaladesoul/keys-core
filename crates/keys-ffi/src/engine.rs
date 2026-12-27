@@ -22,15 +22,8 @@
 //!
 //! - `Engine::project_to_vault` — needs the keepass-core `Vault` type
 //!   on the wire, which we don't model at the FFI.
-//! - `Engine::set_reconcile_trigger` / `clear_reconcile_trigger` —
-//!   ReconcileTrigger is a Rust-only trait used by the file-watcher
-//!   path; frontends drive reconcile directly via the async method.
-//! - `Engine::consume_self_write_signature` — internal to the
-//!   file-watcher path.
 //! - `Engine::fingerprint` / `Engine::strength` — pure helpers that
 //!   the FFI hasn't needed yet; trivial to add if a frontend asks.
-//! - `Engine::last_self_write` — internal to the file-watcher
-//!   self-write suppression.
 //! - The `#[doc(hidden)]` test accessors.
 
 // uniffi-exported methods take owned `String` even when they only borrow
@@ -59,7 +52,6 @@ use zeroize::Zeroizing;
 
 use crate::db_key_provider::{BridgeDbKeyProvider, VaultDbKeyProvider};
 use crate::engine_error::EngineError;
-use crate::engine_file_watcher::{self, VaultFileWatcher};
 use crate::engine_observer::{BridgeObserver, VaultDataChangeObserver};
 use crate::engine_portable::EnginePortableEntry;
 use crate::engine_types::{
@@ -68,7 +60,7 @@ use crate::engine_types::{
     GroupRestore, GroupUpdate, HistoricEntry, IconRef, KdbxStateSignatureFfi, KeyToKeep,
     NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi, PermanentDelete,
     PersistenceStateFfi, Predicate, RecycleBinFilter, SaveOutcome, SearchScope, SmartFolder,
-    StoredAttachment, SyncWithDiskFfi, TagUsageCount, VaultState, parse_uuid,
+    StoredAttachment, SyncWithDiskFfi, TagUsageCount, parse_uuid,
 };
 use crate::kdf::{KdfSettings, KdfSummary};
 use crate::keyfile::KeyfileBytes;
@@ -101,8 +93,7 @@ impl Engine {
     ///
     /// `key_provider` is asked once for the 32-byte raw key.
     /// `field_protector` supplies session keys for AES-GCM (un)wrap of
-    /// protected fields. `file_watcher`, when supplied, is registered
-    /// for external-change events.
+    /// protected fields.
     ///
     /// # Errors
     ///
@@ -116,9 +107,8 @@ impl Engine {
         path: String,
         key_provider: Arc<dyn VaultDbKeyProvider>,
         field_protector: Arc<dyn VaultFieldProtector>,
-        file_watcher: Option<Arc<dyn VaultFileWatcher>>,
     ) -> Result<Arc<Self>, EngineError> {
-        Self::open_inner(path, key_provider, field_protector, file_watcher, None)
+        Self::open_inner(path, key_provider, field_protector, None)
     }
 
     /// Like [`Engine::open`] but pins the engine's clock to a fixed
@@ -142,16 +132,9 @@ impl Engine {
         path: String,
         key_provider: Arc<dyn VaultDbKeyProvider>,
         field_protector: Arc<dyn VaultFieldProtector>,
-        file_watcher: Option<Arc<dyn VaultFileWatcher>>,
         clock_ms: i64,
     ) -> Result<Arc<Self>, EngineError> {
-        Self::open_inner(
-            path,
-            key_provider,
-            field_protector,
-            file_watcher,
-            Some((clock_ms, None)),
-        )
+        Self::open_inner(path, key_provider, field_protector, Some((clock_ms, None)))
     }
 
     /// Like [`Engine::open_with_fixed_clock`] but *also* makes entity
@@ -174,7 +157,6 @@ impl Engine {
         path: String,
         key_provider: Arc<dyn VaultDbKeyProvider>,
         field_protector: Arc<dyn VaultFieldProtector>,
-        file_watcher: Option<Arc<dyn VaultFileWatcher>>,
         clock_ms: i64,
         uuid_seed: u64,
     ) -> Result<Arc<Self>, EngineError> {
@@ -182,7 +164,6 @@ impl Engine {
             path,
             key_provider,
             field_protector,
-            file_watcher,
             Some((clock_ms, Some(uuid_seed))),
         )
     }
@@ -205,11 +186,6 @@ impl Engine {
             eng.close()?;
         }
         Ok(())
-    }
-
-    /// Current lifecycle/health state.
-    pub fn state(&self) -> Result<VaultState, EngineError> {
-        self.with_engine(|e| Ok(e.state().into()))
     }
 
     /// The `(mtime, size)` signature of the KDBX file whose contents the
@@ -2116,8 +2092,7 @@ impl Engine {
     }
 
     /// Shared core of the three constructors: bridge the foreign
-    /// key-provider / protector / watcher, open the underlying engine,
-    /// and wrap it. `pinned` carries `(clock_ms, uuid_seed)` for the
+    /// key-provider / protector, open the underlying engine, and wrap it. `pinned` carries `(clock_ms, uuid_seed)` for the
     /// test-scaffolding constructors — `uuid_seed: None` pins the clock
     /// only (random ids), `Some` seeds ids too. `None` is the production
     /// path (system clock, random ids).
@@ -2128,16 +2103,14 @@ impl Engine {
         path: String,
         key_provider: Arc<dyn VaultDbKeyProvider>,
         field_protector: Arc<dyn VaultFieldProtector>,
-        file_watcher: Option<Arc<dyn VaultFileWatcher>>,
         pinned: Option<(i64, Option<u64>)>,
     ) -> Result<Arc<Self>, EngineError> {
         let path_buf = PathBuf::from(path);
         let kp = BridgeDbKeyProvider::new(key_provider);
         let fp: Arc<dyn keepass_core::protector::FieldProtector> =
             Arc::new(BridgeProtector::new(field_protector));
-        let watcher = engine_file_watcher::bridge(file_watcher);
         let inner = match pinned {
-            None => eng::Engine::open(&path_buf, &kp, fp, watcher)?,
+            None => eng::Engine::open(&path_buf, &kp, fp)?,
             Some((clock_ms, uuid_seed)) => {
                 let fixed = chrono::DateTime::from_timestamp_millis(clock_ms).ok_or_else(|| {
                     EngineError::Internal(format!(
@@ -2150,7 +2123,7 @@ impl Engine {
                     None => Arc::new(eng::uuid_source::RandomUuids),
                     Some(seed) => Arc::new(eng::uuid_source::SeededUuids::new(seed)),
                 };
-                eng::Engine::open_with_clock(&path_buf, &kp, fp, watcher, clock, uuids)?
+                eng::Engine::open_with_clock(&path_buf, &kp, fp, clock, uuids)?
             }
         };
         Ok(Arc::new(Self {
@@ -2465,7 +2438,6 @@ pub async fn open_vault_self_healing(
     keyfile: Option<Vec<u8>>,
     key_provider: Arc<dyn VaultDbKeyProvider>,
     field_protector: Arc<dyn VaultFieldProtector>,
-    file_watcher: Option<Arc<dyn VaultFileWatcher>>,
     approved_kdf: Option<KdfSettings>,
 ) -> Result<SelfHealingOpen, EngineError> {
     let pw = SecretString::from(password);
@@ -2497,13 +2469,8 @@ pub async fn open_vault_self_healing(
                 recorded.as_ref(),
                 approved.as_ref(),
             )?;
-            let (mut inner, _discarded) = eng::Engine::rebuild_local_data(
-                &db,
-                &kp,
-                bridged_protector(),
-                engine_file_watcher::bridge(file_watcher.clone()),
-                &unlocked,
-            )?;
+            let (mut inner, _discarded) =
+                eng::Engine::rebuild_local_data(&db, &kp, bridged_protector(), &unlocked)?;
             inner.record_ingested_kdbx_signature(read_signature, &unlocked)?;
             Ok(SelfHealingOpen {
                 engine: wrap_engine(inner),
@@ -2512,12 +2479,7 @@ pub async fn open_vault_self_healing(
             })
         };
 
-        match eng::Engine::open(
-            &db,
-            &kp,
-            bridged_protector(),
-            engine_file_watcher::bridge(file_watcher.clone()),
-        ) {
+        match eng::Engine::open(&db, &kp, bridged_protector()) {
             Ok(inner) => {
                 // The sidecar opened, which only proves the `SQLCipher`
                 // mirror key is good. Probe the *session* key too, before
@@ -2605,7 +2567,6 @@ pub async fn rebuild_vault_local_data(
     keyfile: Option<Vec<u8>>,
     key_provider: Arc<dyn VaultDbKeyProvider>,
     field_protector: Arc<dyn VaultFieldProtector>,
-    file_watcher: Option<Arc<dyn VaultFileWatcher>>,
     approved_kdf: Option<KdfSettings>,
 ) -> Result<u32, EngineError> {
     let pw = SecretString::from(password);
@@ -2619,13 +2580,7 @@ pub async fn rebuild_vault_local_data(
             Arc::new(BridgeProtector::new(field_protector));
         let (unlocked, read_signature) =
             crate::kdf::open_vault_file(&kdbx, &pw, keyfile.as_ref(), None, approved.as_ref())?;
-        let (mut inner, discarded) = eng::Engine::rebuild_local_data(
-            &db,
-            &kp,
-            fp,
-            engine_file_watcher::bridge(file_watcher),
-            &unlocked,
-        )?;
+        let (mut inner, discarded) = eng::Engine::rebuild_local_data(&db, &kp, fp, &unlocked)?;
         inner.record_ingested_kdbx_signature(read_signature, &unlocked)?;
         drop(inner);
         Ok(discarded)
