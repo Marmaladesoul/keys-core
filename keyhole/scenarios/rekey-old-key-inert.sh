@@ -19,7 +19,13 @@
 #   4. teeth — a re-key attempt under the WRONG current password fails
 #      closed: it does NOT rotate (the on-disk envelope is opened under
 #      the current password first), leaving OLD still working and the
-#      attempted new password inert.
+#      attempted new password inert;
+#   5. a password change killed part-way, at every point before the file is
+#      replaced and straight after, on a password-only vault and on one with
+#      a keyfile: exactly one of the two passwords opens the file, the vault
+#      goes on from there with that one, and an edit that was never saved
+#      reaches the file. Asked for again, the change completes. The keyfile
+#      is needed throughout.
 #
 # Self-contained: drives keyhole's own create / create-entry / digest /
 # inspect — no keepassxc-cli.
@@ -124,4 +130,97 @@ if opens_with "$ATTACKER"; then
     exit 1
 fi
 
-echo "PASS: re-key makes the old key inert and the new key open (contents preserved); a wrong current password fails closed without rotating"
+# --- 5: a password change killed part-way ----------------------------
+fail() { echo "FAIL: $CASE: $*"; exit 1; }
+# The keyfile the vault needs: "" for none.
+KEYFILE=""
+kh() {
+    local password="$1"
+    shift
+    if [ -n "$KEYFILE" ]; then set -- --keyfile "$KEYFILE" "$@"; fi
+    KEYHOLE_PASSWORD="$password" KEYHOLE_NEW_PASSWORD="$NEW" "$KEYHOLE" "$@"
+}
+# $1 dies as told by the rest, changing the password with an edit unsaved.
+change_password() {
+    local vault="$1"
+    shift
+    if [ -n "$KEYFILE" ]; then set -- --new-keyfile "$KEYFILE" "$@"; fi
+    kh "$OLD" rekey "$vault" --edit "Unsaved" "$@"
+}
+# What a client asks of each password it holds: does it open this vault's file?
+file_opens_with() { [ "$(kh "$1" verify-identity "$2" --expect "$ROOT" 2>/dev/null)" = match ]; }
+
+# After a death: which password opens $1, and does the vault go on from there?
+# Leaves the answer in OPENS.
+goes_on_from() {
+    local vault="$1" listing title
+    if file_opens_with "$OLD" "$vault"; then
+        file_opens_with "$NEW" "$vault" && fail "both passwords open the file"
+        OPENS="$OLD"
+    else
+        file_opens_with "$NEW" "$vault" || fail "neither password opens the file"
+        OPENS="$NEW"
+    fi
+    listing="$(kh "$OPENS" list "$vault" 2>&1)" || fail "the local copy didn't open: $listing"
+    grep -F Unsaved <<<"$listing" >/dev/null || fail "the unsaved edit is gone: $listing"
+    kh "$OPENS" flush "$vault" >/dev/null || fail "the unsaved edit couldn't be saved"
+    rm -rf "$vault.mirror"
+    listing="$(kh "$OPENS" list "$vault" 2>&1)" || fail "the file didn't open afresh: $listing"
+    for title in Original Unsaved; do
+        grep -F "$title" <<<"$listing" >/dev/null || fail "the file lacks $title: $listing"
+    done
+}
+
+# Die at every point of a change on the vault at $1, each from the same start.
+die_everywhere() {
+    local start="$1" shape="$CASE" point=1 vault
+    ROOT="$(kh "$OLD" root-uuid "$start")" || fail "root-uuid"
+    while :; do
+        CASE="$shape, killed at key request $point"
+        vault="$TMP/killed-$point.kdbx"
+        cp -p "$start" "$vault"
+        cp -R "$start.mirror" "$vault.mirror"
+        change_password "$vault" --die-at "$point" >/dev/null 2>&1 && break
+        goes_on_from "$vault"
+        [ "$OPENS" = "$OLD" ] || fail "the file changed before it was written"
+        point=$((point + 1))
+    done
+    [ "$point" -ge 2 ] || fail "it was never killed"
+    file_opens_with "$NEW" "$vault" || fail "a change left to finish didn't"
+
+    CASE="$shape, killed once the file was written"
+    vault="$TMP/killed-written.kdbx"
+    cp -p "$start" "$vault"
+    cp -R "$start.mirror" "$vault.mirror"
+    change_password "$vault" --die-once-written >/dev/null 2>&1 && fail "it finished"
+    goes_on_from "$vault"
+    [ "$OPENS" = "$NEW" ] || fail "the file wasn't written"
+
+    CASE="$shape, killed and asked for again"
+    vault="$TMP/again.kdbx"
+    cp -p "$start" "$vault"
+    cp -R "$start.mirror" "$vault.mirror"
+    change_password "$vault" --die-at 1 >/dev/null 2>&1 && fail "it finished"
+    change_password "$vault" >/dev/null || fail "the second try was refused"
+    goes_on_from "$vault"
+    [ "$OPENS" = "$NEW" ] || fail "the second try didn't take"
+    POINTS=$((point - 1))
+    CASE="$shape"
+}
+
+for shape in password-only keyfile; do
+    CASE="$shape"
+    START="$TMP/$shape.kdbx"
+    if [ "$shape" = keyfile ]; then KEYFILE="$TMP/vault.keyx"; fi
+    kh "$OLD" create "$START" >/dev/null || fail "create"
+    kh "$OLD" create-entry "$START" Original >/dev/null || fail "seed"
+    rm -rf "$TMP"/killed-* "$TMP"/again*
+    die_everywhere "$START"
+done
+# The keyfile is still needed, with the password that opens the file.
+kept="$KEYFILE" KEYFILE=""
+file_opens_with "$NEW" "$TMP/again.kdbx" && fail "the keyfile is no longer needed"
+KEYFILE="$kept"
+echo "note: a change killed at $POINTS points before its write, and after it, left one password"
+
+echo "PASS: re-key makes the old key inert and the new key open (contents preserved); a wrong current password fails closed without rotating; a change cut short anywhere leaves one password and the unsaved edit"

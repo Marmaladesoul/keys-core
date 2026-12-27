@@ -134,7 +134,7 @@ recycle-group-integrity.sh 2
 recycle-persists.sh 1
 recycle-self-contained.sh 0
 reingest-refuses-dirty-mirror.sh 1
-rekey-old-key-inert.sh 2
+rekey-old-key-inert.sh 7
 repeated-field-names.sh 2
 replicas-mint-one-bin.sh 12
 reserved-field-names.sh 1

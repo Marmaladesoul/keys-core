@@ -2158,6 +2158,14 @@ impl Engine {
     }
 }
 
+/// Run `action` once the next save on this thread has written its file, before
+/// anything is recorded of it. Test scaffolding for the headless driver
+/// (feature `mirror-test-hooks`); not exported to clients.
+#[cfg(feature = "mirror-test-hooks")]
+pub fn once_written(action: impl FnOnce() + 'static) {
+    eng::save::once_written(action);
+}
+
 // Silence the unused-import warning for IconRef — re-exported via
 // engine_types.
 #[allow(dead_code)]

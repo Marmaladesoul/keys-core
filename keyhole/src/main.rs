@@ -1213,6 +1213,20 @@ enum Command {
         /// CURRENT `--keyfile` to do it).
         #[arg(long)]
         new_keyfile: Option<PathBuf>,
+
+        /// Create an entry with this title just before the re-key, unsaved.
+        #[arg(long)]
+        edit: Option<String>,
+
+        /// Die at the re-key's session key request of this number, 1 being
+        /// the first: all of them come before the file is written. A number
+        /// past the last does nothing.
+        #[arg(long)]
+        die_at: Option<NonZeroUsize>,
+
+        /// Die once the file is written, before the mirror records it.
+        #[arg(long, conflicts_with = "die_at")]
+        die_once_written: bool,
     },
     /// Take a vault file that opens under another password or keyfile than the
     /// vault had (`Engine::sync_after_key_change`), as after a refusal with
@@ -3333,6 +3347,9 @@ async fn main() -> Result<()> {
             vault,
             new_password_env,
             new_keyfile,
+            edit,
+            die_at,
+            die_once_written,
         } => {
             // The new master password is sensitive, so it rides an env
             // var (like the current one) rather than argv.
@@ -3346,7 +3363,18 @@ async fn main() -> Result<()> {
             };
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            if let Some(title) = edit {
+                create_entry_in(&session.engine, title, String::new(), String::new(), None)?;
+            }
+            // No destructor runs, so nothing is flushed or closed on the way out.
+            if let Some(nth) = die_at {
+                adapters::on_key_request(nth, || std::process::abort());
+            }
+            if die_once_written {
+                keys_ffi::once_written(|| std::process::abort());
+            }
             session.rekey(new_password, new_keyfile).await?;
+            adapters::disarm();
             session.finish().await?;
         }
         Command::SyncAfterKeyChange {

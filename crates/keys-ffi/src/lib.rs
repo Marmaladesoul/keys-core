@@ -57,6 +57,8 @@ pub use backup::{
     set_up_backup_key, set_up_backup_key_again, write_backup,
 };
 pub use db_key_provider::{VaultDbKeyProvider, VaultDbKeyProviderError};
+#[cfg(feature = "mirror-test-hooks")]
+pub use engine::once_written;
 pub use engine::{
     Engine, LostConflicts, SelfHealingOpen, SidecarRebuildReason, open_vault_self_healing,
     purge_vault_local_data, rebuild_vault_local_data,

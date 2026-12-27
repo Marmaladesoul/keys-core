@@ -741,6 +741,19 @@ pub fn durable_write_count() -> u32 {
     DURABLE_WRITE_COUNT.with(std::cell::Cell::get)
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static ONCE_WRITTEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `action` once the next save on this thread has written its file, before
+/// anything is recorded of it (feature `test-hooks`).
+#[cfg(feature = "test-hooks")]
+pub fn once_written(action: impl FnOnce() + 'static) {
+    ONCE_WRITTEN.with(|cell| *cell.borrow_mut() = Some(Box::new(action)));
+}
+
 /// Shared body of [`save`], [`save_rekeyed`] and [`save_new`].
 ///
 /// They differ in *where the new ciphertext's key comes from* — a plain
@@ -840,7 +853,12 @@ fn save_inner(
     let written_file = write_durably(path, &bytes, temp_dir, existing)?;
     // The bytes are durably on disk now, whatever the bookkeeping below does.
     #[cfg(feature = "test-hooks")]
-    DURABLE_WRITE_COUNT.with(|cell| cell.set(cell.get() + 1));
+    {
+        DURABLE_WRITE_COUNT.with(|cell| cell.set(cell.get() + 1));
+        if let Some(action) = ONCE_WRITTEN.with(|cell| cell.borrow_mut().take()) {
+            action();
+        }
+    }
 
     // Everything past the durable write is post-write bookkeeping: the bytes
     // are already on disk. A `?`-failure in any of it would otherwise surface
