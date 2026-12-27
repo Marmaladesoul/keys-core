@@ -991,8 +991,8 @@ fn a_choice_is_refused_once_the_version_held_was_replaced() {
 }
 
 /// Attachments are numbered across the vault, so one added to another entry
-/// can renumber the entry in conflict's own. That is no change to it; other
-/// bytes under the same name are.
+/// can renumber the entry in conflict's own. That is no change to it; replacing
+/// its attachment is.
 #[test]
 fn a_choice_goes_by_an_attachments_bytes_not_its_number() {
     const NAME: &str = "doc.txt";
