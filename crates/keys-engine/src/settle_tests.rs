@@ -207,8 +207,7 @@ fn fixture() -> Fixture {
 fn a_new_vault_file_whose_settle_fails_is_written_not_recorded() {
     let mut f = fixture();
     let new_path = f.kdbx_path.with_file_name("new-vault.kdbx");
-    let mut envelope = Kdbx::create_empty_v4_with_protector(&composite(), "new", Some(plain()))
-        .expect("create a new envelope");
+    let mut envelope = new_envelope(&f);
 
     let db_path = f.db_path.clone();
     crate::save::arm_pre_settle_interpose(move || {
@@ -237,6 +236,15 @@ fn a_new_vault_file_whose_settle_fails_is_written_not_recorded() {
         new_path.exists(),
         "the new vault file's bytes landed despite the settle fault",
     );
+}
+
+/// An envelope for a new file of the fixture's vault.
+fn new_envelope(f: &Fixture) -> crate::save::NewEnvelope {
+    f.engine
+        .new_envelope_settings()
+        .expect("settings")
+        .mint(&composite())
+        .expect("envelope")
 }
 
 /// A peer's replica of the saved vault, with `seed` retitled and given
@@ -1609,7 +1617,7 @@ fn a_save_as_whose_mirror_moved_during_it_still_owes_a_write() {
     let new_path = f.kdbx_path.with_file_name("vault-new.kdbx");
     // No field protector on the envelope: the save projects the mirror over it,
     // and `replace_vault` isn't supported on a protected handle.
-    let mut envelope = Kdbx::create_empty_v4(&composite(), "test").expect("envelope");
+    let mut envelope = new_envelope(&f);
     f.engine
         .save_to_new_kdbx(
             &new_path,
@@ -1663,7 +1671,7 @@ fn a_save_as_is_not_fooled_by_another_writer_recording_its_own_save() {
     // and cannot itself move the watermark: the mirror is left owing the write
     // purely on the sequence check.
     let new_path = f.kdbx_path.with_file_name("vault-relocated.kdbx");
-    let mut envelope = Kdbx::create_empty_v4(&composite(), "test").expect("envelope");
+    let mut envelope = new_envelope(&f);
     f.engine
         .save_to_new_kdbx(
             &new_path,
@@ -1699,4 +1707,114 @@ fn a_save_as_is_not_fooled_by_another_writer_recording_its_own_save() {
         note, "another writer's change",
         "the next save carried the owed change through to the new file",
     );
+}
+
+fn new_key() -> CompositeKey {
+    CompositeKey::from_password(b"the vault's new password")
+}
+
+/// Adopting a peer's KDF settings saves the vault's own file, so it can't take
+/// an old copy of that file for it. The copy has the size and date the mirror
+/// recorded, so nothing else tells it apart.
+#[test]
+fn an_adoption_never_saves_over_an_old_copy() {
+    let mut f = fixture();
+    let peer_path = f.kdbx_path.with_file_name("peer.kdbx");
+    let approved = peer_at_other_kdf(&f, &peer_path);
+    let old_copy = std::fs::read(&f.kdbx_path).expect("read the file");
+    f.engine
+        .rekey_to_kdbx(
+            &f.kdbx_path,
+            &mut reopen_kdbx(&f.kdbx_path),
+            &new_key(),
+            None,
+        )
+        .expect("change the password");
+    std::fs::write(&f.kdbx_path, &old_copy).expect("put the old copy back");
+    let stat = crate::KdbxStateSignature::from_path(&f.kdbx_path).expect("stat");
+    f.engine
+        .conn()
+        .execute_batch(&format!(
+            "UPDATE setting SET value = {} WHERE key = 'kdbx_state_signature_mtime_ms'; \
+             UPDATE setting SET value = {} WHERE key = 'kdbx_state_signature_byte_count';",
+            stat.mtime_ms, stat.byte_count
+        ))
+        .expect("match the stat");
+
+    let adopted = f.engine.adopt_peer_kdf(
+        &peer_path,
+        &composite(),
+        "peer",
+        &approved,
+        KdfCeiling::STANDARD,
+        &f.kdbx_path,
+        None,
+    );
+    assert!(
+        matches!(adopted, Err(crate::EngineError::OtherKeyFactors)),
+        "got {adopted:?}",
+    );
+    assert_eq!(std::fs::read(&f.kdbx_path).expect("read"), old_copy);
+    assert!(
+        !f.engine.persistence_state().expect("state").is_dirty(),
+        "the peer's copy wasn't merged",
+    );
+}
+
+/// Another process over the same mirror changes the password while a save
+/// here is under way. Its file is one the mirror corresponds with, so only
+/// the key factors say this save would undo the change.
+#[test]
+fn a_save_never_undoes_a_password_change_made_while_it_ran() {
+    let mut f = fixture();
+    let mut opened_before = reopen_kdbx(&f.kdbx_path);
+    let (db_path, kdbx_path) = (f.db_path.clone(), f.kdbx_path.clone());
+    crate::save::arm_post_projection_interpose(move || {
+        let mut theirs = reopen_kdbx(&kdbx_path);
+        sidecar(&db_path)
+            .rekey_to_kdbx(&kdbx_path, &mut theirs, &new_key(), None)
+            .expect("the other process changes the password");
+    });
+
+    let saved = f
+        .engine
+        .save_to_kdbx(&f.kdbx_path, &mut opened_before, None);
+    assert!(
+        matches!(saved, Err(crate::EngineError::OtherKeyFactors)),
+        "got {saved:?}",
+    );
+    Kdbx::open(&f.kdbx_path)
+        .expect("open")
+        .read_header()
+        .expect("header")
+        .unlock(&new_key())
+        .expect("the file still opens under the new password");
+}
+
+/// Another process merges the vault's old file, back at its path, just before
+/// a save-as settles. The settle points the mirror at the new file again, so
+/// the key it accepts has to be that file's, not the old one's.
+#[test]
+fn a_save_as_settles_on_its_own_files_key() {
+    let mut f = fixture();
+    let (db_path, old_path) = (f.db_path.clone(), f.kdbx_path.clone());
+    crate::save::arm_pre_settle_interpose(move || {
+        sidecar(&db_path)
+            .reconcile_with_disk_park_conflicts(&old_path, &composite(), chrono::Utc::now())
+            .expect("the other process merges the old file");
+    });
+    let new_path = f.kdbx_path.with_file_name("vault-relocated.kdbx");
+    let mut envelope = new_envelope(&f);
+    f.engine
+        .save_to_new_kdbx(
+            &new_path,
+            &mut envelope,
+            crate::save::NewFileRole::VaultFile,
+            None,
+        )
+        .expect("save-as");
+
+    f.engine
+        .save_to_kdbx(&new_path, &mut reopen_kdbx(&new_path), None)
+        .expect("the new file can be saved over");
 }

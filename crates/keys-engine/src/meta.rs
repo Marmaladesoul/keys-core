@@ -539,6 +539,18 @@ pub(crate) fn read_kdf_cost(conn: &Connection) -> Result<KdfCost, EngineError> {
     Ok(KdfCost::of(&read_kdf_params(conn)?))
 }
 
+/// Decode a KDBX4 KDF-parameter `VariantDictionary` blob into [`KdfParams`].
+/// Used both for the recorded outer-header facts and for the key-factor
+/// record's own copy of the parameters.
+pub(crate) fn decode_kdf_params(
+    blob: &[u8],
+) -> Result<keepass_core::format::KdfParams, EngineError> {
+    use keepass_core::format::KdfParams;
+    use keepass_core::format::var_dictionary::VarDictionary;
+    let dict = VarDictionary::parse(blob).map_err(|_| EngineError::MirrorKdfUnknown)?;
+    KdfParams::from_var_dictionary(&dict).map_err(|_| EngineError::MirrorKdfUnknown)
+}
+
 /// The recorded KDF parameters [`read_kdf_cost`] takes the cost of, for
 /// minting a new envelope at that cost. The salt is the recorded file's (for
 /// KDBX3, whose transform seed isn't recorded, zeros): a re-key to these
@@ -551,12 +563,10 @@ pub(crate) fn read_kdf_params(
     conn: &Connection,
 ) -> Result<keepass_core::format::KdfParams, EngineError> {
     use keepass_core::format::KdfParams;
-    use keepass_core::format::var_dictionary::VarDictionary;
 
     // KDBX4: VarDictionary in `meta.kdbx_kdf_parameters`.
     if let Some(blob) = get_blob(conn, KEY_KDBX_KDF_PARAMETERS)? {
-        let dict = VarDictionary::parse(&blob).map_err(|_| EngineError::MirrorKdfUnknown)?;
-        return KdfParams::from_var_dictionary(&dict).map_err(|_| EngineError::MirrorKdfUnknown);
+        return decode_kdf_params(&blob);
     }
     // KDBX3: the AES-KDF round count, in its own outer-header field.
     if let Some(rounds_i64) = get_i64(conn, KEY_KDBX_TRANSFORM_ROUNDS)? {

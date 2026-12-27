@@ -79,7 +79,10 @@ fn fixture() -> Fixture {
         .ingest_from_kdbx(&unlock(&kdbx_path))
         .expect("ingest");
     engine
-        .record_ingested_kdbx_signature(VouchedFile::read(&kdbx_path).expect("read").1)
+        .record_ingested_kdbx_signature(
+            VouchedFile::read(&kdbx_path).expect("read").1,
+            &unlock(&kdbx_path),
+        )
         .expect("record");
     let heard = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&heard);
@@ -180,7 +183,7 @@ fn an_ingest_is_reported_as_replacing_the_mirror() {
     let mut f = fixture();
     let file = f.on_disk();
     f.engine
-        .record_ingested_kdbx_signature(file)
+        .record_ingested_kdbx_signature(file, &unlock(&f.kdbx_path))
         .expect("record");
     assert_eq!(f.held(), MirrorHeld::Replaced);
 }
@@ -190,7 +193,7 @@ fn recording_an_ingest_reports_the_file_ingested() {
     let mut f = fixture();
     let file = f.on_disk();
     f.engine
-        .record_ingested_kdbx_signature(file)
+        .record_ingested_kdbx_signature(file, &unlock(&f.kdbx_path))
         .expect("record");
     assert_eq!(f.heard(), vec![file]);
 }

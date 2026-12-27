@@ -222,9 +222,10 @@ Generic KV. Reserved keys:
   HMAC password plaintexts for `entry.password_fingerprint`.
 - `kdbx_state_signature_mtime_ms` / `kdbx_state_signature_byte_count` —
   `(mtime, size)` of the KDBX file the mirror currently corresponds
-  to. Written by `record_ingested_kdbx_signature` (post-ingest),
-  `record_kdbx_state_signature` and `save_to_kdbx` (automatic); read on unlock to skip re-ingest when
+  to. Written by `record_ingested_kdbx_signature` (post-ingest) and
+  `save_to_kdbx` (automatic); read on unlock to skip re-ingest when
   the on-disk file hasn't changed.
+- `kdbx_key_factors` — the key (password and keyfile) the vault was last opened or saved under: a 32-byte HMAC check value, then the KDF parameters it was derived with. A file under another key is refused. `kdbx_next_key_factors` is a second accepted set, there only from just before a save under a new key until that save, or the next save or merge, is recorded.
 - `persistence.mutation_seq` / `persistence.persisted_seq` — the
   persistence watermark (migration 0012). `mutation_seq` is a
   monotonic counter bumped by AFTER-triggers inside every

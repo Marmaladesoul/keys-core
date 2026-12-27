@@ -1414,6 +1414,27 @@ pub enum SyncWithDiskFfi {
     },
 }
 
+/// Which password and keyfile a vault keeps when its file opens under others
+/// than it had ([`crate::Engine::sync_after_key_change`]).
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyToKeep {
+    /// The ones it had: the file is an old copy, or the change isn't wanted.
+    /// The file is re-keyed back to them.
+    Previous,
+    /// The ones the file opens under: the vault's password was changed in
+    /// another app.
+    FromFile,
+}
+
+impl From<KeyToKeep> for keys_engine::EndOn {
+    fn from(keep: KeyToKeep) -> Self {
+        match keep {
+            KeyToKeep::Previous => Self::Recorded,
+            KeyToKeep::FromFile => Self::Opened,
+        }
+    }
+}
+
 /// Wire-friendly mirror of [`keys_engine::ParkedConflictsSummary`].
 #[derive(uniffi::Record, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParkedConflictsSummaryFfi {

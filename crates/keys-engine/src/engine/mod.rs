@@ -646,7 +646,37 @@ impl Engine {
     /// the file no longer has its entry, the version held goes with it: merge
     /// instead ([`Self::reconcile_with_disk_park_conflicts`]) where one may be
     /// held.
+    ///
+    /// - [`EngineError::OtherKeyFactors`] if the mirror recorded key factors
+    ///   and `kdbx` wasn't opened under them, at the salt it recorded. A file
+    ///   another app saved under a new one goes through
+    ///   [`Self::ingest_vault_file`], which has the key to tell with.
     pub fn ingest_from_kdbx(&mut self, kdbx: &Kdbx<Unlocked>) -> Result<(), EngineError> {
+        self.ensure_accepts(&crate::save::KeyFactorRecord::of(kdbx)?)?;
+        self.replace_mirror(kdbx)
+    }
+
+    /// Replace the mirror with `kdbx`, the vault's file as `file` read it and
+    /// `key` opened it, and record both: [`Self::ingest_from_kdbx`] for a file
+    /// on disk.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::OtherKeyFactors`] if `key` isn't the one the mirror
+    /// recorded, before anything else is judged. Otherwise as
+    /// [`Self::ingest_from_kdbx`].
+    pub fn ingest_vault_file(
+        &mut self,
+        kdbx: &Kdbx<Unlocked>,
+        file: crate::save::VouchedFile,
+        key: &CompositeKey,
+    ) -> Result<(), EngineError> {
+        self.check_factors(kdbx, key, None)?;
+        self.replace_mirror(kdbx)?;
+        self.record_ingested_kdbx_signature(file, kdbx)
+    }
+
+    fn replace_mirror(&mut self, kdbx: &Kdbx<Unlocked>) -> Result<(), EngineError> {
         let outcome = ingest::ingest(
             &mut self.conn,
             &self.fingerprint_key,
@@ -800,6 +830,8 @@ impl Engine {
     ///   capture ([`Self::ensure_facets_captured`]); nothing is written.
     /// - [`EngineError::VaultFileChanged`] if the file at `path` is not one
     ///   the mirror has absorbed (above).
+    /// - [`EngineError::OtherKeyFactors`] if `kdbx` was opened under other key
+    ///   factors than the mirror recorded; nothing is written.
     /// - [`EngineError::Projection`] if projection fails.
     /// - [`EngineError::Serialise`] if `keepass-core`'s `save_to_bytes`
     ///   rejects the spliced vault.
@@ -865,8 +897,9 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// - [`EngineError::MirrorNeedsRebuild`] and
-    ///   [`EngineError::VaultFileChanged`] as for [`Self::save_to_kdbx`].
+    /// - [`EngineError::MirrorNeedsRebuild`],
+    ///   [`EngineError::VaultFileChanged`] and
+    ///   [`EngineError::OtherKeyFactors`] as for [`Self::save_to_kdbx`].
     /// - [`EngineError::Projection`] if projecting the mirror fails.
     /// - [`EngineError::Serialise`] if the re-key KDF step or
     ///   `keepass-core`'s `save_to_bytes` rejects the vault.
@@ -881,7 +914,33 @@ impl Engine {
         new_key: &CompositeKey,
         temp_dir: Option<&Path>,
     ) -> Result<(), EngineError> {
-        save::save_rekeyed(self, path, kdbx, new_key, temp_dir)?;
+        let opened = crate::save::KeyFactorRecord::of(kdbx)?;
+        save::save_rekeyed(self, path, kdbx, &opened, new_key, temp_dir)?;
+        self.emit(ChangeEvent::SaveCompleted);
+        Ok(())
+    }
+
+    /// Re-key the vault's file back to `recorded_key`, the key this mirror
+    /// recorded, whatever `kdbx` was opened under: the end of
+    /// [`Self::reconcile_after_key_change`] on
+    /// [`EndOn::Recorded`](crate::save::EndOn::Recorded), which merges that
+    /// file first.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::OtherKeyFactors`] if `recorded_key` isn't the one the
+    /// mirror recorded. Otherwise as [`Self::rekey_to_kdbx`].
+    pub fn restore_recorded_key(
+        &mut self,
+        path: &Path,
+        kdbx: &mut Kdbx<Unlocked>,
+        recorded_key: &CompositeKey,
+        temp_dir: Option<&Path>,
+    ) -> Result<(), EngineError> {
+        let held =
+            crate::save::KeyFactorRecord::opened_by(recorded_key, &read_key_factors(&self.conn)?)?
+                .ok_or(EngineError::OtherKeyFactors)?;
+        save::save_rekeyed(self, path, kdbx, &held, recorded_key, temp_dir)?;
         self.emit(ChangeEvent::SaveCompleted);
         Ok(())
     }
@@ -898,9 +957,10 @@ impl Engine {
     /// so neither costs a derivation.
     pub fn new_envelope_settings(&self) -> Result<crate::save::NewEnvelopeSettings, EngineError> {
         self.ensure_facets_captured()?;
-        Ok(crate::save::NewEnvelopeSettings(
-            crate::meta::read_kdf_params(&self.conn)?,
-        ))
+        Ok(crate::save::NewEnvelopeSettings {
+            kdf: crate::meta::read_kdf_params(&self.conn)?,
+            accepted: read_key_factors(&self.conn)?,
+        })
     }
 
     /// Write this mirror to a **new** KDBX file at `path` in `envelope`
@@ -914,10 +974,10 @@ impl Engine {
     ///
     /// A file already at `path` is never opened or replaced, whatever it is.
     ///
-    /// The envelope's key is **not checked** against the key the vault had:
-    /// with no file there is nothing to check it against, and a mistyped
-    /// password produces a vault only that typo opens. A caller taking the
-    /// password from a user verifies it first.
+    /// The envelope must be keyed by the vault's own key, whichever `role`,
+    /// or [`EngineError::OtherKeyFactors`]. Only a mirror that recorded none
+    /// can't tell, and then a mistyped password produces a vault only that
+    /// typo opens.
     ///
     /// # Errors
     ///
@@ -927,7 +987,7 @@ impl Engine {
     pub fn save_to_new_kdbx(
         &mut self,
         path: &Path,
-        envelope: &mut Kdbx<Unlocked>,
+        envelope: &mut crate::save::NewEnvelope,
         role: crate::save::NewFileRole,
         temp_dir: Option<&Path>,
     ) -> Result<(), EngineError> {
@@ -1093,7 +1153,7 @@ impl Engine {
     /// The `(mtime, size)` of the KDBX file whose contents this engine's
     /// `SQLite` mirror currently corresponds to, or `None` if neither
     /// [`Engine::ingest_from_kdbx`] nor [`Engine::save_to_kdbx`] has
-    /// been paired with a [`Engine::record_kdbx_state_signature`] call
+    /// been paired with a [`Engine::record_ingested_kdbx_signature`] call
     /// on this database yet.
     ///
     /// Used by Keys-Mac on unlock: stat the KDBX file and compare; if
@@ -1142,38 +1202,10 @@ impl Engine {
     }
 
     /// Record `file` as the KDBX file corresponding to the engine's current
-    /// `SQLite` state, and advance the persistence watermark
-    /// ([`Engine::persistence_state`]) to the current `mutation_seq` — the
-    /// two halves of one fact: "the mirror and this file now correspond".
-    /// The persistence tap hears of it ([`Engine::set_persistence_tap`]).
-    ///
-    /// Takes the file as read rather than a path, so that its signature and
-    /// hash come from the read that produced the content
-    /// ([`crate::VouchedFile::read`]).
-    /// A stat taken now would describe whatever is at the path now, marking
-    /// any change that landed since the read as seen.
-    ///
-    /// After an [`Engine::ingest_from_kdbx`] call
-    /// [`Engine::record_ingested_kdbx_signature`] instead: the ingest
-    /// decides the watermark itself. [`Engine::save_to_kdbx`] records
-    /// the same correspondence automatically, using the sequence
-    /// snapshotted at save *start* (via the crate-private
-    /// `record_kdbx_correspondence`).
-    ///
-    /// # Errors
-    ///
-    /// [`EngineError::Sqlite`] on persistence failure.
-    pub fn record_kdbx_state_signature(
-        &mut self,
-        file: crate::save::VouchedFile,
-    ) -> Result<(), EngineError> {
-        let seq = self.persistence_state()?.mutation_seq;
-        self.record_kdbx_correspondence(file, seq)
-    }
-
-    /// [`Engine::record_kdbx_state_signature`] with an explicit
-    /// watermark: persist `file`'s signature and set
-    /// `persisted_seq = persisted_seq_value` in one transaction.
+    /// `SQLite` state, written under `factors`, and set the persistence
+    /// watermark ([`Engine::persistence_state`]) to `persisted_seq_value` in
+    /// one transaction. The persistence tap hears of it
+    /// ([`Engine::set_persistence_tap`]).
     ///
     /// The save path passes the `mutation_seq` it snapshotted *before*
     /// projecting, so content mutated mid-save (should the engine ever
@@ -1183,27 +1215,16 @@ impl Engine {
         &mut self,
         file: crate::save::VouchedFile,
         persisted_seq_value: i64,
-    ) -> Result<(), EngineError> {
-        self.rerecord_kdbx_correspondence(&file, persisted_seq_value)?;
-        self.vouch(&file, crate::save::MirrorHeld::UpTo(persisted_seq_value));
-        Ok(())
-    }
-
-    /// [`Engine::record_kdbx_correspondence`] for a file already reported
-    /// through the tap: it moves the watermark past mirror-only state
-    /// written since, without reporting the file again.
-    pub(crate) fn rerecord_kdbx_correspondence(
-        &mut self,
-        file: &crate::save::VouchedFile,
-        persisted_seq_value: i64,
+        factors: &crate::save::KeyFactorRecord,
     ) -> Result<(), EngineError> {
         let tx = self.conn.transaction()?;
-        write_kdbx_correspondence(&tx, file)?;
+        write_kdbx_correspondence(&tx, &file, Some(factors))?;
         write_persisted_seq(&tx, persisted_seq_value)?;
         tx.commit()?;
         self.merged_file = None;
         self.short_file = None;
         self.file_shortfall = crate::FileShortfall::default();
+        self.vouch(&file, crate::save::MirrorHeld::UpTo(persisted_seq_value));
         Ok(())
     }
 
@@ -1225,7 +1246,8 @@ impl Engine {
             return Ok(());
         }
         let seq = crate::PersistenceState::read(&tx)?.mutation_seq;
-        write_kdbx_correspondence(&tx, file)?;
+        // The key factors were recorded as the file was merged.
+        write_kdbx_correspondence(&tx, file, None)?;
         write_persisted_seq(&tx, seq)?;
         tx.commit()?;
         self.merged_file = None;
@@ -1263,6 +1285,7 @@ impl Engine {
         file: &crate::save::VouchedFile,
         header: &keepass_core::format::OuterHeader,
         seq_at_start: i64,
+        factors: &crate::save::KeyFactorRecord,
     ) -> Result<(), EngineError> {
         // Test seam: let a test fully save from another connection here, in the
         // window between `save_inner`'s record and this settle's lock.
@@ -1275,7 +1298,7 @@ impl Engine {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let still_holds = crate::PersistenceState::read(&tx)?.mutation_seq == seq_at_start;
         crate::meta::refresh_kdbx_outer_header_facts(&tx, header)?;
-        write_kdbx_correspondence(&tx, file)?;
+        write_kdbx_correspondence(&tx, file, Some(factors))?;
         let settled = if still_holds {
             // The only write since the projection is this transaction's own
             // facts; settle past exactly them.
@@ -1304,14 +1327,139 @@ impl Engine {
         Ok(())
     }
 
+    /// Refuse a vault file unless the key that opened it is this vault's: "an
+    /// old copy can't bring back the old password". `key` opened `unlocked`;
+    /// the question is whether it's also what the mirror recorded, or one the
+    /// vault has moved on from.
+    ///
+    /// A mirror that recorded none (new, rebuilt, or from before they were
+    /// recorded) has nothing to compare with, and takes any.
+    ///
+    /// Only for reading a file in, which is when its salt may be one the
+    /// mirror hasn't seen: another app's save picks a new one. That costs a
+    /// KDF run under the recorded salt. Everything after works from the
+    /// record ([`Self::ensure_accepts`]).
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::OtherKeyFactors`] if it isn't, unless `change` gives the
+    /// recorded one: the user then holds both. A change that keeps the
+    /// recorded key is refused without it even if the file's is accepted, as
+    /// there is nothing else to check it against. As
+    /// [`Self::ensure_same_replica`] instead if the file is another vault.
+    pub(crate) fn check_factors(
+        &self,
+        unlocked: &Kdbx<Unlocked>,
+        key: &CompositeKey,
+        change: Option<crate::save::KeyChange<'_>>,
+    ) -> Result<Admitted, EngineError> {
+        use crate::save::{EndOn, KeyFactorRecord};
+        let accepted = read_key_factors(&self.conn)?;
+        let opens_with_one_of = |records: &[KeyFactorRecord]| -> Result<bool, EngineError> {
+            Ok(KeyFactorRecord::of(unlocked)?.is_one_of(records)
+                || KeyFactorRecord::opened_by(key, records)?.is_some())
+        };
+        let key_changed = match change {
+            Some(change) if change.end_on == EndOn::Recorded => {
+                match KeyFactorRecord::opened_by(change.previous, &accepted)? {
+                    Some(kept) => Some(!opens_with_one_of(&[kept])?),
+                    None => None,
+                }
+            }
+            _ if accepted.is_empty() || opens_with_one_of(&accepted)? => Some(false),
+            Some(change) => {
+                KeyFactorRecord::opened_by(change.previous, &accepted)?.map(|_recorded| true)
+            }
+            None => None,
+        };
+        let Some(key_changed) = key_changed else {
+            // Another vault's key is no change of this one's: say so instead.
+            self.ensure_same_replica(
+                crate::identity::file_identity(unlocked),
+                &unlocked.vault().meta.custom_data,
+            )?;
+            return Err(EngineError::OtherKeyFactors);
+        };
+        Ok(Admitted {
+            accepted,
+            key_changed,
+        })
+    }
+
+    /// Refuse unless `held` is a set of key factors this mirror accepts, or it
+    /// recorded none.
+    pub(crate) fn ensure_accepts(
+        &self,
+        held: &crate::save::KeyFactorRecord,
+    ) -> Result<(), EngineError> {
+        let accepted = read_key_factors(&self.conn)?;
+        if accepted.is_empty() || held.is_one_of(&accepted) {
+            Ok(())
+        } else {
+            Err(EngineError::OtherKeyFactors)
+        }
+    }
+
+    /// [`Self::ensure_accepts`] for a save about to be written, and accept
+    /// what it will be written under too, `next`, until one of them is
+    /// recorded: cut short on either side of the write, it then leaves a file
+    /// this mirror opens. `next` is `None` for a file that isn't the vault's.
+    pub(crate) fn admit_save(
+        &mut self,
+        held: &crate::save::KeyFactorRecord,
+        next: Option<&crate::save::KeyFactorRecord>,
+    ) -> Result<(), EngineError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let accepted = read_key_factors(&tx)?;
+        if accepted.is_empty() {
+            return Ok(());
+        }
+        if !held.is_one_of(&accepted) {
+            return Err(EngineError::OtherKeyFactors);
+        }
+        if let Some(next) = next.filter(|next| !next.is_one_of(&accepted)) {
+            write_key_factors(&tx, held)?;
+            tx.execute(
+                "INSERT INTO setting(key, value) VALUES (?1, ?2)",
+                rusqlite::params![KDBX_NEXT_KEY_FACTORS, next.to_row()],
+            )?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Record `factors` as the vault's, as its file was just merged under
+    /// them. Not if the record has moved from `seen`, what they were checked
+    /// against: another process changed the vault's key meanwhile, and the
+    /// file merged is no longer the vault's.
+    pub(crate) fn record_merged_key_factors(
+        &mut self,
+        factors: &crate::save::KeyFactorRecord,
+        seen: &[crate::save::KeyFactorRecord],
+    ) -> Result<(), EngineError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if read_key_factors(&tx)? == seen {
+            write_key_factors(&tx, factors)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
     /// Record `file`, the KDBX file just ingested by
     /// [`Engine::ingest_from_kdbx`], as the one that arms the open-time fast
     /// path — leaving the persistence watermark as the ingest left it. That
     /// is settled, except when the ingest stamped an identity the file lacks
     /// and so still owes it a write.
     ///
-    /// As with [`Engine::record_kdbx_state_signature`], it comes from the read
-    /// of the ingested bytes ([`crate::VouchedFile::read`]).
+    /// It comes from the read of the ingested bytes
+    /// ([`crate::VouchedFile::read`]): a stat taken now would describe
+    /// whatever is at the path now, marking any change that landed since the
+    /// read as seen. `kdbx` is the file
+    /// as it was opened for the ingest: its key is recorded too.
     ///
     /// # Errors
     ///
@@ -1319,9 +1467,11 @@ impl Engine {
     pub fn record_ingested_kdbx_signature(
         &mut self,
         file: crate::save::VouchedFile,
+        kdbx: &Kdbx<Unlocked>,
     ) -> Result<(), EngineError> {
+        let factors = crate::save::KeyFactorRecord::of(kdbx)?;
         let tx = self.conn.transaction()?;
-        write_kdbx_correspondence(&tx, &file)?;
+        write_kdbx_correspondence(&tx, &file, Some(&factors))?;
         tx.commit()?;
         self.merged_file = None;
         self.short_file = None;
@@ -1560,6 +1710,46 @@ impl Engine {
         now: chrono::DateTime<chrono::Utc>,
         kdf: KdfPolicy<'_>,
     ) -> Result<ParkConflictsResult, EngineError> {
+        self.reconcile_vault_file(kdbx_path, composite_key, now, kdf, None)
+            .map(|(result, _)| result)
+    }
+
+    /// [`Self::reconcile_with_disk_kdf_policy`] for a file whose password or
+    /// keyfile isn't the vault's any more, or was changed in another app:
+    /// `composite_key` opens the file, `change.previous` is what the vault
+    /// had, and `change.end_on` says which of them the vault is to keep.
+    ///
+    /// Returns whether the key was in fact another one. If it was, on
+    /// [`EndOn::Opened`](crate::save::EndOn::Opened) it's now the vault's. On
+    /// [`EndOn::Recorded`](crate::save::EndOn::Recorded) the vault's is
+    /// unchanged and the mirror owes the file a write under it
+    /// ([`Self::restore_recorded_key`]).
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::OtherKeyFactors`] if `change.previous` isn't what the
+    /// vault had either, or, to keep it, isn't the one the mirror now has.
+    /// Nothing is merged. Otherwise as
+    /// [`Self::reconcile_with_disk_kdf_policy`].
+    pub fn reconcile_after_key_change(
+        &mut self,
+        kdbx_path: &Path,
+        composite_key: &CompositeKey,
+        now: chrono::DateTime<chrono::Utc>,
+        kdf: KdfPolicy<'_>,
+        change: crate::save::KeyChange<'_>,
+    ) -> Result<(ParkConflictsResult, bool), EngineError> {
+        self.reconcile_vault_file(kdbx_path, composite_key, now, kdf, Some(change))
+    }
+
+    fn reconcile_vault_file(
+        &mut self,
+        kdbx_path: &Path,
+        composite_key: &CompositeKey,
+        now: chrono::DateTime<chrono::Utc>,
+        kdf: KdfPolicy<'_>,
+        change: Option<crate::save::KeyChange<'_>>,
+    ) -> Result<(ParkConflictsResult, bool), EngineError> {
         let seen = data_version(&self.conn)?;
         let was_dirty = self.persistence_state()?.is_dirty();
         let reconcile::DiskReconcile {
@@ -1567,22 +1757,27 @@ impl Engine {
             read,
             settled,
             shortfall,
+            key_changed,
+            key_owed,
         } = reconcile::reconcile_with_disk_park_conflicts(
             self,
             kdbx_path,
             composite_key,
             now,
             kdf,
+            change,
         )?;
         // Dirty already if anything came in; not if an older copy was put
-        // back under a clean mirror.
-        if matches!(
-            result,
-            ParkConflictsResult::Applied {
-                needs_write_back: true,
-                ..
-            }
-        ) && !self.persistence_state()?.is_dirty()
+        // back under a clean mirror, nor if only the file's key is wrong.
+        if (key_owed
+            || matches!(
+                result,
+                ParkConflictsResult::Applied {
+                    needs_write_back: true,
+                    ..
+                }
+            ))
+            && !self.persistence_state()?.is_dirty()
         {
             self.owe_a_write()?;
         }
@@ -1622,6 +1817,7 @@ impl Engine {
         // The bumps are the reconcile's own only if no other process wrote
         // to the mirror meanwhile, which settling checks.
         if !was_dirty
+            && !key_owed
             && matches!(
                 result,
                 ParkConflictsResult::Applied {
@@ -1635,7 +1831,7 @@ impl Engine {
             self.short_file = Some(read);
             self.vouch(&read, crate::save::MirrorHeld::Short);
         }
-        Ok(result)
+        Ok((result, key_changed))
     }
 
     /// Per-device-key sync transport: ingest a fetched peer KDBX blob under the
@@ -2431,6 +2627,18 @@ fn swap_in_mirror(staged: &Path, db_path: &Path) -> Result<u32, std::io::Error> 
 /// the signature, so the two always describe the same file.
 const KDBX_VOUCHED_CONTENT_HASH: &str = "kdbx_vouched_content_hash";
 
+/// The setting row holding the key factors (password + keyfile) the vault was
+/// last opened or saved under ([`crate::save::KeyFactorRecord`]). Not a
+/// `meta.%` key, so it survives a meta wipe (a rebuild from memory) exactly as
+/// the signature and hash do.
+const KDBX_KEY_FACTORS: &str = "kdbx_key_factors";
+
+/// A second set the mirror accepts, there only from just before a save under
+/// other factors than [`KDBX_KEY_FACTORS`] until factors are next recorded
+/// ([`write_key_factors`]), which happens at the end of that save or, if it was
+/// cut short, at the next one or when the file is next merged.
+const KDBX_NEXT_KEY_FACTORS: &str = "kdbx_next_key_factors";
+
 /// Move the watermark: the vault file holds the mirror up to `seq`.
 fn write_persisted_seq(tx: &rusqlite::Transaction<'_>, seq: i64) -> Result<(), EngineError> {
     tx.execute(
@@ -2447,17 +2655,58 @@ fn data_version(conn: &Connection) -> Result<i64, EngineError> {
 }
 
 /// Records `file` as the one the mirror corresponds with: its signature and
-/// its content hash.
+/// its content hash, and the key `factors` that opened or wrote it. `None`
+/// leaves the recorded factors as they are.
 fn write_kdbx_correspondence(
     tx: &rusqlite::Transaction<'_>,
     file: &crate::save::VouchedFile,
+    factors: Option<&crate::save::KeyFactorRecord>,
 ) -> Result<(), EngineError> {
     write_kdbx_state_signature(tx, &file.signature)?;
     tx.execute(
         "INSERT OR REPLACE INTO setting(key, value) VALUES (?1, ?2)",
         rusqlite::params![KDBX_VOUCHED_CONTENT_HASH, &file.content_hash[..]],
     )?;
+    if let Some(factors) = factors {
+        write_key_factors(tx, factors)?;
+    }
     Ok(())
+}
+
+/// Make `factors` the only ones the mirror accepts.
+fn write_key_factors(
+    tx: &rusqlite::Transaction<'_>,
+    factors: &crate::save::KeyFactorRecord,
+) -> Result<(), EngineError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO setting(key, value) VALUES (?1, ?2)",
+        rusqlite::params![KDBX_KEY_FACTORS, factors.to_row()],
+    )?;
+    tx.execute(
+        "DELETE FROM setting WHERE key = ?1",
+        rusqlite::params![KDBX_NEXT_KEY_FACTORS],
+    )?;
+    Ok(())
+}
+
+/// The key factors the mirror accepts: one set, two while a save under new
+/// ones is unrecorded, or none if it never recorded any.
+fn read_key_factors(conn: &Connection) -> Result<Vec<crate::save::KeyFactorRecord>, EngineError> {
+    conn.prepare("SELECT value FROM setting WHERE key IN (?1, ?2) ORDER BY key")?
+        .query_map(
+            rusqlite::params![KDBX_KEY_FACTORS, KDBX_NEXT_KEY_FACTORS],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?
+        .map(|row| crate::save::KeyFactorRecord::from_row(&row?))
+        .collect()
+}
+
+/// [`Engine::check_factors`]'s yes.
+pub(crate) struct Admitted {
+    /// The factors the file's were judged against.
+    pub(crate) accepted: Vec<crate::save::KeyFactorRecord>,
+    /// The file's aren't among them: the previous ones vouched for it.
+    pub(crate) key_changed: bool,
 }
 
 /// Persist `sig` as the mirror's recorded KDBX state signature.

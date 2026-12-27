@@ -84,8 +84,8 @@ pub use keepass_merge::{
     AttachmentChoice, ConflictSide, DeleteEditChoice, Resolution as ConflictResolution,
 };
 pub use save::{
-    KdbxStateSignature, MirrorHeld, PersistenceReport, PersistenceState, PersistenceTap,
-    SelfWriteSignature, VouchedFile,
+    EndOn, KdbxStateSignature, KeyChange, MirrorHeld, PersistenceReport, PersistenceState,
+    PersistenceTap, SelfWriteSignature, VouchedFile,
 };
 pub use strength::{Strength, strength};
 pub use totp::{

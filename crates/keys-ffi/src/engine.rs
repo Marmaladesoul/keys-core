@@ -65,10 +65,10 @@ use crate::engine_portable::EnginePortableEntry;
 use crate::engine_types::{
     AttachmentBlobStats, AttachmentEdits, ConflictPayloadFfi, CreatedEntry, EngineDatabaseMetadata,
     EngineEntrySummary, EntryFull, EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode,
-    GroupRestore, GroupUpdate, HistoricEntry, IconRef, KdbxStateSignatureFfi, NewEntryFields,
-    NewGroupFields, Page, ParkConflictsResultFfi, PermanentDelete, PersistenceStateFfi, Predicate,
-    RecycleBinFilter, SaveOutcome, SearchScope, SmartFolder, StoredAttachment, SyncWithDiskFfi,
-    TagUsageCount, VaultState, parse_uuid,
+    GroupRestore, GroupUpdate, HistoricEntry, IconRef, KdbxStateSignatureFfi, KeyToKeep,
+    NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi, PermanentDelete,
+    PersistenceStateFfi, Predicate, RecycleBinFilter, SaveOutcome, SearchScope, SmartFolder,
+    StoredAttachment, SyncWithDiskFfi, TagUsageCount, VaultState, parse_uuid,
 };
 use crate::kdf::{KdfSettings, KdfSummary};
 use crate::keyfile::KeyfileBytes;
@@ -1301,11 +1301,11 @@ impl Engine {
     /// never opened or replaced: check the path first to say so in your own
     /// words.
     ///
-    /// Contract: **the factors are not checked.** Every other save proves
-    /// them by opening the vault's file; here there is none. A frontend
-    /// verifies a typed password against one it already proved before calling
-    /// this, and refuses if it can't — otherwise a typo becomes the vault's
-    /// password, and someone who never knew the password chooses it.
+    /// The factors must be the vault's own, whichever it is, or the call is
+    /// refused ([`EngineError::OtherKeyFactors`]) with nothing written: they
+    /// are checked against those the mirror recorded, as there is no file to
+    /// open. **A mirror that recorded none yet can't check them**: a frontend
+    /// still verifies a typed password against one it already proved.
     ///
     /// `temp_dir` is as for [`Self::save_to_kdbx`].
     pub async fn save_to_new_kdbx(
@@ -1414,45 +1414,90 @@ impl Engine {
         new_keyfile: Option<Vec<u8>>,
         temp_dir: Option<String>,
     ) -> Result<(), EngineError> {
-        let path = PathBuf::from(kdbx_path);
-        let current_pw = SecretString::from(current_password);
-        let new_pw = SecretString::from(new_password);
-        let current_keyfile = current_keyfile.map(Zeroizing::new);
-        let new_keyfile = new_keyfile.map(Zeroizing::new);
-        let temp_dir = temp_dir.map(PathBuf::from);
-        let path_for_open = path.clone();
-        // Open the on-disk file under the CURRENT factors off-thread (the
-        // slow Argon2 unlock), exactly as `save_to_kdbx` does. This doubles
-        // as the fail-closed guard: a wrong current password OR keyfile can't
-        // open the envelope, so it never reaches the rotation.
-        let recorded = self.with_engine(|e| Ok(e.recorded_kdf_cost()?))?;
-        let (mut kdbx, _read_signature) = tokio::task::spawn_blocking(move || {
-            crate::kdf::open_vault_file(
-                &path_for_open,
-                &current_pw,
-                current_keyfile.as_ref(),
-                recorded.as_ref(),
-                None,
-            )
-        })
+        self.rekey_opened_file(
+            PathBuf::from(kdbx_path),
+            KeyFactors::new(current_password, current_keyfile),
+            KeyFactors::new(new_password, new_keyfile),
+            temp_dir,
+            RekeyTo::NewKey,
+        )
         .await
-        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
-        // Derive the rotated composite from the new factors. Cheap (SHA-256
-        // chain); the expensive KDF runs inside the engine primitive against
-        // this composite.
-        let new_key = crate::keyfile::composite_for_engine(
-            new_pw.expose_secret().as_bytes(),
-            new_keyfile.as_ref(),
-        )?;
-        self.with_engine_mut(|e| {
-            // As for `save_to_kdbx_with_keyfile`: never re-key a different
-            // vault's file with this mirror's contents.
-            e.ensure_same_replica(
-                keys_engine::identity::file_identity(&kdbx),
-                &kdbx.vault().meta.custom_data,
+    }
+
+    /// Take a vault file that opens under another password or keyfile than
+    /// this vault's: the way on from [`EngineError::OtherKeyFactors`]. Either
+    /// the password was changed in another app, or an old copy was put back,
+    /// and only the user knows which.
+    ///
+    /// `password` and `keyfile` open the file; `previous_password` and
+    /// `previous_keyfile` are what the vault had. Both sets are needed: the
+    /// file's alone is what someone with an old copy has. `keep` says which
+    /// the vault keeps. Default to [`KeyToKeep::Previous`] and offer the other
+    /// as a deliberate choice, so that one careless click can't undo a change.
+    ///
+    /// The file is merged like any that changed, whatever its size and date,
+    /// and written where the mirror holds more than it or its key isn't the
+    /// one kept. On success the vault opens under the set kept and no other,
+    /// and nothing is owed. A client then stores that set.
+    ///
+    /// The file's KDF settings stay as they are, as in any merge: an old copy
+    /// put back can bring back a lower cost its user has approved.
+    ///
+    /// Cut short, or failed after the merge, it can be called again with the
+    /// same arguments, unless the file already opens with the set kept, when
+    /// an ordinary unlock carries on. Once [`KeyToKeep::FromFile`] has merged
+    /// the file, its set is the vault's: going back to the previous one is
+    /// then a change of password like any other.
+    ///
+    /// Someone who can't give the previous set has only
+    /// [`crate::rebuild_vault_local_data`], which drops what the file lacks.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::OtherKeyFactors`] if the previous set isn't the vault's
+    /// either; nothing is merged or written. Otherwise as
+    /// [`Self::sync_with_disk`] and [`Self::rekey_to_kdbx_with_keyfile`].
+    #[uniffi::method(default(approved_kdf = None))]
+    #[allow(clippy::too_many_arguments)] // two sets of key factors, flat like the other verbs'
+    pub async fn sync_after_key_change(
+        &self,
+        kdbx_path: String,
+        password: String,
+        keyfile: Option<Vec<u8>>,
+        previous_password: String,
+        previous_keyfile: Option<Vec<u8>>,
+        keep: KeyToKeep,
+        temp_dir: Option<String>,
+        approved_kdf: Option<KdfSettings>,
+    ) -> Result<(), EngineError> {
+        let path = PathBuf::from(kdbx_path);
+        let opened = KeyFactors::new(password, keyfile);
+        let previous = KeyFactors::new(previous_password, previous_keyfile);
+        let approved = crate::kdf::approved_cost(approved_kdf)?;
+        let (key, previous_key) = (opened.composite()?, previous.composite()?);
+        let (key_changed, owes_write) = self.with_engine_mut(|e| {
+            let (_, key_changed) = e.reconcile_after_key_change(
+                &path,
+                &key,
+                chrono::Utc::now(),
+                crate::kdf::policy(approved.as_ref()),
+                eng::KeyChange {
+                    previous: &previous_key,
+                    end_on: keep.into(),
+                },
             )?;
-            Ok(e.rekey_to_kdbx(&path, &mut kdbx, &new_key, temp_dir.as_deref())?)
-        })
+            Ok((key_changed, e.persistence_state()?.is_dirty()))
+        })?;
+        if key_changed && keep == KeyToKeep::Previous {
+            self.rekey_opened_file(path, opened, previous, temp_dir, RekeyTo::RecordedKey)
+                .await
+        } else if owes_write {
+            Ok(self
+                .save_over_file(&path, &opened, temp_dir.as_deref())
+                .await?)
+        } else {
+            Ok(())
+        }
     }
 
     /// Reconcile SQLite against the on-disk KDBX at `kdbx_path`. See
@@ -1874,7 +1919,60 @@ impl Engine {
     // ────────────────────────────────────────────────────────────────────
 }
 
+/// What [`Engine::rekey_opened_file`] re-keys the file to.
+#[derive(Clone, Copy)]
+enum RekeyTo {
+    /// A key new to the vault. The file must open under the vault's.
+    NewKey,
+    /// The vault's own, for a merged file that opens under another.
+    RecordedKey,
+}
+
 impl Engine {
+    /// Open the vault's file at `path` under `from`, off the engine's lock,
+    /// and save the mirror over it under `to`. A wrong `from` fails here, so
+    /// it can never re-key the vault.
+    async fn rekey_opened_file(
+        &self,
+        path: PathBuf,
+        from: KeyFactors,
+        to: KeyFactors,
+        temp_dir: Option<String>,
+        rekey_to: RekeyTo,
+    ) -> Result<(), EngineError> {
+        let path_for_open = path.clone();
+        let recorded = self.with_engine(|e| Ok(e.recorded_kdf_cost()?))?;
+        let (mut kdbx, _read_signature) = tokio::task::spawn_blocking(move || {
+            crate::kdf::open_vault_file(
+                &path_for_open,
+                &from.password,
+                from.keyfile.as_ref(),
+                recorded.as_ref(),
+                None,
+            )
+        })
+        .await
+        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
+        // Cheap (SHA-256 chain); the expensive KDF runs inside the engine
+        // primitive against this composite.
+        let key = to.composite()?;
+        let temp_dir = temp_dir.map(PathBuf::from);
+        self.with_engine_mut(|e| {
+            // As for `save_to_kdbx_with_keyfile`: never re-key a different
+            // vault's file with this mirror's contents.
+            e.ensure_same_replica(
+                keys_engine::identity::file_identity(&kdbx),
+                &kdbx.vault().meta.custom_data,
+            )?;
+            Ok(match rekey_to {
+                RekeyTo::NewKey => e.rekey_to_kdbx(&path, &mut kdbx, &key, temp_dir.as_deref()),
+                RekeyTo::RecordedKey => {
+                    e.restore_recorded_key(&path, &mut kdbx, &key, temp_dir.as_deref())
+                }
+            }?)
+        })
+    }
+
     /// [`Self::ingest_from_kdbx_with_keyfile`] over an already-wrapped
     /// password, so a caller that may need it again (`sync_with_disk`)
     /// lends a zeroising clone instead of copying the raw `String`.
@@ -1890,6 +1988,8 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let path_for_open = path.clone();
         let recorded = self.with_engine(|e| Ok(e.recorded_kdf_cost()?))?;
+        let key =
+            crate::keyfile::composite_for_engine(pw.expose_secret().as_bytes(), keyfile.as_ref())?;
         let (kdbx, read_signature) = tokio::task::spawn_blocking(move || {
             crate::kdf::open_vault_file(
                 &path_for_open,
@@ -1901,16 +2001,7 @@ impl Engine {
         })
         .await
         .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
-        self.with_engine_mut(|e| {
-            e.ingest_from_kdbx(&kdbx)?;
-            // Record the signature of what was just ingested, so the
-            // frontend can skip re-ingest on a later unlock when the
-            // on-disk KDBX hasn't changed. `save_to_kdbx` records its own
-            // internally; `ingest_from_kdbx` doesn't see the file, so it's
-            // handed over from the read here.
-            e.record_ingested_kdbx_signature(read_signature)?;
-            Ok(())
-        })
+        self.with_engine_mut(|e| Ok(e.ingest_vault_file(&kdbx, read_signature, &key)?))
     }
 
     /// [`Self::sync_with_disk`] over key factors already in zeroising
@@ -2412,7 +2503,7 @@ pub async fn open_vault_self_healing(
                 engine_file_watcher::bridge(file_watcher.clone()),
                 &unlocked,
             )?;
-            inner.record_ingested_kdbx_signature(read_signature)?;
+            inner.record_ingested_kdbx_signature(read_signature, &unlocked)?;
             Ok(SelfHealingOpen {
                 engine: wrap_engine(inner),
                 rebuilt: Some(reason),
@@ -2534,7 +2625,7 @@ pub async fn rebuild_vault_local_data(
             engine_file_watcher::bridge(file_watcher),
             &unlocked,
         )?;
-        inner.record_ingested_kdbx_signature(read_signature)?;
+        inner.record_ingested_kdbx_signature(read_signature, &unlocked)?;
         drop(inner);
         Ok(discarded)
     })

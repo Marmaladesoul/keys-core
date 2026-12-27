@@ -387,14 +387,25 @@ pub enum EngineError {
     #[error("the vault file changed since this mirror was brought current with it")]
     VaultFileChanged,
 
+    /// The file opened, but not under the key factors (password + keyfile)
+    /// the mirror last recorded as opening this vault: it is an older copy,
+    /// brought back after they were changed, or they were changed in another
+    /// app. Taking the first would bring the old password back, so nothing is
+    /// merged and nothing written until the caller shows it holds the recorded
+    /// ones too ([`crate::Engine::reconcile_after_key_change`]). A mirror that
+    /// recorded none takes whatever opens.
+    #[error(
+        "the file opened under different key factors than the ones that last opened this vault"
+    )]
+    OtherKeyFactors,
+
     /// A save's durable file write **succeeded** — the projected bytes ARE on
     /// disk at the save path — but a post-write bookkeeping step then failed.
     /// The underlying cause is carried inside. Two kinds of step raise it, and
     /// the mirror is left in a different state by each:
     ///
     /// - **The recording inside the save** — reading the written file's
-    ///   signature, or recording the mirror↔file correspondence
-    ///   ([`crate::Engine::record_kdbx_state_signature`]). The correspondence
+    ///   signature, or recording the mirror↔file correspondence. That
     ///   did not commit, so `persisted_seq` / `kdbx_state_signature` stay
     ///   stale and the mirror still counts the write as owed. Save again on
     ///   this engine, whose merged-file mark lets that through, or reconcile
