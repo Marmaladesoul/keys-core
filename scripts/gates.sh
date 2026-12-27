@@ -192,7 +192,8 @@ gate_workflow_sync() {
     # The keyhole build alone also calls the keyhole gate, so check that the
     # parts' results are checked too: without that the scenarios could go
     # unrun.
-    grep -qF 'scripts/check-keyhole-parts.sh' .github/workflows/ci.yml || {
+    grep -vE '^[[:space:]]*#' .github/workflows/ci.yml |
+        grep -E 'run: +scripts/check-keyhole-parts\.sh' >/dev/null || {
         echo "ci.yml no longer checks that the keyhole parts ran every scenario (scripts/check-keyhole-parts.sh)"
         return 1
     }

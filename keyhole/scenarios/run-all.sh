@@ -84,7 +84,7 @@ else
     echo "building keyhole…"
     ( cd "$ROOT" && cargo build ) || { echo "BUILD FAILED"; exit 2; }
 fi
-[ -z "${KEYHOLE_BUILD_ONLY:-}" ] || exit 0
+[ -z "${KEYHOLE_BUILD_ONLY:-}" ] || { echo "KEYHOLE_BUILD_ONLY: built keyhole, ran no scenarios"; exit 0; }
 
 # Every *.sh here but this one is a scenario (scripts/check-keyhole-parts.sh
 # counts them the same way).
@@ -193,4 +193,8 @@ if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 rm -rf "$LOGS"
-echo "ALL GREEN"
+if [ -n "${KEYHOLE_PART:-}" ]; then
+    echo "PART $KEYHOLE_PART GREEN (the other parts not run here)"
+else
+    echo "ALL GREEN"
+fi
