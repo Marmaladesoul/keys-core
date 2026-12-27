@@ -175,11 +175,40 @@ async fn a_copy_waiting_for_its_save_is_not_read_again() {
     rig.net.publish_as(&rig.others[0], rig.doc, 1, b"one");
     let engine = rig.unlock_unsaved().await;
     until("the merge", || engine.ingest_count() == 1).await;
+    // Counted from the merge: a round still running with the engine
+    // `Rig::new` detached may have fetched the copy for that one, and this
+    // engine's merge then fetches it again.
+    let fetched = rig.net.fetches_of(ContentHash::of(b"one")).len();
     for _ in 0..3 {
         rig.another_round().await;
     }
     assert_eq!(engine.ingest_count(), 1);
-    assert_eq!(rig.net.fetches_of(ContentHash::of(b"one")).len(), 1);
+    assert_eq!(rig.net.fetches_of(ContentHash::of(b"one")).len(), fetched);
+}
+
+/// A copy an engine merged but never saved is merged again into the next
+/// one attached, though the earlier engine's round fetched it as the vault
+/// was locked: then it is read once more, for the merge, and no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_merged_as_the_vault_locks_is_read_once_more_for_the_next_engine() {
+    let rig = Rig::new().await;
+    let first = rig.unlock_unsaved().await;
+    first.hang_ingest.store(true, Ordering::SeqCst);
+    rig.net.publish_as(&rig.others[0], rig.doc, 1, b"one");
+    let one = ContentHash::of(b"one");
+    until("its round to fetch the copy", || {
+        rig.net.fetches_of(one).len() == 1
+    })
+    .await;
+    rig.b.service.detach_engine(rig.v.clone());
+    let next = rig.unlock_unsaved().await;
+    first.hang_ingest.store(false, Ordering::SeqCst);
+    until("the merge into the next", || next.ingest_count() == 1).await;
+    for _ in 0..3 {
+        rig.another_round().await;
+    }
+    assert_eq!((first.ingest_count(), next.ingest_count()), (1, 1));
+    assert_eq!(rig.net.fetches_of(one).len(), 2);
 }
 
 /// While every save fails, another account's merged copy is neither fetched
