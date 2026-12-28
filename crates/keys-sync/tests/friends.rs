@@ -1453,6 +1453,64 @@ async fn an_ended_friendship_with_strangers_waiting_is_tried_again() {
     assert!(net.key_lists(node, doc) > before, "never tried again");
 }
 
+/// What strangers spent of a friendship's allowance stays spent once it ends:
+/// serving it fetches nothing the allowance left waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_friendship_is_served_on_the_allowance_it_had() {
+    let net = FakeNet::default();
+    let f = befriended(&net, tunables()).await;
+    let alice = &retuned(
+        &f.alice.a,
+        &f.alice.account,
+        &f.alice.key,
+        f.alice.fleet,
+        strangers_wait_long(),
+    )
+    .await;
+    until("Alice to read Bob", || {
+        friendship(alice, f.bob_id).is_some_and(|f| f.read.is_some())
+    })
+    .await;
+    let node = NodeId(f.alice.da.enrolment.endpoint_id());
+    let doc = DocId(f.place.doc_id);
+    let held = |strangers: &[AuthorId]| {
+        (strangers.iter())
+            .flat_map(|stranger| net.hashes_by(doc, *stranger))
+            .filter(|hash| net.holds(node, *hash))
+            .count()
+    };
+    let first = net.crowd(doc, 0, STRANGERS_MOST_OF_ALLOWANCE);
+    until("the first strangers' entries to be fetched", || {
+        held(&first) > 0
+    })
+    .await;
+    let later = net.crowd(
+        doc,
+        STRANGERS_MOST_OF_ALLOWANCE,
+        STRANGERS_MOST_OF_ALLOWANCE,
+    );
+    until("the later ones to wait", || {
+        friendship(alice, f.bob_id)
+            .is_some_and(|f| f.problems.contains(&FriendshipProblem::TooManyEntries))
+    })
+    .await;
+    asked(|| {
+        alice
+            .service
+            .end_friendship(f.bob_id, f.alice.account.keys())
+    })
+    .await
+    .expect("ended");
+    tokio::time::sleep(AFTER_THE_END).await;
+    assert_eq!(held(&later), 0, "fetched on an allowance made afresh");
+    let before = net.key_lists(node, doc);
+    until("it to be tried again", || net.key_lists(node, doc) > before).await;
+}
+
+/// Strangers whose entries take more than half the allowance above, once,
+/// and not all of it.
+const STRANGERS_MOST_OF_ALLOWANCE: u32 = 10;
+
 /// Long enough after a friendship ends for its first serving pass.
 const AFTER_THE_END: Duration = Duration::from_secs(1);
 
