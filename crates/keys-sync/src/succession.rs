@@ -57,7 +57,8 @@
 //! successor again, and with it the same replacement; so a crash at any
 //! point costs nothing. A move waiting to be named gives way to a
 //! replacement the recovery key signed, which outranks whatever the waiting
-//! one follows: the client is handed that one in its place.
+//! one follows: the client is handed that one in its place. A move counts as
+//! named from the client's call, even if a better one arrived just before it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

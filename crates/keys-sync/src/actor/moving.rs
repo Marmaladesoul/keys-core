@@ -712,9 +712,10 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Lets go of a move waiting for the client once the document it leaves
-    /// follows a replacement the recovery key signed instead: every other
-    /// device follows that one, so the client is never handed what the code
-    /// has since replaced.
+    /// follows a replacement the recovery key signed instead, which every
+    /// device still on that document follows. From then on the client is
+    /// handed that one; one that had already read the move let go of may
+    /// still name it, and is then on that move.
     fn give_way_if_outranked(&mut self) {
         let outranked = |account: &AccountSlot| {
             let read = account.read.as_ref().map(|(read, _)| read);
@@ -724,12 +725,7 @@ impl<B: TransportBinder> Actor<B> {
                 .zip(read)
                 .is_some_and(|(waiting, read)| succession::outranked(waiting, read))
         };
-        if !self.account.as_ref().is_some_and(outranked)
-            || self.read_to_move_from(RemovalSet::Removed).is_err()
-        {
-            return;
-        }
-        let Some(account) = self.account.as_mut() else {
+        let Some(account) = self.account.as_mut().filter(|a| outranked(a)) else {
             return;
         };
         let left = std::mem::take(&mut account.moving).docs();
@@ -770,8 +766,9 @@ impl<B: TransportBinder> Actor<B> {
             let Followed { moved, tombstones } = *followed;
             account.moving = Moving::Ready(Box::new(moved));
             self.copy_tombstones(&tombstones);
-            // The document may have been read again while this ran.
-            self.give_way_if_outranked();
+            // The document may have been read again while this ran, and name
+            // another by now.
+            self.follow_if_moved();
         } else {
             let joined = account.moving.doc();
             account.moving = Moving::Idle;

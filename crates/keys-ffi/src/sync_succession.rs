@@ -50,7 +50,8 @@
 //! same move and replacement at its next launch, and carrying past it again
 //! is harmless. A move still waiting gives way to a replacement the recovery
 //! code signed: the status then reports that one in its place, and the backup
-//! key, carried past the first or not, is carried past it the same way.
+//! key, carried past the first or not, is carried past it the same way. That
+//! is until the client names one: see [`SyncService::set_account`].
 //!
 //! **Lost or Stolen** ([`SyncService::lost_or_stolen`]) runs the same way:
 //! the vaults to re-key are those this device holds and can open, every other

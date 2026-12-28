@@ -1146,10 +1146,7 @@ async fn a_replacement_is_handed_over_again_until_the_move_is_stored() {
     let net = FakeNet::default();
     let mut fleet = Fleet::of(&net, 3).await;
     let new_account = replaced(&fleet);
-    let moved = fleet
-        .lost_or_stolen(0, &[1], &new_account, true)
-        .await
-        .expect("replaced");
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
     assert_eq!(
         moved.replacement.as_ref().map(|r| r.authority()),
         Some(ReplacementAuthority::Recovery)
@@ -1186,15 +1183,15 @@ async fn a_waiting_move_gives_way_to_a_recovery_signed_replacement() {
         let net = FakeNet::default();
         let fleet = Fleet::of(&net, 3).await;
         let b = &fleet.peers[1];
-        let first = fleet
-            .lost_or_stolen(2, &[1], &replaced(&fleet), false)
-            .await
-            .expect("replaced");
+        let first = replaced_once_read(&fleet, 2, &[1], &replaced(&fleet), false).await;
         until("b to be handed the first", || hands_over(b, &first)).await;
 
         let survivors: &[usize] = if kept { &[1] } else { &[] };
         let second = lost_or_stolen_once_read(&fleet, 0, survivors, &replaced(&fleet)).await;
-        assert!(hands_over(&fleet.peers[0], &second));
+        until("a to be handed its own", || {
+            hands_over(&fleet.peers[0], &second)
+        })
+        .await;
         until("b's first move to give way", || {
             if kept {
                 hands_over(b, &second)
@@ -1206,6 +1203,49 @@ async fn a_waiting_move_gives_way_to_a_recovery_signed_replacement() {
         tokio::time::sleep(SETTLE).await;
         assert_eq!(hands_over(b, &second), kept);
     }
+}
+
+/// A replacement the recovery key signed, read while this device still
+/// follows the one before it, is followed as soon as that ends, waiting for
+/// no other read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_read_while_following_another_is_followed_next() {
+    let net = FakeNet::default();
+    let tuned = Tunables {
+        safety_tick: WAIT_LIMIT * 2,
+        fleet_follow_deadline: WAIT_LIMIT,
+        ..tunables()
+    };
+    let fleet = Fleet::of_tuned(&net, 3, &tuned).await;
+    let (b, c) = (&fleet.peers[1], fleet.devices[2].author);
+    // Time to hold back the first's new document before b learns of it, so
+    // that b goes on following it.
+    net.slow_fetches_by(c, SETTLE * 2);
+    let first = replaced_once_read(&fleet, 2, &[1], &replaced(&fleet), false).await;
+    let held_back = net.hashes_by(first.doc, c);
+    for hash in &held_back {
+        net.hang_fetch(*hash);
+    }
+    let node = b.node().expect("node");
+    until("b to follow the first", || net.is_open(node, first.doc)).await;
+
+    let second = lost_or_stolen_once_read(&fleet, 0, &[1], &replaced(&fleet)).await;
+    until("b to read the second", || {
+        b.service.account_status().read.is_some_and(|read| {
+            read.view
+                .replacing
+                .as_ref()
+                .is_some_and(|r| r.authority() == ReplacementAuthority::Recovery)
+        })
+    })
+    .await;
+    // The reads that brought it are over: only the follow is left.
+    tokio::time::sleep(SETTLE).await;
+    assert!(waiting_move(b).is_none());
+    for hash in &held_back {
+        net.unhang_fetch(*hash);
+    }
+    until("b to be handed the second", || hands_over(b, &second)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1315,9 +1355,23 @@ async fn lost_or_stolen_once_read(
     survivors: &[usize],
     new_account: &Arc<AccountKeys>,
 ) -> FleetMove {
+    replaced_once_read(fleet, by, survivors, new_account, true).await
+}
+
+/// [`lost_or_stolen_once_read`], with the recovery code or without.
+async fn replaced_once_read(
+    fleet: &Fleet,
+    by: usize,
+    survivors: &[usize],
+    new_account: &Arc<AccountKeys>,
+    with_code: bool,
+) -> FleetMove {
     let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
     loop {
-        match fleet.lost_or_stolen(by, survivors, new_account, true).await {
+        match fleet
+            .lost_or_stolen(by, survivors, new_account, with_code)
+            .await
+        {
             Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
                 if tokio::time::Instant::now() < deadline =>
             {
