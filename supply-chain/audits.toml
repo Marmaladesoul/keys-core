@@ -49,6 +49,12 @@ criteria = "safe-to-deploy"
 delta = "0.2.1 -> 0.2.2"
 notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.2.2. Three trailing semicolons removed from internal macro arms; same emitted cfg lines. No dependencies or build script."
 
+[[audits.chrono]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.4.45 -> 0.4.46"
+notes = "Reviewed published diff (one reviewer): deprecation notices, overflow/panic fixes in timezone-file and ISO-week handling, reversed day/week iterator fix, wider wasm cfgs. RFC 3339 parsing unchanged. No build script, unsafe or new dependencies; upstream cut no tag for this release, but every packaged file matches commit 99a1d562 on upstream main; same publisher."
+
 [[audits.clap]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -373,6 +379,12 @@ criteria = "safe-to-deploy"
 delta = "0.17.0 -> 0.19.3"
 notes = "Published package diff reviewed by one reviewer; manifest-only change (dependency bumps); src identical; matches net-tools@0030e57f."
 
+[[audits.postcard]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.1.3 -> 1.2.0"
+notes = "Two independent reviews of the published diff: varint encoders rewritten with byte-identical output (modelled over all u16 and boundary/random wider values), char decoding now rejects trailing characters, Error's serde impls handwritten with the same variant indices. New dependencies are optional and off by default. No build script or new unsafe; every packaged file matches tag postcard/v1.2.0; same publisher."
+
 [[audits.proc-macro2]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -409,6 +421,12 @@ criteria = "safe-to-deploy"
 delta = "2.1.268 -> 2.1.274"
 notes = "Two independent reviews of the published diff: Public Suffix List data refresh (49 private-section rules added, 2 removed, ICANN section unchanged, all traced to upstream publicsuffix/list) and the regenerated match tree, statically shown to encode exactly data/rules.txt. No code, build script or dependency changes; forbid(unsafe_code); package matches upstream tag v2.1.274; same publisher."
 
+[[audits.psl]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.1.274 -> 2.1.278"
+notes = "Two independent reviews of the published diff: Public Suffix List data refresh (42 private-section rules added, none removed or altered; rules.txt equals publicsuffix/list at 79cdcf45) and the regenerated match tree, statically shown to encode exactly data/rules.txt. No code, build script or dependency changes; forbid(unsafe_code); package matches upstream tag v2.1.278; same publisher. Upstream issue #9 (25 nested-wildcard suffix names resolve one level short) predates this range and is unchanged by it."
+
 [[audits.quick-xml]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -420,6 +438,24 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "2.1.2 -> 2.1.3"
 notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v2.1.3. Default is derived instead of macro-generated; the optional rand feature moves to 0.9. Hash output unchanged."
+
+[[audits.serde]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.228 -> 1.0.230"
+notes = "Two independent reviews of the published diff: MSRV raised to 1.71 and old-compiler cfgs removed from build.rs, which still only reads the rustc version and writes private.rs; flatten and untagged buffering unchanged; no new unsafe, dependencies, features or I/O; every packaged file matches the signed v1.0.230 tag; same publisher. Spans the yanked 1.0.229 (yanked for an MSRV/resolver problem, not security)."
+
+[[audits.serde_core]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.228 -> 1.0.230"
+notes = "Two independent reviews of the published diff: MSRV raised to 1.71 and old-compiler cfgs removed from build.rs, which still only reads the rustc version and writes private.rs; the same impls and error text; no new unsafe, dependencies, features or I/O; every packaged file matches the signed v1.0.230 tag; same publisher. Spans the yanked 1.0.229 (yanked for an MSRV/resolver problem, not security)."
+
+[[audits.serde_derive]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.228 -> 1.0.230"
+notes = "Two independent reviews of the published diff: proc-macro moves from syn 2 to syn 3; generated code equivalent by reading (some ? operators become explicit Err arms; bounds, field order, skips and defaults unchanged); no new unsafe, dependencies, features or I/O; every packaged file matches the signed v1.0.230 tag; same publisher. Spans the yanked 1.0.229 (yanked for an MSRV/resolver problem, not security)."
 
 [[audits.serde_json]]
 who = "Marmalade Soul"
@@ -486,6 +522,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "2.0.21 -> 1.0.69"
 notes = "Backward delta from the newer trusted release, reviewed by two independent reviewers; every file matches dtolnay/thiserror at tag 1.0.69. Pure syn/quote derive; no build script, unsafe or I/O."
+
+[[audits.tokio]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.54.1 -> 1.54.2"
+notes = "Reviewed published diff (one reviewer): panic-safety fixes in task wakers and the current_thread parker, io_uring shutdown/cancel fixes behind tokio_unstable; the changed unsafe is sound by reading, no atomic ordering or state transition changed. No build script, new dependency or I/O; every packaged file matches the tokio-1.54.2 tag; same publisher."
 
 [[audits.turboshake]]
 who = "Marmalade Soul"
