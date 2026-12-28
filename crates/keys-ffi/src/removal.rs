@@ -79,7 +79,7 @@ use zeroize::Zeroizing;
 use keys_account::fleet::DeviceId;
 
 use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, id32, key32, signing_key};
-use crate::backup::{BackupKey, code_link_generation};
+use crate::backup::{AccountKeysReplacement, BackupKey, code_link_generation};
 #[cfg(doc)]
 use crate::fleet::FleetReplacementAuthority;
 use crate::fleet::{FleetKey, SealedFleetEntry, vault_id};
@@ -433,6 +433,10 @@ pub struct FollowedFleet {
     /// `new_identity`: keep it until the new account keys are taken up,
     /// which must hold exactly it.
     pub new_encryption: Option<Vec<u8>>,
+    /// The replacement itself, beside `new_identity`: carry the backup key
+    /// past it ([`AccountKeysReplacement::carry_backup_key`]) and store it
+    /// with the new identity key.
+    pub replacement: Option<Arc<AccountKeysReplacement>>,
 }
 
 #[uniffi::export]
@@ -858,13 +862,16 @@ impl FleetSuccession {
             key: FleetKey::wrap(followed.key),
             ticket: followed.ticket.to_vec(),
             new_identity: followed
-                .replaced_by
+                .replacement
                 .as_ref()
-                .map(|keys| keys.identity.to_vec()),
+                .map(|replacement| replacement.identity().to_vec()),
             new_encryption: followed
-                .replaced_by
+                .replacement
                 .as_ref()
-                .map(|keys| keys.encryption.as_bytes().to_vec()),
+                .map(|replacement| replacement.encryption().as_bytes().to_vec()),
+            replacement: followed
+                .replacement
+                .map(|replacement| AccountKeysReplacement::wrap(Arc::from(replacement))),
         })
     }
 

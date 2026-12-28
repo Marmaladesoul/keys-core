@@ -12,7 +12,7 @@ use keys_account::fleet::{FleetRead, RemovalRefused, VaultId as FleetVaultId};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use super::{Actor, Input, Node, OwnWrites, Reply, device_authors, doc_ticket};
+use super::{AccountSlot, Actor, Input, Node, OwnWrites, Reply, device_authors, doc_ticket};
 use crate::foreign::{Called, Trait};
 use crate::ids::{AuthorId, DocId, VaultId};
 use crate::keyfile::KeyfileKeys;
@@ -626,6 +626,7 @@ impl<B: TransportBinder> Actor<B> {
     /// back a tombstone that didn't land, or to another, letting its own new
     /// document go.
     pub(super) fn follow_if_moved(&mut self) {
+        self.give_way_if_outranked();
         let Some(ctx) = self.move_ctx() else {
             return;
         };
@@ -710,6 +711,34 @@ impl<B: TransportBinder> Actor<B> {
         });
     }
 
+    /// Lets go of a move waiting for the client once the document it leaves
+    /// follows a replacement the recovery key signed instead: every other
+    /// device follows that one, so the client is never handed what the code
+    /// has since replaced.
+    fn give_way_if_outranked(&mut self) {
+        let outranked = |account: &AccountSlot| {
+            let read = account.read.as_ref().map(|(read, _)| read);
+            account
+                .moving
+                .ready()
+                .zip(read)
+                .is_some_and(|(waiting, read)| succession::outranked(waiting, read))
+        };
+        if !self.account.as_ref().is_some_and(outranked)
+            || self.read_to_move_from(RemovalSet::Removed).is_err()
+        {
+            return;
+        }
+        let Some(account) = self.account.as_mut() else {
+            return;
+        };
+        let left = std::mem::take(&mut account.moving).docs();
+        self.account_version += 1;
+        for doc in left {
+            self.let_go_of(doc, LetGo::Leave);
+        }
+    }
+
     /// A follow is done, or failed: one that failed is tried again on the
     /// next read, which comes on back-off.
     pub(super) fn followed(
@@ -741,6 +770,8 @@ impl<B: TransportBinder> Actor<B> {
             let Followed { moved, tombstones } = *followed;
             account.moving = Moving::Ready(Box::new(moved));
             self.copy_tombstones(&tombstones);
+            // The document may have been read again while this ran.
+            self.give_way_if_outranked();
         } else {
             let joined = account.moving.doc();
             account.moving = Moving::Idle;

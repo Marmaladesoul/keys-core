@@ -122,10 +122,12 @@ impl World {
             .expect("follows");
         assert_eq!((followed.epoch, followed.doc_id), (1, NEW_DOC));
         let recovery = self.account.recovery_public_key();
-        let expected = followed
-            .replaced_by
-            .expect("a replacement")
-            .account(&recovery);
+        let replacement = followed.replacement.expect("a replacement");
+        let expected = AccountPublicKeys {
+            identity: replacement.identity(),
+            recovery,
+            encryption: replacement.encryption().clone(),
+        };
         assert_eq!(expected, replaced.public_keys());
         Followed {
             new_anchor: AccountAnchor {

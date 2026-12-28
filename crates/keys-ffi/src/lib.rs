@@ -52,9 +52,10 @@ pub use account::{
 };
 pub use add_device::{PairingBundleReceived, PairingBundleSent, PairingNewDevice};
 pub use backup::{
-    BackupAccountSection, BackupChoice, BackupFfiError, BackupKey, BackupStanding, BackupVault,
-    BackupVaultInput, BackupVaultKind, BackupVaultOrigin, OpenedBackup, choose_backup, open_backup,
-    set_up_backup_key, set_up_backup_key_again, write_backup,
+    AccountKeysReplacement, BackupAccountSection, BackupChoice, BackupFfiError, BackupKey,
+    BackupStanding, BackupVault, BackupVaultInput, BackupVaultKind, BackupVaultOrigin,
+    OpenedBackup, choose_backup, open_backup, set_up_backup_key, set_up_backup_key_again,
+    write_backup,
 };
 pub use db_key_provider::{VaultDbKeyProvider, VaultDbKeyProviderError};
 #[cfg(feature = "mirror-test-hooks")]

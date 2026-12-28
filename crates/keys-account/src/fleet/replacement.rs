@@ -261,29 +261,6 @@ fn binding(
     out
 }
 
-/// The keys a replacement moves the account to, as its authority signed
-/// them: what a device following it carries to the new document, where
-/// the account keys sealed to it must be exactly these
-/// ([`SealedAccountKeys::open`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplacedBy {
-    pub identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
-    pub encryption: KemPublic,
-}
-
-impl ReplacedBy {
-    /// The new account's public keys, under the account's recovery key
-    /// `recovery`, which no replacement changes.
-    #[must_use]
-    pub fn account(&self, recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES]) -> AccountPublicKeys {
-        AccountPublicKeys {
-            identity: self.identity,
-            recovery: *recovery,
-            encryption: self.encryption.clone(),
-        }
-    }
-}
-
 /// What authorised a replacement, the lower first: a recovery-signed one
 /// outranks one the old identity key signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -593,15 +570,6 @@ impl AccountReplacement {
     #[must_use]
     pub fn encryption(&self) -> &KemPublic {
         &self.encryption
-    }
-
-    /// The new identity and encryption keys, as the authority signed them.
-    #[must_use]
-    pub fn replaced_by(&self) -> ReplacedBy {
-        ReplacedBy {
-            identity: self.identity,
-            encryption: self.encryption.clone(),
-        }
     }
 
     /// The enrolment of the device that ran the replacement, under the

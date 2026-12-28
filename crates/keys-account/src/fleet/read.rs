@@ -134,7 +134,7 @@ use keys_pairing::{AccountPublicKeys, DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
 use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
-use super::replacement::{AccountReplacement, ReplacedBy, SealedAccountKeys};
+use super::replacement::{AccountReplacement, SealedAccountKeys};
 use super::secrets::{EpochBinding, EpochChecks, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::enrolment::DeviceEnrolment;
@@ -1004,15 +1004,17 @@ pub enum SuccessorRefused {
 }
 
 /// The account's new fleet document, as a device follows it: its epoch, its
-/// id, its fleet key and its write ticket, and for a replacement the new
-/// account keys: the identity key the new document is read as, and the
-/// encryption key the account keys sealed to this device there must hold.
+/// id, its fleet key and its write ticket, and the replacement of the
+/// account's keys, if it is one: its identity key is the one the new
+/// document is read as, the account keys sealed to this device there must
+/// hold its encryption key ([`SealedAccountKeys::open`]), and a backup key
+/// record is carried past it.
 pub struct FollowedSuccessor {
     pub epoch: u64,
     pub doc_id: [u8; DOC_ID_BYTES],
     pub key: FleetKey,
     pub ticket: Zeroizing<Vec<u8>>,
-    pub replaced_by: Option<ReplacedBy>,
+    pub replacement: Option<Box<AccountReplacement>>,
 }
 
 /// The write ticket gives write access to the document, so it isn't shown.
@@ -1022,7 +1024,7 @@ impl std::fmt::Debug for FollowedSuccessor {
             .field("epoch", &self.epoch)
             .field("doc_id", &self.doc_id)
             .field("key", &self.key)
-            .field("replaced_by", &self.replaced_by)
+            .field("replacement", &self.replacement)
             .finish_non_exhaustive()
     }
 }
@@ -1133,10 +1135,7 @@ impl FleetView {
                     doc_id,
                     key,
                     ticket,
-                    replaced_by: self
-                        .replacing
-                        .as_deref()
-                        .map(AccountReplacement::replaced_by),
+                    replacement: self.replacing.clone(),
                 })
             })
             .ok_or(SuccessorRefused::NothingOpens)

@@ -79,10 +79,12 @@ const ACCOUNT_FILES: [&str; 8] = [
 ];
 
 /// Waits until the service's read lists every device in `devices`, or
-/// `deadline` passes.
+/// `deadline` passes. With the recovery code (`with_code`), a removed device
+/// the code can bring back counts too.
 async fn wait_until_listed(
     service: &SyncService,
     devices: &[Vec<u8>],
+    with_code: bool,
     deadline: tokio::time::Instant,
 ) -> Result<()> {
     while !service.account_status().read.is_some_and(|read| {
@@ -90,6 +92,7 @@ async fn wait_until_listed(
             read.devices
                 .iter()
                 .any(|device| device.enrolment.device_id == *wanted)
+                || (with_code && read.can_bring_back_with_code.contains(wanted))
         })
     }) {
         if tokio::time::Instant::now() >= deadline {
@@ -114,7 +117,7 @@ pub async fn remove_device(
     let mut not_members = device_ids_at(&removing.leave_out)?;
     not_members.push(removed.clone());
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
-    wait_until_listed(service, &not_members, deadline).await?;
+    wait_until_listed(service, &not_members, false, deadline).await?;
     if let Some(told) = &removing.once {
         println!("serve: ready to remove a device");
         while !told.exists() {
@@ -174,7 +177,7 @@ pub async fn rekey_vault(
     let me = device_keys(dir)?.device_id();
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let listed: Vec<Vec<u8>> = left_out.iter().cloned().chain([me]).collect();
-    wait_until_listed(service, &listed, deadline).await?;
+    wait_until_listed(service, &listed, false, deadline).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
     let backup_key = crate::backup::stored(dir)?;
@@ -316,7 +319,7 @@ async fn print_left_out(
 }
 
 /// Runs Lost or Stolen once the service's read lists this device and every
-/// device to keep, asking again while the fleet hasn't been read enough.
+/// device to keep (or the code can bring them back), asking again while the fleet hasn't been read enough.
 /// Any other refusal ends the run.
 pub async fn lost_or_stolen(
     service: &SyncService,
@@ -330,7 +333,7 @@ pub async fn lost_or_stolen(
     let me = device_keys(dir)?.device_id();
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let listed: Vec<Vec<u8>> = survivors.iter().cloned().chain([me]).collect();
-    wait_until_listed(service, &listed, deadline).await?;
+    wait_until_listed(service, &listed, args.recovery_code.is_some(), deadline).await?;
     print_left_out(service, dir, vault, rekeyed.as_ref(), &survivors).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let new_account = if dir.join(NEW_ACCOUNT_FILE).exists() {
@@ -398,6 +401,19 @@ pub struct AwaitedKeys {
     moved: SyncFleetMove,
 }
 
+/// Says which move waits to be named, by its document, when it isn't
+/// `last`.
+pub fn print_held_move(service: &SyncService, last: &mut Option<Vec<u8>>) {
+    let waiting = service.account_status().moved.map(|moved| moved.doc_id);
+    if waiting != *last {
+        println!(
+            "serve: move waits doc={}",
+            waiting.as_deref().map_or("none".to_owned(), hex)
+        );
+        *last = waiting;
+    }
+}
+
 /// Takes up the move the service reports, if one waits: names its fleet
 /// key and document (and new identity), then stores them in place of the
 /// old. A move that replaced the account's keys that this device didn't
@@ -419,10 +435,10 @@ pub async fn take_up_move(
     };
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let recovery = account.public_keys().recovery;
-    // Only the document moved from shows the replacement, and naming the
-    // move leaves it: the device that ran it waits for its own to be read.
-    if moved.new_identity.is_some() && !carry_backup_key(service, dir, &recovery)? {
-        return Ok(false);
+    // Stored before the move is named: only until then is a device that
+    // stops handed the replacement again.
+    if let Some(replacement) = &moved.replacement {
+        crate::backup::carry(dir, "serve", replacement, &recovery)?;
     }
     let identity = moved
         .new_identity
@@ -526,19 +542,6 @@ pub fn removed_from_account(service: &SyncService, me: &[u8]) -> Option<u64> {
         return None;
     }
     read.successor_epoch
-}
-
-/// Carries the backup key, if this device has one, past the replacement of
-/// the account's keys the service's read shows; whether it shows one.
-fn carry_backup_key(service: &SyncService, dir: &Path, recovery: &[u8]) -> Result<bool> {
-    let Some(read) = service.account_status().read else {
-        return Ok(false);
-    };
-    if read.replacement.is_some() {
-        crate::backup::carry(dir, "serve", &read.succession, recovery)?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 /// Stores a named move's fleet key and document in place of the old.

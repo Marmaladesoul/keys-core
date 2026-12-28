@@ -16,7 +16,8 @@ use common::{
     tunables, until,
 };
 use keys_account::fleet::{
-    DeviceInfo, FleetRecord, FleetRefused, REPLACEMENT_EPOCH, RemovalRefused, Tombstone,
+    DeviceInfo, FleetRecord, FleetRefused, REPLACEMENT_EPOCH, RemovalRefused, ReplacementAuthority,
+    Tombstone,
 };
 use keys_pairing::AccountKeys;
 use keys_pairing::FleetKey;
@@ -1076,9 +1077,9 @@ async fn lost_or_stolen_moves_the_kept_devices_to_the_new_identity() {
         assert_eq!(moved.new_identity(), Some(new_identity));
         assert_eq!(
             moved
-                .replaced_by
+                .replacement
                 .as_ref()
-                .map(|keys| keys.encryption.clone()),
+                .map(|replacement| replacement.encryption().clone()),
             Some(new_account.public_keys().encryption)
         );
         until("the move to wait in a's status", || {
@@ -1121,6 +1122,89 @@ async fn lost_or_stolen_moves_the_kept_devices_to_the_new_identity() {
             let record = fleet_record(peer).await;
             assert_eq!((record.doc, record.accepted_epoch), (moved.doc, Some(1)));
         }
+    }
+}
+
+/// Whether `peer`'s waiting move is `moved`, with the very replacement of
+/// the account's keys `moved` made.
+fn hands_over(peer: &Peer, moved: &FleetMove) -> bool {
+    waiting_move(peer).is_some_and(|waiting| {
+        same_move(&waiting, moved)
+            && waiting
+                .replacement
+                .zip(moved.replacement.as_ref())
+                .is_some_and(|(handed, made)| handed.is_same_as(made))
+    })
+}
+
+/// The device that ran a replacement and one that follows it are each handed
+/// it with the move, and again at every launch that names the old document:
+/// one that stopped before it named the move, or after but before it stored
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_is_handed_over_again_until_the_move_is_stored() {
+    let net = FakeNet::default();
+    let mut fleet = Fleet::of(&net, 3).await;
+    let new_account = replaced(&fleet);
+    let moved = fleet
+        .lost_or_stolen(0, &[1], &new_account, true)
+        .await
+        .expect("replaced");
+    assert_eq!(
+        moved.replacement.as_ref().map(|r| r.authority()),
+        Some(ReplacementAuthority::Recovery)
+    );
+    for index in [0, 1] {
+        until("the replacement with the move", || {
+            hands_over(&fleet.peers[index], &moved)
+        })
+        .await;
+        relaunch(&mut fleet, index).await;
+        until("it again, the move never named", || {
+            hands_over(&fleet.peers[index], &moved)
+        })
+        .await;
+        fleet.peers[index]
+            .service
+            .set_account(Some(fleet.config_of(&moved)))
+            .await
+            .expect("named");
+        relaunch(&mut fleet, index).await;
+        until("it again, the move named but not stored", || {
+            hands_over(&fleet.peers[index], &moved)
+        })
+        .await;
+    }
+}
+
+/// A device whose client hasn't named a move the old identity key made yet
+/// is handed the one the recovery key signed in its place, or none if that
+/// one doesn't keep it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_move_gives_way_to_a_recovery_signed_replacement() {
+    for kept in [true, false] {
+        let net = FakeNet::default();
+        let fleet = Fleet::of(&net, 3).await;
+        let b = &fleet.peers[1];
+        let first = fleet
+            .lost_or_stolen(2, &[1], &replaced(&fleet), false)
+            .await
+            .expect("replaced");
+        until("b to be handed the first", || hands_over(b, &first)).await;
+
+        let survivors: &[usize] = if kept { &[1] } else { &[] };
+        let second = lost_or_stolen_once_read(&fleet, 0, survivors, &replaced(&fleet)).await;
+        assert!(hands_over(&fleet.peers[0], &second));
+        until("b's first move to give way", || {
+            if kept {
+                hands_over(b, &second)
+            } else {
+                waiting_move(b).is_none()
+            }
+        })
+        .await;
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(hands_over(b, &second), kept);
     }
 }
 

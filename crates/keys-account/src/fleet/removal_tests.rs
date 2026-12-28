@@ -2556,11 +2556,10 @@ fn sealed_account_keys_open_only_for_their_member_from_their_sealer_as_the_expec
     let (stranger, _) = AccountKeys::generate().expect("rng");
     let foreign = seal_for(&stranger, &w.alice, &w.bob);
     assert!(opens(&foreign, &NEW_DOC, &w.bob, &w.alice, &expected).is_none());
-    let as_ours = ReplacedBy {
-        identity: stranger.identity_public_key(),
-        encryption: stranger.public_keys().encryption,
-    }
-    .account(&w.account.recovery_public_key());
+    let as_ours = AccountPublicKeys {
+        recovery: w.account.recovery_public_key(),
+        ..stranger.public_keys()
+    };
     assert!(opens(&foreign, &NEW_DOC, &w.bob, &w.alice, &as_ours).is_none());
     // And claiming the replacement's identity in the record breaks what
     // the envelope was bound to.

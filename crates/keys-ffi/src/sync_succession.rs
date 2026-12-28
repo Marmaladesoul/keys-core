@@ -42,6 +42,16 @@
 //! each vault this device holds that it isn't yet a member of in the new
 //! document, as after any move.
 //!
+//! **The backup key goes first.** A move that replaced the account's keys,
+//! run here or followed, carries that replacement
+//! ([`SyncFleetMove::replacement`]): carry the backup key past it and store
+//! it, then name the move. Naming it is the one call that leaves the old
+//! document, so a client that stopped at any point before then is handed the
+//! same move and replacement at its next launch, and carrying past it again
+//! is harmless. A move still waiting gives way to a replacement the recovery
+//! code signed: the status then reports that one in its place, and the backup
+//! key, carried past the first or not, is carried past it the same way.
+//!
 //! **Lost or Stolen** ([`SyncService::lost_or_stolen`]) runs the same way:
 //! the vaults to re-key are those this device holds and can open, every other
 //! vault is left out of the account
@@ -73,7 +83,7 @@ use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_sync as ks;
 
 use crate::account::id32;
-use crate::backup::{BackupKey, code_link_generation};
+use crate::backup::{AccountKeysReplacement, BackupKey, code_link_generation};
 use crate::fleet::{FleetKey, vault_id};
 use crate::pairing::PairingAccountKeys;
 use crate::removal::keyfile_key;
@@ -147,6 +157,10 @@ pub struct SyncFleetMove {
     /// ([`crate::removal::FleetSuccession::take_up_account_keys`]), which
     /// must hold exactly it.
     pub new_encryption: Option<Vec<u8>>,
+    /// The replacement itself, beside `new_identity`: carry the backup key
+    /// past it ([`AccountKeysReplacement::carry_backup_key`]) and store it
+    /// before naming the move.
+    pub replacement: Option<Arc<AccountKeysReplacement>>,
 }
 
 impl From<ks::FleetMove> for SyncFleetMove {
@@ -154,9 +168,10 @@ impl From<ks::FleetMove> for SyncFleetMove {
         Self {
             new_identity: moved.new_identity().map(|key| key.to_vec()),
             new_encryption: moved
-                .replaced_by
+                .replacement
                 .as_ref()
-                .map(|keys| keys.encryption.as_bytes().to_vec()),
+                .map(|replacement| replacement.encryption().as_bytes().to_vec()),
+            replacement: moved.replacement.map(AccountKeysReplacement::wrap),
             doc_id: moved.doc.0.to_vec(),
             fleet_key: FleetKey::from_shared(moved.fleet_key),
             epoch: moved.epoch,
