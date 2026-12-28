@@ -125,7 +125,11 @@ impl SyncService {
     /// It returns only once the core has written the naming down. Naming
     /// the move in [`SyncAccountStatus::moved`] takes it up: store the move
     /// only once that returns `Ok`. A move's document named before `moved`
-    /// reports it is named as a new account, accepting no epoch.
+    /// reports it is named as a new account, accepting no epoch. A move
+    /// counts as named from this call, even if one that outranks it arrived
+    /// just before: the device is then on the move named. So read the
+    /// status, store what comes before naming, and name the move, with
+    /// nothing slow in between.
     ///
     /// # Errors
     /// [`SyncVerbError::InvalidId`], [`SyncVerbError::DocInUse`] if the
