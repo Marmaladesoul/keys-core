@@ -191,6 +191,7 @@ sync-lifecycle-put-back-password.sh 150
 sync-lifecycle-put-back-twice-at-once.sh 194
 sync-lifecycle-put-back-unticked.sh 210
 sync-lifecycle-put-back.sh 184
+sync-lifecycle-records-gone-quiet.sh 75
 sync-lifecycle-records-gone.sh 75
 sync-lifecycle-rekey-again.sh 79
 sync-lifecycle-rekey-vault-twice-at-once.sh 74

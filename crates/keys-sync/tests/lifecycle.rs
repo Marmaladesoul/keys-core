@@ -45,20 +45,26 @@ async fn two_devices_pair_and_converge() {
     assert_eq!(joined, doc);
     until("b to merge a's copy", || engine_b.ingest_count() == 1).await;
     assert_eq!(b.files.get(&v).as_deref(), Some(&b"one"[..]));
-    // b's merged file is a's copy: nothing is owed.
+    // b's merged file is a's copy, and b publishes it as its own, which a
+    // merges to no change.
+    b.offers(doc, b"one").await;
     until("b to be current", || {
         b.status(&v).publish == PublishStatus::Current
     })
     .await;
-    assert_eq!(net.entries_by(doc, db.author), 0);
+    until("a to merge b's copy of its own", || {
+        engine_a.ingest_count() == 1
+    })
+    .await;
+    assert_eq!(a.files.get(&v).as_deref(), Some(&b"one"[..]));
 
     engine_b.save(b"two");
     b.offers(doc, b"two").await;
-    until("a to merge b's copy", || engine_a.ingest_count() == 1).await;
+    until("a to merge b's copy", || engine_a.ingest_count() == 2).await;
     assert_eq!(a.files.get(&v).as_deref(), Some(&b"two"[..]));
     tokio::time::sleep(SETTLE).await;
     // Neither merges its own copy back, nor merges the same head twice.
-    assert_eq!(engine_a.ingest_count(), 1);
+    assert_eq!(engine_a.ingest_count(), 2);
     assert_eq!(engine_b.ingest_count(), 1);
     assert_eq!(a.status(&v).merge, MergeStatus::UpToDate);
     assert!(a.status(&v).problems.is_empty(), "{:?}", a.status(&v));

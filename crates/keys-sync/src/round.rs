@@ -1847,9 +1847,12 @@ async fn publish<T: Transport>(
         report.publish = PublishStatus::WaitingForUnlock;
         return;
     };
-    if own_copy(&input.record, entries, own_author) == Some(vouched.hash)
-        || peer_copies.contains(&vouched.hash)
-    {
+    // A file that is a peer's copy byte for byte is published once all the
+    // same, so the document holds a copy from every device that has taken
+    // part: a device that joins it waits for a copy from another device, and
+    // the one it finds there may be its own.
+    let own = own_copy(&input.record, entries, own_author);
+    if own == Some(vouched.hash) || (own.is_some() && peer_copies.contains(&vouched.hash)) {
         report.publish = PublishStatus::Current;
         report.clear(ProblemKey::SendingPaused);
         return;
