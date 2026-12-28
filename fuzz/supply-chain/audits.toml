@@ -139,6 +139,12 @@ criteria = "safe-to-deploy"
 version = "0.1.0"
 notes = "Full source review (one reviewer) of all 390 lines of src; tests skipped. Every packaged file blob-identical to upstream RustCrypto/utils @ 9c8674f4. Absorb and squeeze position bookkeeping was read for block-boundary errors and a line-by-line model was checked against reference SHAKE and SHA-3 over 864 split patterns around block boundaries. No build script, I/O or FFI. unsafe: two unreachable_unchecked hints guarded by a privately enforced pos < RATE invariant, and three little-endian u64-array-to-byte-array casts guarded by compile-time size asserts; all judged sound. Control flow depends only on lengths. Zeroize wipes the cursor position; sponge state is owned by the caller."
 
+[[audits.tokio]]
+who = "Marmalade Soul"
+criteria = "safe-to-run"
+delta = "1.54.1 -> 1.54.2"
+notes = "Reviewed published diff (one reviewer): panic-safety fixes in task wakers and the current_thread parker, io_uring shutdown/cancel fixes behind tokio_unstable; the changed unsafe is sound by reading, no atomic ordering or state transition changed. No build script, new dependency or I/O; every packaged file matches the tokio-1.54.2 tag; same publisher."
+
 [[audits.turboshake]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
