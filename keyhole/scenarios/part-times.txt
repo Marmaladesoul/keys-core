@@ -182,6 +182,7 @@ sync-lifecycle-lost-only-copy.sh 118
 sync-lifecycle-lost-or-stolen-leave-out.sh 86
 sync-lifecycle-lost-or-stolen-left-out.sh 107
 sync-lifecycle-lost-or-stolen-rekey.sh 58
+sync-lifecycle-lost-or-stolen-replaced-first.sh 120
 sync-lifecycle-lost-or-stolen-replacing.sh 76
 sync-lifecycle-lost-or-stolen-unserved.sh 105
 sync-lifecycle-lost-or-stolen.sh 121

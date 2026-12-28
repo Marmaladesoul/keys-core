@@ -29,10 +29,10 @@
 //!
 //! **After Lost or Stolen** the account's keys are replaced, and the backup
 //! key must be carried past the replacement or every later write is
-//! refused as not vouched for: the device that ran it carries its record
-//! past the plan's replacement ([`FleetLostOrStolenPlan::carry_backup_key`]),
-//! and each survivor past the replacement it follows
-//! ([`FleetSuccession::carry_backup_key`]), even while locked.
+//! refused as not vouched for. The move hands each device the replacement
+//! ([`crate::SyncFleetMove::replacement`]), the one that ran it and every
+//! one that follows, and it carries its backup key past that
+//! ([`AccountKeysReplacement::carry_backup_key`]), even while locked.
 
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]
@@ -43,6 +43,7 @@ use keys_account::backup::{
     self as bk, BackupKeyError, BackupKeyRecord, Choice, OpenError, SealError, SnapshotRefused,
     Standing, VaultKind, VaultOrigin,
 };
+use keys_account::fleet::AccountReplacement;
 use keys_pairing::backup::BackupSealError;
 use zeroize::Zeroizing;
 
@@ -105,9 +106,8 @@ pub enum BackupFfiError {
     /// replaced from: read the document the device is at.
     #[error("the fleet read isn't of the epoch this device accepted")]
     FleetOutOfStep,
-    /// The account's keys weren't replaced in this read or plan as the
-    /// backup key can follow: no replacement here, or one not authorised
-    /// from the keys the backup key's chain ends at.
+    /// The replacement of the account's keys isn't authorised from the keys
+    /// the backup key's chain ends at.
     #[error("no replacement of the account's keys the backup key can follow")]
     NoReplacementToFollow,
     /// The recovery code replaced the account's keys at a backup generation
@@ -513,15 +513,43 @@ pub fn write_backup(
     Ok(bk::seal(&writer, Some(&section), &own)?)
 }
 
+/// A replacement of the account's keys (Lost or Stolen), as the device that
+/// ran it planned it or one that follows it read it: what the backup key is
+/// carried past.
+#[derive(uniffi::Object)]
+pub struct AccountKeysReplacement {
+    inner: Arc<AccountReplacement>,
+}
+
+impl AccountKeysReplacement {
+    pub(crate) fn wrap(inner: Arc<AccountReplacement>) -> Arc<Self> {
+        Arc::new(Self { inner })
+    }
+}
+
 #[uniffi::export]
 impl FleetLostOrStolenPlan {
-    /// The backup key carried past this plan's replacement of the account's
-    /// keys, under the account's recovery key `account_recovery`: store it
-    /// in place of `previous` with the new account keys. Without it, every
-    /// later backup is refused as not vouched for. A run planned again after
-    /// the backup key was set up again can be out of step with its own
-    /// replacement: store the new account keys all the same, then set the
-    /// backup key up again from the code.
+    /// The replacement of the account's keys this plan makes: carry the
+    /// backup key past it ([`AccountKeysReplacement::carry_backup_key`]) and
+    /// store it with the new account keys.
+    #[must_use]
+    pub fn replacement(&self) -> Arc<AccountKeysReplacement> {
+        AccountKeysReplacement::wrap(Arc::new(self.plan().replacement.clone()))
+    }
+}
+
+#[uniffi::export]
+impl AccountKeysReplacement {
+    /// The backup key `previous` carried past this replacement, under the
+    /// account's recovery key `account_recovery`: store it in place of
+    /// `previous`. Without it, every later backup is refused as not vouched
+    /// for. Needs no unlock, so a locked device carries it too; it vouches
+    /// for the new keys once they are taken up.
+    ///
+    /// Carrying it again is harmless. A device that carried past one
+    /// replacement and then follows another from the same document that
+    /// outranks it (the old identity key's twin, or a recovery-signed one)
+    /// carries past that one instead.
     ///
     /// # Errors
     /// [`BackupFfiError::InvalidKeyLength`];
@@ -530,57 +558,25 @@ impl FleetLostOrStolenPlan {
     /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
     /// authorised from the keys `previous` ends at;
     /// [`BackupFfiError::BackupKeyOutOfStep`] if the recovery code signed it
-    /// at a generation `previous` has reached or passed (ask for the code
-    /// and set the backup key up again over `previous`);
+    /// at a generation `previous` has reached or passed (follow the
+    /// replacement all the same, then ask for the code and set the backup
+    /// key up again over `previous`);
     /// [`BackupFfiError::BackupKeyDamaged`] if its chain is full.
     pub fn carry_backup_key(
         &self,
         previous: Arc<BackupKey>,
         account_recovery: Vec<u8>,
     ) -> Result<Arc<BackupKey>, BackupFfiError> {
-        carry(&previous, &self.plan().replacement, &account_recovery)
-    }
-}
-
-#[uniffi::export]
-impl FleetSuccession {
-    /// The backup key carried past the replacement of the account's keys
-    /// this read follows (the one [`crate::fleet::FleetReadResult::replacement`]
-    /// shows), under the account's recovery key `account_recovery`: store
-    /// it in place of `previous` as this device follows that replacement,
-    /// and only then. A device that carried past one replacement and then
-    /// follows another from the same document that outranks it (the old
-    /// identity key's twin, or a recovery-signed one) carries past that one
-    /// instead. Needs no unlock, so a locked device carries it too; it
-    /// vouches for the new keys once they are taken up. Carrying it again is
-    /// harmless. `None`: the account's keys weren't replaced from this
-    /// document.
-    ///
-    /// Under the sync service, carry it before naming the move
-    /// ([`crate::SyncService::set_account`]), after which its reads are of the
-    /// new document and show no replacement. The device that ran the
-    /// replacement names the move once the service's read shows it.
-    ///
-    /// # Errors
-    /// [`BackupFfiError::InvalidKeyLength`];
-    /// [`BackupFfiError::BackupKeyNotVouched`] if `previous` isn't the
-    /// account's under `account_recovery`;
-    /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
-    /// authorised from the keys `previous` ends at;
-    /// [`BackupFfiError::BackupKeyOutOfStep`] if the recovery code signed it
-    /// at a generation `previous` has reached or passed (ask for the code
-    /// and set the backup key up again over `previous`);
-    /// [`BackupFfiError::BackupKeyDamaged`] if its chain is full.
-    pub fn carry_backup_key(
-        &self,
-        previous: Arc<BackupKey>,
-        account_recovery: Vec<u8>,
-    ) -> Result<Option<Arc<BackupKey>>, BackupFfiError> {
-        self.view()
-            .replacing
-            .as_ref()
-            .map(|replacement| carry(&previous, replacement, &account_recovery))
-            .transpose()
+        let recovery = key32(&account_recovery).map_err(|_| BackupFfiError::InvalidKeyLength)?;
+        previous.inner.chain(&recovery)?;
+        let carried = previous
+            .inner
+            .carried_past(&self.inner, &recovery)
+            .map_err(|error| match error {
+                BackupKeyError::NotVouched => BackupFfiError::NoReplacementToFollow,
+                other => other.into(),
+            })?;
+        Ok(BackupKey::wrap(carried))
     }
 }
 
@@ -592,24 +588,6 @@ pub(crate) fn code_link_generation(
     account: &PairingAccountKeys,
 ) -> Result<u32, BackupKeyError> {
     BackupKeyRecord::code_link_generation(backup_key.map(BackupKey::inner), &account.inner)
-}
-
-/// `previous` carried past `replacement`, under `recovery`.
-fn carry(
-    previous: &BackupKey,
-    replacement: &keys_account::fleet::AccountReplacement,
-    recovery: &[u8],
-) -> Result<Arc<BackupKey>, BackupFfiError> {
-    let recovery = key32(recovery).map_err(|_| BackupFfiError::InvalidKeyLength)?;
-    previous.inner.chain(&recovery)?;
-    let carried = previous
-        .inner
-        .carried_past(replacement, &recovery)
-        .map_err(|error| match error {
-            BackupKeyError::NotVouched => BackupFfiError::NoReplacementToFollow,
-            other => other.into(),
-        })?;
-    Ok(BackupKey::wrap(carried))
 }
 
 /// What [`choose_backup`] weighs of a backup that opened.

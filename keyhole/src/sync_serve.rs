@@ -317,6 +317,8 @@ pub struct Serve {
     /// End the run once a re-key changed the vault to the new keyfile,
     /// before joining the new document.
     pub unjoined: bool,
+    /// Name no move the service reports, only say which waits.
+    pub hold_move: bool,
     /// Take up a re-key whose move isn't proven to this device on the user's
     /// word, for this device, with the code typed.
     pub vouch: Option<(PathBuf, String)>,
@@ -698,6 +700,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut rekeying = Rekeying::default();
     let mut switching = Switching::default();
     let mut awaited_keys = None;
+    let mut held_move = None;
     let mut first_copy = FirstCopy::default();
     while !serve.stop_file.exists() {
         let lock_asked = || serve.lock_file.as_ref().is_some_and(|f| f.exists());
@@ -745,7 +748,9 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
         // A device takes its part again after naming a move, and asks again
         // for a re-key a read of the old document refused: the new one may
         // index the vault at an epoch it can take up.
-        if sync_succession::take_up_move(service, &serve.device, &mut awaited_keys).await? {
+        if serve.hold_move {
+            sync_succession::print_held_move(service, &mut held_move);
+        } else if sync_succession::take_up_move(service, &serve.device, &mut awaited_keys).await? {
             took_part = false;
             rekeying = Rekeying::default();
         }

@@ -1338,6 +1338,11 @@ enum Command {
     /// generation past it. Prints `backup-key: set` or
     /// `refused: ...`.
     BackupSetup { dir: PathBuf, code_file: PathBuf },
+    /// Whether the backup key stored in `dir` vouches for the account keys
+    /// stored there, and whether the recovery code signed the last
+    /// replacement of them (Lost or Stolen, run with the code). Prints
+    /// `backup-key: vouches=... replaced-by-code=...`.
+    BackupKeyCheck { dir: PathBuf },
     /// Write a disaster-recovery backup to `out`, as the device stored in
     /// `dir` (with a fleet: `account-fleet-create`, `account-pair-new` or
     /// `account-removal-setup`) writes one from a fresh read of its fleet:
@@ -1995,6 +2000,10 @@ enum Command {
         /// keyfile and before it joined the new document: end the run there.
         #[arg(long, conflicts_with = "unrecorded")]
         unjoined: bool,
+        /// Name no move the service reports, only say which waits: a client
+        /// that hasn't got to it yet.
+        #[arg(long)]
+        hold_move: bool,
         /// Take up a re-key the account can't prove to this device, as a
         /// client does once the user vouches for the device `<device dir>`,
         /// which gave this one the new keyfile: for the move as the run that
@@ -2159,6 +2168,7 @@ async fn main() -> Result<()> {
             without_backup_key,
         } => return account::create(dir, endpoint, author, *without_backup_key),
         Command::BackupSetup { dir, code_file } => return backup::setup(dir, code_file),
+        Command::BackupKeyCheck { dir } => return backup::check(dir),
         Command::BackupWrite {
             dir,
             out,
@@ -2478,6 +2488,7 @@ async fn main() -> Result<()> {
             put_back,
             leave_out,
             unjoined,
+            hold_move,
             typed_password_env,
             vouch_for,
             vouch_code,
@@ -2566,6 +2577,7 @@ async fn main() -> Result<()> {
                     put_back,
                 }),
                 unjoined,
+                hold_move,
                 vouch: vouch_for.zip(vouch_code),
                 typed_password: typed_password_env
                     .map(|var| read_password(&var))
@@ -3412,6 +3424,7 @@ async fn main() -> Result<()> {
         }
         Command::AccountCreate { .. }
         | Command::BackupSetup { .. }
+        | Command::BackupKeyCheck { .. }
         | Command::BackupWrite { .. }
         | Command::BackupForgeWriter { .. }
         | Command::BackupPadChain { .. }
