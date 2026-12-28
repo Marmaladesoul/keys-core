@@ -6,7 +6,8 @@
 # Device A creates the vault's document and shares a ticket; device B, which
 # starts from a copy of the same vault file, joins it. A publishes its copy
 # at once; B publishes nothing until a copy of A's has merged, and then
-# still nothing, since its file is byte for byte the copy A already serves.
+# publishes its file, byte for byte A's copy, once as its own, which A
+# merges to no change.
 #
 # Then, run by run, each device edits the vault while the other is down,
 # and both come back up: the edit is published from the edited file,
@@ -38,11 +39,12 @@ await a "^serve: roster 2$"
 await b "^serve: roster 2$"
 await a "^activity: Published( |$)"
 await b "^activity: MergedNoChange( |$)"
+await b "^activity: Published( |$)"
+await a "^activity: MergedNoChange( |$)"
 await a "$SETTLED"
 await b "$SETTLED"
 stop a
 stop b
-never b "^activity: Published( |$)"
 for who in a b; do
     never "$who" "problems=\[[^]]"
 done
