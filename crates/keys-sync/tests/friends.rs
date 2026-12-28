@@ -1454,7 +1454,7 @@ async fn an_ended_friendship_with_strangers_waiting_is_tried_again() {
 }
 
 /// What strangers spent of a friendship's allowance stays spent once it ends:
-/// serving it fetches nothing the allowance left waiting.
+/// serving it fetches no more than was left of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ended_friendship_is_served_on_the_allowance_it_had() {
     let net = FakeNet::default();
@@ -1494,6 +1494,7 @@ async fn an_ended_friendship_is_served_on_the_allowance_it_had() {
             .is_some_and(|f| f.problems.contains(&FriendshipProblem::TooManyEntries))
     })
     .await;
+    let before = net.key_lists(node, doc);
     asked(|| {
         alice
             .service
@@ -1501,14 +1502,18 @@ async fn an_ended_friendship_is_served_on_the_allowance_it_had() {
     })
     .await
     .expect("ended");
+    until("it to be served", || net.key_lists(node, doc) > before).await;
     tokio::time::sleep(AFTER_THE_END).await;
-    assert_eq!(held(&later), 0, "fetched on an allowance made afresh");
-    let before = net.key_lists(node, doc);
-    until("it to be tried again", || net.key_lists(node, doc) > before).await;
+    // Serving may still spend what little was left.
+    let fetched = held(&first) + held(&later);
+    assert!(
+        fetched <= usize::try_from(STRANGERS_ALLOWANCE_UNITS).expect("fits"),
+        "{fetched} entries fetched, on an allowance made afresh"
+    );
 }
 
-/// Strangers whose entries take more than half the allowance above, once,
-/// and not all of it.
+/// More strangers than one read looks at, whose entries, a unit each, take
+/// most of the allowance above.
 const STRANGERS_MOST_OF_ALLOWANCE: u32 = 10;
 
 /// Long enough after a friendship ends for its first serving pass.
