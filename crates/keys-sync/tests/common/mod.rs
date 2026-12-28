@@ -526,6 +526,11 @@ impl FakeNet {
         lock(&self.0).held.insert((endpoint, hash));
     }
 
+    /// Whether `endpoint`'s store holds `hash` whole.
+    pub fn holds(&self, endpoint: NodeId, hash: ContentHash) -> bool {
+        lock(&self.0).held.contains(&(endpoint, hash))
+    }
+
     /// Makes every other node's fetch of content `author` wrote wait
     /// forever, so a peer that is up holds none of what `author` writes from
     /// now on.
