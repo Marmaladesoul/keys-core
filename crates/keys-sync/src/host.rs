@@ -166,7 +166,10 @@ pub trait SyncIdentityStore: Send + Sync {
 /// it, and calls it from its blocking pool, coalesced.
 pub trait SyncObserver: Send + Sync {
     /// The status of `vault` changed, or (for `None`) the node's or the
-    /// account's: re-read it.
+    /// account's: re-read it. Called only when something changed, never on
+    /// a schedule: a client that must try something again later (a verb
+    /// that answered [`VerbError::VaultBusy`](crate::VerbError::VaultBusy),
+    /// say) keeps its own timer.
     fn status_changed(&self, vault: Option<VaultId>);
 
     /// Something happened worth a line in the client's sync log.
