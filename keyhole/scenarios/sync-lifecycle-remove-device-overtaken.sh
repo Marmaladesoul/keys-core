@@ -42,6 +42,9 @@ await b "^serve: ready to remove a device$"
 sleep "$READ_INTERVAL_SECS"
 as a; serve a "$A" "$VA"
 sleep "$ASK_AFTER_SECS"
+# In UTC, as the transport logs are: a failure's report places the ask
+# against when A's records reached B.
+echo "B asked at $(date -u +%H:%M:%S.%6N)"
 touch "$WORK/remove"
 await b "^serve: removed device |NotHeldByRemover"
 never b "^serve: removed device "

@@ -448,6 +448,14 @@ impl Transport for IrohTransport {
             }
             entries.push(listed(author, &entry));
         }
+        // When a full listing ran and what it found: a fleet read's, or a
+        // removal's check that its read still stands, placed against the
+        // inserts the doc's engine logs.
+        tracing::debug!(
+            doc = %namespace(doc).fmt_short(),
+            entries = entries.len(),
+            "listed the doc's entries"
+        );
         Ok(entries)
     }
 
