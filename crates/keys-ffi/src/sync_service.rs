@@ -516,7 +516,6 @@ pub enum SyncActivityKind {
     PeerUp,
     PeerDown,
     RoundFailed,
-    PeerForgotten,
     StateFileUnreadable,
     Restarted,
     FleetWriterOverAllowance,
@@ -1217,18 +1216,6 @@ impl SyncService {
         Ok(())
     }
 
-    /// Forgets what the vault knows of peer `node_id`.
-    ///
-    /// # Errors
-    /// [`SyncVerbError::InvalidId`].
-    pub fn forget_peer(&self, vault_id: String, node_id: Vec<u8>) -> Result<(), SyncVerbError> {
-        self.inner.forget_peer(
-            self::vault_id(vault_id)?,
-            ks::NodeId(id_bytes(node_id, SyncIdKind::Node)?),
-        );
-        Ok(())
-    }
-
     /// The vault's status. Cheap; never waits on the core.
     ///
     /// # Errors
@@ -1692,7 +1679,6 @@ impl From<ks::ActivityKind> for SyncActivityKind {
             A::PeerUp => Self::PeerUp,
             A::PeerDown => Self::PeerDown,
             A::RoundFailed => Self::RoundFailed,
-            A::PeerForgotten => Self::PeerForgotten,
             A::StateFileUnreadable => Self::StateFileUnreadable,
             A::Restarted => Self::Restarted,
             A::FleetWriterOverAllowance => Self::FleetWriterOverAllowance,

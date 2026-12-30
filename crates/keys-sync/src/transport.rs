@@ -521,13 +521,6 @@ pub trait Transport: Send + Sync + 'static {
         value: Vec<u8>,
     ) -> impl Future<Output = Result<ContentHash, TransportError>> + Send;
 
-    /// Stops dialling a peer for a document until it reaches this node.
-    fn forget_peer(
-        &self,
-        doc: DocId,
-        peer: NodeId,
-    ) -> impl Future<Output = Result<(), TransportError>> + Send;
-
     /// Re-checks the network after it changed, re-dialling without tearing
     /// anything down.
     fn network_change(&self) -> impl Future<Output = ()> + Send;

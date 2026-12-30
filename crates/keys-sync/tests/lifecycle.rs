@@ -16,8 +16,8 @@ use keys_sync::state_file::{
     load, store,
 };
 use keys_sync::{
-    ContentHash, KeyError, MergeStatus, NodePhase, NodeProblem, Phase, PublishStatus, Removal,
-    SyncHint, SyncProblem, Tunables, VaultId, VaultSyncStatus, VaultSyncWanted, VerbError,
+    ContentHash, KeyError, MergeStatus, NodeId, NodePhase, NodeProblem, Phase, PublishStatus,
+    Removal, SyncHint, SyncProblem, Tunables, VaultId, VaultSyncStatus, VaultSyncWanted, VerbError,
     WaitReason,
 };
 
@@ -69,6 +69,73 @@ async fn two_devices_pair_and_converge() {
     assert_eq!(a.status(&v).merge, MergeStatus::UpToDate);
     assert!(a.status(&v).problems.is_empty(), "{:?}", a.status(&v));
     assert!(b.status(&v).problems.is_empty(), "{:?}", b.status(&v));
+}
+
+/// A state file that lists a vault's peers as forgotten, and when each was
+/// last seen, as the core once wrote them, still opens and keeps both lists
+/// as they were; and a peer in the forgotten list syncs as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_in_an_earlier_forgotten_list_syncs_as_any_other() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let (a, b) = (Peer::start(&net, &da), Peer::start(&net, &db));
+    for p in [&a, &b] {
+        p.service.set_roster(account.roster(&[&da, &db]));
+        p.service.set_desired(Vec::new()).await.expect("desired");
+    }
+    let v = vault("v");
+    a.files.set(&v, b"one");
+    let engine_a = a.unlock(&v).await;
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.offers(doc, b"one").await;
+    let ticket = a.service.share_ticket(v.clone()).await.expect("ticket");
+    b.files.set(&v, b"b's own");
+    let engine_b = b.unlock(&v).await;
+    b.service.join(v.clone(), ticket).await.expect("join");
+    until("b to merge a's copy", || engine_b.ingest_count() == 1).await;
+    let a_node = a.node().expect("a's node");
+
+    b.service.shutdown().await;
+    let Loaded::Read(mut state) = load(&b.state_dir()) else {
+        panic!("b's state file");
+    };
+    let record = state.vaults.get_mut(&v).expect("b's record of the vault");
+    assert_eq!(record.doc, Some(doc));
+    let other = NodeId([9; 32]);
+    record.forgotten.insert(a_node);
+    record.last_seen.insert(a_node, 1);
+    record.last_seen.insert(other, 2);
+    let (forgotten, last_seen) = (record.forgotten.clone(), record.last_seen.clone());
+    let written = state.encode();
+    assert_eq!(PersistedState::decode(&written).as_ref(), Ok(&state));
+    store(&b.state_dir(), &written).expect("store");
+
+    let b = b.relaunch();
+    b.service.set_roster(account.roster(&[&da, &db]));
+    b.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    let engine_b = b.unlock(&v).await;
+    b.running(&v).await;
+    engine_a.save(b"two");
+    a.offers(doc, b"two").await;
+    until("b to merge a's copy", || {
+        b.files.get(&v).as_deref() == Some(&b"two"[..])
+    })
+    .await;
+    assert!(engine_b.ingest_count() >= 1);
+    assert!(b.status(&v).problems.is_empty(), "{:?}", b.status(&v));
+
+    b.service.shutdown().await;
+    let Loaded::Read(after) = load(&b.state_dir()) else {
+        panic!("b's state file");
+    };
+    let record = after.vaults.get(&v).expect("b's record of the vault");
+    assert_eq!(record.doc, Some(doc));
+    assert_eq!(record.forgotten, forgotten);
+    assert_eq!(record.last_seen, last_seen);
 }
 
 /// A client killed between `join` and recording the document it returned

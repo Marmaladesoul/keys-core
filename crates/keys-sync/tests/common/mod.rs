@@ -360,7 +360,6 @@ struct NetState {
     faults: BTreeMap<AuthorId, Arc<Faults>>,
     next_doc: u64,
     clock: u64,
-    forgotten: Vec<(NodeId, DocId, NodeId)>,
     /// Every join: the document, and the endpoints it was to dial besides
     /// its ticket's.
     joins: Vec<(DocId, Vec<NodeId>)>,
@@ -749,10 +748,6 @@ impl FakeNet {
     /// Each listing's query and how many entries it returned.
     pub fn listed(&self) -> Vec<(EntryQuery, usize)> {
         lock(&self.0).listed.clone()
-    }
-
-    pub fn forgotten(&self) -> Vec<(NodeId, DocId, NodeId)> {
-        lock(&self.0).forgotten.clone()
     }
 
     /// The endpoints each join of `doc` was to dial besides its ticket's.
@@ -1248,11 +1243,6 @@ impl Transport for FakeTransport {
             }
             tokio::time::sleep(POLL).await;
         }
-    }
-
-    async fn forget_peer(&self, doc: DocId, peer: NodeId) -> Result<(), TransportError> {
-        lock(&self.net.0).forgotten.push((self.node, doc, peer));
-        Ok(())
     }
 
     async fn network_change(&self) {

@@ -5,7 +5,8 @@
 //! It holds no secrets, only ids, hashes, sequences and times: per vault,
 //! the file the engine last vouched for, how far a joined document has
 //! proved itself, this device's own head, the last head accepted from each
-//! device, the peers forgotten and when each peer was last seen, and the id
+//! device, a list of peers once forgotten that is no longer used, when
+//! each peer was last seen, and the id
 //! in the account this device handed out for the vault to be named by
 //! before it is indexed; the
 //! removals not yet finished; and, for the account's fleet document, this
@@ -259,6 +260,9 @@ pub struct VaultRecord {
     pub own_head: Option<OwnHead>,
     /// The sequence of the last head accepted, copy merged, per device.
     pub accepted: BTreeMap<DeviceId, u64>,
+    /// Peers the client once asked this device to stop dialling. Nothing
+    /// reads or updates it: an earlier file's list is carried over as it
+    /// is, and the field goes at the next format change.
     pub forgotten: BTreeSet<NodeId>,
     /// When each peer was last seen, in milliseconds since the Unix epoch.
     pub last_seen: BTreeMap<NodeId, u64>,
