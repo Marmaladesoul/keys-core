@@ -650,7 +650,11 @@ impl<B: TransportBinder> Actor<B> {
         result: Result<(), TransportError>,
     ) {
         if result == Err(TransportError::NodeLost) {
-            return self.node_lost();
+            // A call begun on a node already gone says nothing of this one.
+            if self.friend_session(person, generation).is_some() {
+                self.node_lost();
+            }
+            return;
         }
         let tunables = self.config.tunables.clone();
         let Some(session) = self.friend_session(person, generation) else {

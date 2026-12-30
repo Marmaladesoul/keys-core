@@ -3232,7 +3232,7 @@ impl<B: TransportBinder> Actor<B> {
 
     fn fleet_opened(&mut self, generation: u64, result: Result<(), TransportError>) {
         if result == Err(TransportError::NodeLost) {
-            return self.node_lost();
+            return self.account_call_lost(generation);
         }
         let tunables = self.config.tunables.clone();
         let Some(account) = self.account.as_mut().filter(|a| a.generation == generation) else {
@@ -3251,6 +3251,19 @@ impl<B: TransportBinder> Actor<B> {
             },
         };
         self.account_version += 1;
+    }
+
+    /// A call on the account's document begun at `generation` ended because
+    /// its node was lost. One begun on a node already gone, before a reset
+    /// started the sessions over, says nothing of the node now.
+    fn account_call_lost(&mut self, generation: u64) {
+        if self
+            .account
+            .as_ref()
+            .is_some_and(|a| a.generation == generation)
+        {
+            self.node_lost();
+        }
     }
 
     fn start_fleet_read(&mut self, transport: Arc<B::Transport>, now: Instant) {
@@ -3376,7 +3389,7 @@ impl<B: TransportBinder> Actor<B> {
             result,
             Err(ReadFailure::Transport(TransportError::NodeLost))
         ) {
-            return self.node_lost();
+            return self.account_call_lost(generation);
         }
         let now_ms = self.now_ms();
         let tunables = self.config.tunables.clone();

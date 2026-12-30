@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::index::KEYFILE_KEY;
-use common::{Account, FakeNet, Peer, SETTLE, pair, syncing, tunables, until, vault, wanted};
+use common::{
+    Account, FakeNet, Peer, SETTLE, cut_short_by_the_background, pair, syncing, tunables, until,
+    vault, wanted,
+};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{VaultHead, sign_vault_head};
 use keys_sync::state_file::{
@@ -303,6 +306,19 @@ async fn background_suspends_and_foreground_resumes() {
     assert!(a.node().is_none());
     a.service.hint(SyncHint::AppForeground);
     a.running(&v).await;
+}
+
+/// A read or open of the account's document begun before the app went to
+/// the background, and ending because that node was shut down, says nothing
+/// of the node now: the node stays down until the foreground.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_call_cut_short_by_the_background_binds_nothing() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let faults = p.b.faults();
+    cut_short_by_the_background(&p.b, &faults.hang_list_all, None, "a read").await;
+    let fleet = Some((&net, p.fleet));
+    cut_short_by_the_background(&p.b, &faults.hang_open, fleet, "an open").await;
 }
 
 /// A create or join that finishes on a node since replaced, the core
