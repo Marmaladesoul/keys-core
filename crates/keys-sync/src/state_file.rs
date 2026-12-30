@@ -5,10 +5,9 @@
 //! It holds no secrets, only ids, hashes, sequences and times: per vault,
 //! the file the engine last vouched for, how far a joined document has
 //! proved itself, this device's own head, the last head accepted from each
-//! device, two lists of peers no longer used ([`VaultRecord::forgotten`],
-//! [`VaultRecord::last_seen`]), and the id
-//! in the account this device handed out for the vault to be named by
-//! before it is indexed; the
+//! device, the id in the account this device handed out for the vault to
+//! be named by before it is indexed, and two lists of peers no longer used
+//! ([`VaultRecord::forgotten`], [`VaultRecord::last_seen`]); the
 //! removals not yet finished; and, for the account's fleet document, this
 //! device's last sequence there, the entries its last read kept and the
 //! fleet epoch it accepted (so a successor can't lead it back) and when it
