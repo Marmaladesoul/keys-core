@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, fleet_key, lock,
-    pair, ticket_for, tunables, until,
+    Account, Device, FakeNet, Pair, Peer, SETTLE, config, cut_short_by_the_background,
+    devices_seen, enrol, fleet_key, lock, pair, ticket_for, tunables, until,
 };
 use keys_account::fleet::{
     DeviceId, FleetRecord, FriendshipLink, PERSON_ID_BYTES, PERSON_SALT_BYTES, PersonId, PersonPin,
@@ -325,6 +325,19 @@ async fn befriended(net: &FakeNet, tuned: Tunables) -> Friends {
         bob_id,
         alice_id,
     }
+}
+
+/// An open of a friendship's document begun before the app went to the
+/// background, and ending because that node was shut down, says nothing of
+/// the node now: the node stays down until the foreground.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_friendship_open_cut_short_by_the_background_binds_nothing() {
+    let net = FakeNet::default();
+    let f = befriended(&net, tunables()).await;
+    let bob = &f.bob.peer;
+    let friendship = Some((&net, DocId(f.place.doc_id)));
+    let hang = &bob.faults().hang_open;
+    cut_short_by_the_background(bob, hang, friendship, "a friendship's open").await;
 }
 
 /// Where the connection with `person` stands, as `peer` reads it.

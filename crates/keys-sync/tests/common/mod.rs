@@ -2038,6 +2038,46 @@ pub async fn pair(net: &FakeNet, tuned: Tunables) -> Pair {
     }
 }
 
+/// `peer` goes to the background while a call that `hang` holds is under
+/// way on the node the next foreground binds, and that call then ends
+/// because the node was shut down: the node stays down until the
+/// foreground, whatever the call was. For an open, `opened` names the
+/// document, and the call is under way once that node has begun opening
+/// it; otherwise once the node has been bound a while.
+pub async fn cut_short_by_the_background(
+    peer: &Peer,
+    hang: &AtomicBool,
+    opened: Option<(&FakeNet, DocId)>,
+    case: &str,
+) {
+    // The node's id comes from the stored secret, so each bind has the same.
+    let node = peer.node().expect("bound");
+    let opens = |(net, doc): (&FakeNet, DocId)| net.opens(node, doc);
+    let before = opened.map(opens);
+    peer.service.hint(keys_sync::SyncHint::AppBackground);
+    until("the node to be shut down", || peer.node().is_none()).await;
+    hang.store(true, Ordering::SeqCst);
+    peer.service.hint(keys_sync::SyncHint::AppForeground);
+    until("the node to bind", || peer.node().is_some()).await;
+    match opened {
+        Some(open) => until(&format!("{case} to begin"), || Some(opens(open)) > before).await,
+        None => tokio::time::sleep(SETTLE).await,
+    }
+    peer.service.hint(keys_sync::SyncHint::AppBackground);
+    until("the node to be shut down again", || peer.node().is_none()).await;
+    hang.store(false, Ordering::SeqCst);
+    tokio::time::sleep(SETTLE * 2).await;
+    assert!(
+        peer.node().is_none(),
+        "{case} cut short by the background bound a node while the app was in it"
+    );
+    peer.service.hint(keys_sync::SyncHint::AppForeground);
+    until("the node to bind at the foreground", || {
+        peer.node().is_some()
+    })
+    .await;
+}
+
 /// `v` syncing between both devices on a document a created, each told so
 /// by its client, which then names it in the account as `fleet_vault`.
 ///
