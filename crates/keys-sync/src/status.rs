@@ -46,9 +46,6 @@ pub struct PeerPresence {
     pub node: NodeId,
     /// Whether it is in the document's swarm now.
     pub connected: bool,
-    /// When it was last in the swarm or finished a round, in milliseconds
-    /// since the Unix epoch.
-    pub last_seen_ms: Option<u64>,
 }
 
 /// Where a vault's session is.
@@ -279,9 +276,6 @@ pub struct VaultSyncStatus {
     pub publish: PublishStatus,
     pub kdf_changes: Vec<PeerKdfChange>,
     pub problems: Vec<SyncProblem>,
-    /// When a round last completed without a problem but those of other
-    /// accounts' devices, in milliseconds since the Unix epoch.
-    pub last_round_ok_at_ms: Option<u64>,
     /// When a peer's copy last merged.
     pub last_merged_at_ms: Option<u64>,
     /// The copy this device's own head names, once it has published one
@@ -310,7 +304,6 @@ impl VaultSyncStatus {
             publish: PublishStatus::Current,
             kdf_changes: Vec::new(),
             problems: Vec::new(),
-            last_round_ok_at_ms: None,
             last_merged_at_ms: None,
             own_copy: None,
             merged_copies: Some(Vec::new()),

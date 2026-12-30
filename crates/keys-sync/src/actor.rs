@@ -66,8 +66,8 @@ use crate::round::{
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
     self, FleetRecord, Loaded, MAX_ACCEPTED, MAX_ACCEPTED_FROM_OTHERS, MAX_ACCEPTED_OWN,
-    MAX_DECLINED_ACCOUNTS, MAX_DECLINED_PER_ACCOUNT, MAX_PEERS, MAX_TOMBSTONES, MAX_VAULTS,
-    PersistedState, Proof, Tombstone, VaultRecord,
+    MAX_DECLINED_ACCOUNTS, MAX_DECLINED_PER_ACCOUNT, MAX_TOMBSTONES, MAX_VAULTS, PersistedState,
+    Proof, Tombstone, VaultRecord,
 };
 use crate::status::{
     MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerPresence, Phase,
@@ -92,9 +92,6 @@ use moving::{LetGo, Moving, RemovalReply};
 use rekey::{RekeyDoc, RekeyReply};
 use switch::SwitchReply;
 pub(crate) use take_up::{HeldHere, TakeUpRequest};
-
-/// How often a peer's last-seen time is written to the state file, at most.
-const LAST_SEEN_RESOLUTION_MS: u64 = 60_000;
 
 type Reply<R> = oneshot::Sender<Result<R, VerbError>>;
 
@@ -575,7 +572,6 @@ struct Slot {
     pending_heads: u32,
     merging: bool,
     publish: PublishStatus,
-    last_round_ok_at_ms: Option<u64>,
     last_merged_at_ms: Option<u64>,
     removals: Vec<Reply<Removal>>,
     /// Counts of what resets the memo, so a reset that lands while a round
@@ -730,7 +726,6 @@ impl Slot {
             pending_heads: 0,
             merging: false,
             publish: PublishStatus::Current,
-            last_round_ok_at_ms: None,
             last_merged_at_ms: None,
             removals: Vec::new(),
             resets: Resets::default(),
@@ -2918,7 +2913,6 @@ impl<B: TransportBinder> Actor<B> {
             DocEvent::EntriesChanged | DocEvent::ContentReady => None,
         };
         let slot = self.slot(&vault);
-        let mut seen = false;
         let mut line = None;
         match event {
             DocEvent::EntriesChanged | DocEvent::ContentReady => slot.dirty = true,
@@ -2927,7 +2921,6 @@ impl<B: TransportBinder> Actor<B> {
                 state.connected = true;
                 state.came_back = true;
                 slot.dirty = true;
-                seen = true;
                 line = Some(ActivityKind::PeerUp);
             }
             DocEvent::NeighborDown(p) => {
@@ -2943,7 +2936,6 @@ impl<B: TransportBinder> Actor<B> {
                 state.failing_since = None;
                 slot.clear(ProblemKey::RoundsFailing(p));
                 slot.dirty = true;
-                seen = true;
             }
             DocEvent::SyncFinished {
                 peer: p,
@@ -2963,41 +2955,6 @@ impl<B: TransportBinder> Actor<B> {
                 None,
                 None,
             );
-        }
-        if let (true, Some(peer)) = (seen, peer) {
-            self.seen(&vault, peer, now_ms);
-        }
-    }
-
-    /// `peer` was in touch: note when.
-    fn seen(&mut self, vault: &VaultId, peer: NodeId, now_ms: u64) {
-        let Some(record) = self.state.vaults.get_mut(vault) else {
-            return;
-        };
-        if record.doc.is_none() {
-            return;
-        }
-        let mut changed = false;
-        let stale = record
-            .last_seen
-            .get(&peer)
-            .is_none_or(|at| now_ms.saturating_sub(*at) >= LAST_SEEN_RESOLUTION_MS);
-        if stale {
-            record.last_seen.insert(peer, now_ms);
-            while record.last_seen.len() > MAX_PEERS {
-                let oldest = record
-                    .last_seen
-                    .iter()
-                    .min_by_key(|(_, at)| **at)
-                    .map(|(p, _)| *p);
-                if let Some(oldest) = oldest {
-                    record.last_seen.remove(&oldest);
-                }
-            }
-            changed = true;
-        }
-        if changed {
-            self.state_changed();
         }
     }
 
@@ -5325,7 +5282,6 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     fn round_done(&mut self, vault: &VaultId, doc: DocId, report: RoundReport) {
-        let now_ms = self.now_ms();
         self.keep_round_effects(vault, doc, &report);
         let readers = self.readers(vault);
         let lines = report.lines;
@@ -5350,18 +5306,11 @@ impl<B: TransportBinder> Actor<B> {
         for key in report.cleared {
             slot.clear(key);
         }
-        // Another account's device could keep a problem raised for good.
-        let clean = report.failed.is_none()
-            && (report.raised.iter())
-                .all(|(key, _)| others_device(key, readers.as_ref()).is_some());
         for (key, problem) in report.raised {
             slot.raise(key, problem, readers.as_ref());
         }
         if let Some(at) = report.merged_at_ms {
             slot.last_merged_at_ms = Some(at);
-        }
-        if clean && report.kind == round::RoundKind::Full {
-            slot.last_round_ok_at_ms = Some(now_ms);
         }
         self.lines(vault, lines);
         if report.failed == Some(TransportError::NodeLost) {
@@ -5459,7 +5408,6 @@ impl<B: TransportBinder> Actor<B> {
                     .map(|(node, peer)| PeerPresence {
                         node: *node,
                         connected: peer.connected,
-                        last_seen_ms: record.and_then(|r| r.last_seen.get(node).copied()),
                     })
                     .collect(),
             },
@@ -5510,7 +5458,6 @@ impl<B: TransportBinder> Actor<B> {
                 .map(|pending| pending.change.clone())
                 .collect(),
             problems: problems.into_iter().map(|(_, problem)| problem).collect(),
-            last_round_ok_at_ms: slot.last_round_ok_at_ms,
             last_merged_at_ms: slot.last_merged_at_ms,
             own_copy: record.and_then(|r| r.own_head.as_ref()).map(|own| own.copy),
             // Nothing is claimed while a merge waits for the engine's save.

@@ -276,7 +276,6 @@ pub enum SyncWaitReason {
 pub struct SyncPeerPresence {
     pub node_id: Vec<u8>,
     pub connected: bool,
-    pub last_seen_ms: Option<u64>,
 }
 
 /// Where a vault's sync is.
@@ -446,7 +445,6 @@ pub struct VaultSyncStatus {
     pub publish: SyncPublishStatus,
     pub kdf_changes: Vec<SyncPeerKdfChange>,
     pub problems: Vec<SyncProblem>,
-    pub last_round_ok_at_ms: Option<u64>,
     pub last_merged_at_ms: Option<u64>,
     /// The copy this device's own head names, once it has published one:
     /// a holding's `own_head`.
@@ -1498,7 +1496,6 @@ impl From<ks::PeerPresence> for SyncPeerPresence {
         Self {
             node_id: p.node.0.to_vec(),
             connected: p.connected,
-            last_seen_ms: p.last_seen_ms,
         }
     }
 }
@@ -1596,7 +1593,6 @@ impl From<ks::VaultSyncStatus> for VaultSyncStatus {
             publish: s.publish.into(),
             kdf_changes: s.kdf_changes.into_iter().map(Into::into).collect(),
             problems: s.problems.into_iter().map(Into::into).collect(),
-            last_round_ok_at_ms: s.last_round_ok_at_ms,
             last_merged_at_ms: s.last_merged_at_ms,
             own_copy: s.own_copy.map(|copy| copy.0.to_vec()),
             merged_copies: s.merged_copies.map(|copies| {
