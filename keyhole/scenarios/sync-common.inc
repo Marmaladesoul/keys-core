@@ -98,10 +98,10 @@ stop() {
     wait "$(cat "$WORK/$name.pid")" || status=$?
     rm -f "$WORK/$name.pid"
     if [ "$status" -ne 0 ]; then
-        echo "FAIL: $name's run exited $status:"; cat "$WORK/$name.out"; exit 1
+        echo "FAIL: $name's run exited $status:"; dump; exit 1
     fi
     grep -qxF "serve: stopped" "$WORK/$name.out" \
-        || { echo "FAIL: $name didn't stop cleanly:"; cat "$WORK/$name.out"; exit 1; }
+        || { echo "FAIL: $name didn't stop cleanly:"; dump; exit 1; }
 }
 
 # stop_all: end every run still going, for the exit path.
@@ -132,7 +132,7 @@ dump() {
     for dir in "$WORK"/*.dir; do
         [ -e "$dir" ] || continue
         name="$(basename "$dir" .dir)"
-        kill -0 "$(cat "$WORK/$name.pid")" 2>/dev/null && continue
+        kill -0 "$(cat "$WORK/$name.pid" 2>/dev/null)" 2>/dev/null && continue
         [ -e "$(cat "$dir")/fleet.doc" ] || continue
         echo "--- $name: fleet entries without content here"
         "$KEYHOLE" fleet-missing-content "$(cat "$dir")" 2>&1 || true
@@ -219,7 +219,7 @@ one_sided_neighbour() {
 # never <name> <regex>: no line of <name>'s current run matches.
 never() {
     if grep -qE -- "$2" "$WORK/$1.out"; then
-        echo "FAIL: $1 showed '$2':"; cat "$WORK/$1.out"; exit 1
+        echo "FAIL: $1 showed '$2':"; dump; exit 1
     fi
 }
 
