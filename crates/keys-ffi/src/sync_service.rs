@@ -158,7 +158,10 @@ pub trait SyncIdentityStore: Send + Sync {
 #[uniffi::export(with_foreign)]
 pub trait SyncStatusObserver: Send + Sync {
     /// A vault's status changed (`Some`), or the node's (`None`); read it
-    /// with [`SyncService::status`] or [`SyncService::node_status`].
+    /// with [`SyncService::status`] or [`SyncService::node_status`]. Called
+    /// only when something changed, never on a schedule: a client that
+    /// must try something again later (after
+    /// [`SyncVerbError::VaultBusy`], say) keeps its own timer.
     fn status_changed(&self, vault_id: Option<String>);
 
     /// One line of the activity log. It names no secret, and vaults and
@@ -612,7 +615,8 @@ pub enum SyncVerbError {
     #[error("adopting the copy failed ({failure:?})")]
     AdoptFailed { failure: SyncMergeFailure },
     /// Another engine call held the vault, so nothing was tried; adopt it
-    /// again later.
+    /// again later, on the client's own timer: no status change follows to
+    /// prompt it.
     #[error("the vault was busy")]
     VaultBusy,
     #[error("the sync service has shut down")]
@@ -1033,7 +1037,8 @@ impl SyncService {
     /// funnel. If the vault's own settings have changed since the change was
     /// raised, it is refused (`NoSuchKdfChange`) and raised again, judged
     /// afresh. [`SyncVerbError::VaultBusy`] means nothing was tried, so
-    /// adopt it again later; an unasked adoption that fails after the derive
+    /// adopt it again later, on the client's own timer (the vault's status
+    /// doesn't change to prompt it); an unasked adoption that fails after the derive
     /// ran ([`SyncVerbError::AdoptFailed`]) clears the change's mark, and it
     /// then waits for the user. `temp_dir` is as for
     /// [`Engine::save_to_kdbx`](crate::Engine::save_to_kdbx): a caller that

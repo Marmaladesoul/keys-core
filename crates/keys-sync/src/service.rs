@@ -213,7 +213,8 @@ pub enum VerbError {
     #[error("the account is already moving to a new fleet document")]
     MoveInFlight,
     /// Another engine call held the vault, so nothing was tried: the change
-    /// stays as it was, and can be adopted again later.
+    /// stays as it was, and can be adopted again later, on the client's own
+    /// timer: no status change follows to prompt it.
     #[error("the vault was busy")]
     VaultBusy,
     /// The service has shut down.
