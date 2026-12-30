@@ -305,6 +305,76 @@ async fn background_suspends_and_foreground_resumes() {
     a.running(&v).await;
 }
 
+/// A create or join that finishes on a node since replaced, the core
+/// reports the document as before, and the vault opens it on the node bound
+/// now, or on the next one if none is: it never runs on a document the
+/// node it syncs through hasn't opened. Both orders, for a document made
+/// and for one joined by its ticket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_that_finishes_on_a_replaced_node_opens_on_the_next() {
+    for (join, bound_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        pairing_finishes_on_a_replaced_node(join, bound_first).await;
+    }
+}
+
+async fn pairing_finishes_on_a_replaced_node(join: bool, bound_first: bool) {
+    let net = FakeNet::default();
+    // The account's own document keeps a node wanted across a foreground.
+    let p = pair(&net, tunables()).await;
+    let (a, b) = (&p.a, &p.b);
+    let v = vault("v");
+    let ticket = if join {
+        a.files.set(&v, b"one");
+        let _engine = a.unlock(&v).await;
+        let doc = a.service.create_doc(v.clone()).await.expect("create");
+        a.service
+            .set_desired(vec![wanted(&v, Some(doc))])
+            .await
+            .expect("desired");
+        a.offers(doc, b"one").await;
+        Some(a.service.share_ticket(v.clone()).await.expect("ticket"))
+    } else {
+        None
+    };
+    let case = format!("join {join}, bound first {bound_first}");
+    b.faults().hang_pairing.store(true, Ordering::SeqCst);
+    let service = Arc::clone(&b.service);
+    let paired = v.clone();
+    let pairing = tokio::spawn(async move {
+        match ticket {
+            Some(ticket) => service.join(paired, ticket).await,
+            None => service.create_doc(paired).await,
+        }
+    });
+    // The pairing is under way on the node bound now.
+    tokio::time::sleep(SETTLE).await;
+    b.service.hint(SyncHint::AppBackground);
+    until("the node to be shut down", || b.node().is_none()).await;
+    if bound_first {
+        b.service.hint(SyncHint::AppForeground);
+        until("the node to bind again", || b.node().is_some()).await;
+    }
+    // It finishes on the node shut down, as one nearly done when the
+    // shutdown began can.
+    b.faults().hang_pairing.store(false, Ordering::SeqCst);
+    let doc = pairing.await.expect("task").expect(&case);
+    b.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    if !bound_first {
+        b.service.hint(SyncHint::AppForeground);
+    }
+    until("the node to be bound", || b.node().is_some()).await;
+    let node = b.node().expect("bound");
+    until(
+        &format!("{case}: the node bound now to open the document"),
+        || net.opens(node, doc) > 0 && net.is_open(node, doc),
+    )
+    .await;
+    b.running(&v).await;
+}
+
 // ---- regressions -----------------------------------------------------------
 
 /// A node that failed to bind, with nothing left that needs it, sits still

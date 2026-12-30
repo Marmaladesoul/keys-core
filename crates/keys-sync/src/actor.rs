@@ -460,6 +460,8 @@ pub(crate) enum Input<T> {
         result: Result<DocId, VerbError>,
         arrival: Arrival,
         pairing: u64,
+        /// The node the create or join ran on.
+        node_generation: u64,
         reply: Reply<DocId>,
     },
     /// An engine's subscription found an earlier one still running: ask
@@ -676,8 +678,10 @@ impl Slot {
     }
 
     /// Runs the vault, just paired, on `doc`; `moved` from another document
-    /// or none.
-    fn run_paired(&mut self, doc: DocId, generation: u64, moved: bool) {
+    /// or none. Paired on a node since replaced, the vault starts over
+    /// instead: the node bound now never opened `doc`, so it opens it as
+    /// any other, or the next node does.
+    fn run_paired(&mut self, doc: DocId, generation: u64, moved: bool, same_node: bool) {
         self.generation = generation;
         self.busy = false;
         self.merging = false;
@@ -686,7 +690,11 @@ impl Slot {
             self.forget_document();
         }
         self.peers.clear();
-        self.phase = SlotPhase::Running(doc);
+        self.phase = if same_node {
+            SlotPhase::Running(doc)
+        } else {
+            SlotPhase::Off
+        };
         self.dirty = true;
     }
 
@@ -2048,8 +2056,9 @@ impl<B: TransportBinder> Actor<B> {
                 result,
                 arrival,
                 pairing,
+                node_generation,
                 reply,
-            } => self.paired(&vault, result, arrival, pairing, reply),
+            } => self.paired(&vault, result, arrival, pairing, node_generation, reply),
             Input::Retap { vault, attachment } => {
                 if self
                     .engines
@@ -3887,6 +3896,7 @@ impl<B: TransportBinder> Actor<B> {
                 vault,
                 Arrival::Created,
                 pairing,
+                self.node_generation,
                 reply,
             ),
             Request::Join {
@@ -3905,6 +3915,7 @@ impl<B: TransportBinder> Actor<B> {
                     vault,
                     Arrival::Joined(joined_for),
                     pairing,
+                    self.node_generation,
                     reply,
                 );
             }
@@ -4455,6 +4466,7 @@ impl<B: TransportBinder> Actor<B> {
         vault: VaultId,
         arrival: Arrival,
         pairing: u64,
+        node_generation: u64,
         reply: Reply<DocId>,
     ) {
         tokio::spawn(async move {
@@ -4472,6 +4484,7 @@ impl<B: TransportBinder> Actor<B> {
                     result,
                     arrival,
                     pairing,
+                    node_generation,
                     reply,
                 },
             );
@@ -4490,6 +4503,7 @@ impl<B: TransportBinder> Actor<B> {
         result: Result<DocId, VerbError>,
         arrival: Arrival,
         pairing: u64,
+        node_generation: u64,
         reply: Reply<DocId>,
     ) {
         let created = arrival == Arrival::Created;
@@ -4584,7 +4598,9 @@ impl<B: TransportBinder> Actor<B> {
             });
         }
         let generation = self.next_generation();
-        self.slot(vault).run_paired(doc, generation, moved);
+        let same_node = node_generation == self.node_generation;
+        self.slot(vault)
+            .run_paired(doc, generation, moved, same_node);
         let kind = if created {
             ActivityKind::Created
         } else {
