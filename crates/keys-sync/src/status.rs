@@ -254,8 +254,7 @@ pub enum SyncProblem {
     /// Clears when a publish succeeds.
     SendingPaused,
     /// Rounds with a neighbour keep failing: at least two failures and no
-    /// success for a while. Clears on a successful round or when the peer
-    /// is forgotten.
+    /// success for a while. Clears on a successful round.
     RoundsFailing { peer: NodeId, since_ms: u64 },
     /// A device's copy failed to merge. Clears when that device's head
     /// changes and merges.

@@ -570,15 +570,6 @@ impl Transport for IrohTransport {
         Ok(ContentHash(*hash.as_bytes()))
     }
 
-    async fn forget_peer(&self, doc: DocId, peer: NodeId) -> Result<(), TransportError> {
-        self.joined(doc).await?;
-        let peer = PublicKey::from_bytes(&peer.0).map_err(|_| TransportError::Failed)?;
-        self.node
-            .forget_peer(namespace(doc).to_string(), peer.to_string())
-            .await
-            .map_err(|e| self.failed("forgetting a peer", &e))
-    }
-
     async fn landed_any(&self, hash: ContentHash) -> Result<bool, TransportError> {
         self.up()?;
         self.node

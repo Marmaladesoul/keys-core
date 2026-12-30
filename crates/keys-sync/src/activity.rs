@@ -48,8 +48,6 @@ pub enum ActivityKind {
     PeerDown,
     /// A round with a peer failed.
     RoundFailed,
-    /// The client forgot a peer.
-    PeerForgotten,
     /// The state file couldn't be read; the core started with no record.
     StateFileUnreadable,
     /// The core's loop failed and restarted.

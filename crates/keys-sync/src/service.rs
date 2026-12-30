@@ -27,7 +27,7 @@ use keys_account::fleet::VaultId as FleetVaultId;
 use crate::fleet::{AccountConfig, AccountStatus};
 use crate::friends::{FriendshipRefused, PersonEnded, Tended};
 use crate::host::SyncHost;
-use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
+use crate::ids::{ContentHash, DeviceId, DocId, VaultId};
 use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
 use crate::keyfile::SealedFactors;
 use crate::rekey::{RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault};
@@ -1298,12 +1298,6 @@ impl<B: TransportBinder> SyncService<B> {
 
     pub fn hint(&self, hint: SyncHint) {
         self.send(Input::Hint(hint));
-    }
-
-    /// Stops dialling `peer` for `vault`'s document until it reaches this
-    /// device again.
-    pub fn forget_peer(&self, vault: VaultId, peer: NodeId) {
-        self.send(Input::Forget { vault, peer });
     }
 
     /// Adopts the KDF settings of the copy `owner` wrote, the one hashing to

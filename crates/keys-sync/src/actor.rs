@@ -402,10 +402,6 @@ pub(crate) enum Input<T> {
         vault: VaultId,
     },
     Hint(SyncHint),
-    Forget {
-        vault: VaultId,
-        peer: NodeId,
-    },
     Establish {
         vault: VaultId,
         doc: DocId,
@@ -1949,7 +1945,6 @@ impl<B: TransportBinder> Actor<B> {
                 slot.dirty = true;
             }
             Input::Hint(hint) => self.hint(hint),
-            Input::Forget { vault, peer } => self.forget(&vault, peer),
             Input::Release {
                 vault,
                 asked,
@@ -2589,36 +2584,6 @@ impl<B: TransportBinder> Actor<B> {
         Ok(())
     }
 
-    fn forget(&mut self, vault: &VaultId, peer: NodeId) {
-        if let Some(record) = self.state.vaults.get_mut(vault)
-            && record.doc.is_some()
-            && record.forgotten.len() < MAX_PEERS
-            && record.forgotten.insert(peer)
-        {
-            self.state_changed();
-        }
-        let slot = self.slot(vault);
-        slot.peers.remove(&peer);
-        slot.clear(ProblemKey::RoundsFailing(peer));
-        let running = match slot.phase {
-            SlotPhase::Running(doc) => Some(doc),
-            _ => None,
-        };
-        if let (Some(doc), Some((transport, _))) = (running, self.bound()) {
-            let timeout = self.config.tunables.transport_call_timeout;
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(timeout, transport.forget_peer(doc, peer)).await;
-            });
-        }
-        self.line(
-            Some(vault),
-            ActivityKind::PeerForgotten,
-            Some(redact::id_prefix(&peer.0)),
-            None,
-            None,
-        );
-    }
-
     /// Vouches for `doc` as `vault`'s document on the client's word, as if
     /// this device had made it: what it holds may be published before any
     /// peer's copy has merged. Only while the client's list syncs `vault`
@@ -3004,8 +2969,7 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
-    /// `peer` was in touch: note when, and a forgotten peer that reached
-    /// this device is remembered again.
+    /// `peer` was in touch: note when.
     fn seen(&mut self, vault: &VaultId, peer: NodeId, now_ms: u64) {
         let Some(record) = self.state.vaults.get_mut(vault) else {
             return;
@@ -3013,7 +2977,7 @@ impl<B: TransportBinder> Actor<B> {
         if record.doc.is_none() {
             return;
         }
-        let mut changed = record.forgotten.remove(&peer);
+        let mut changed = false;
         let stale = record
             .last_seen
             .get(&peer)
@@ -4757,13 +4721,6 @@ impl<B: TransportBinder> Actor<B> {
             return;
         };
         let generation = self.next_generation();
-        let forgotten: Vec<NodeId> = self
-            .state
-            .vaults
-            .get(vault)
-            .filter(|r| r.doc == Some(doc))
-            .map(|r| r.forgotten.iter().copied().collect())
-            .unwrap_or_default();
         let slot = self.slot(vault);
         slot.generation = generation;
         slot.phase = SlotPhase::Starting(doc);
@@ -4775,11 +4732,6 @@ impl<B: TransportBinder> Actor<B> {
             let opened = tokio::time::timeout(timeout, transport.open_doc(doc))
                 .await
                 .unwrap_or(Err(TransportError::Failed));
-            if opened.is_ok() {
-                for peer in forgotten {
-                    let _ = tokio::time::timeout(timeout, transport.forget_peer(doc, peer)).await;
-                }
-            }
             Self::send(
                 &me,
                 Input::Done {
