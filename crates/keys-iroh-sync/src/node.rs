@@ -1815,7 +1815,8 @@ impl IrohNode {
     ///
     /// Holds for this run of the node only: a caller that wants a peer to
     /// stay forgotten repeats the call after each `open_existing_doc` of
-    /// the doc. Idempotent. Errors if the doc isn't joined or `node_id`
+    /// the doc. The sync core doesn't call it; it relies on the forgetting
+    /// above that needs no call. Idempotent. Errors if the doc isn't joined or `node_id`
     /// isn't a node id.
     pub async fn forget_peer(&self, doc_id: String, node_id: String) -> Result<()> {
         let peer: PublicKey = node_id

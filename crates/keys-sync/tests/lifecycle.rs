@@ -17,8 +17,8 @@ use keys_sync::state_file::{
 };
 use keys_sync::{
     ContentHash, KeyError, MergeStatus, NodeId, NodePhase, NodeProblem, Phase, PublishStatus,
-    Removal, SyncHint, SyncProblem, Tunables, VaultId, VaultSyncStatus, VaultSyncWanted, VerbError,
-    WaitReason,
+    Removal, RoundEnd, SyncHint, SyncProblem, Tunables, VaultId, VaultSyncStatus, VaultSyncWanted,
+    VerbError, WaitReason,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -119,6 +119,15 @@ async fn a_peer_in_an_earlier_forgotten_list_syncs_as_any_other() {
         .expect("desired");
     let engine_b = b.unlock(&v).await;
     b.running(&v).await;
+    // a reaches b, and a round between them succeeds: what once took a
+    // peer back out of the forgotten list and noted when it was seen.
+    net.connects(a_node, doc);
+    net.round_ended(b.node().expect("b's node"), doc, a_node, RoundEnd::Synced);
+    until("b to see a connected", || match b.status(&v).phase {
+        Phase::Running { peers } => peers.iter().any(|p| p.node == a_node && p.connected),
+        _ => false,
+    })
+    .await;
     engine_a.save(b"two");
     a.offers(doc, b"two").await;
     until("b to merge a's copy", || {
