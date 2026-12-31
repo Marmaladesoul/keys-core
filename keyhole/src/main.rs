@@ -2021,8 +2021,7 @@ enum Command {
         rekey_vault: bool,
         /// Put a vault the account doesn't index back into it, from the
         /// document this device still syncs it on, for every device the fleet
-        /// lists but those `--leave-out` names, if the recovery code signed
-        /// the account's last replacement.
+        /// lists but those `--leave-out` names.
         #[arg(long, group = "rekeying", conflicts_with_all = ["moving", "rekey_vault", "move_vault_unproven", "exhaust_vault_epoch"])]
         put_back: bool,
         /// With `--rekey`, `--rekey-vault` or `--put-back`: a device of the account to

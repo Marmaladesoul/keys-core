@@ -123,7 +123,6 @@ use keys_sync as ks;
 use zeroize::Zeroizing;
 
 use crate::account::DeviceVaultKey;
-use crate::backup::BackupKey;
 use crate::pairing::PairingAccountKeys;
 use crate::sync_service::{SyncSealedFactors, SyncService, SyncVerbError, doc_id, vault_id};
 use crate::sync_succession::{device_ids, fleet_device_id, synced_keyfile_key};
@@ -145,10 +144,6 @@ pub enum SyncRekeyVaultRefused {
     /// ([`SyncService::put_back_vault`]): another device put it back first,
     /// or this one did after all. Take its re-key up.
     AlreadyIndexed,
-    /// Putting a vault back: the backup key doesn't show that the recovery
-    /// code signed the last replacement of the account's keys
-    /// ([`crate::BackupKey::replaced_by_code`]).
-    NotReplacedByCode,
     /// Putting a vault back: the account has the most vaults it may
     /// ([`SyncService::room_for_vault`]).
     AccountFull,
@@ -200,7 +195,6 @@ impl From<ks::RekeyVaultError> for SyncVerbError {
             V::NotCurrent => R::NotCurrent,
             V::NotIndexedHere => R::NotIndexedHere,
             V::AlreadyIndexed => R::AlreadyIndexed,
-            V::NotReplacedByCode => R::NotReplacedByCode,
             V::Full(_) => R::AccountFull,
             V::KeyfileDiffers => R::KeyfileDiffers,
             V::PasswordDiffers => R::PasswordDiffers,
@@ -440,13 +434,11 @@ impl SyncService {
     /// ([`SyncRekeyRefused::MoveUnproven`]): it takes it up on the user's word,
     /// with the other device's code ([`Self::rekey_offer`]).
     ///
-    /// `backup_key` is the account's, as this device keeps it. It must show
-    /// that the recovery code signed the last replacement of the account's
-    /// keys, or nothing is put back. Ask it first
-    /// ([`crate::BackupKey::replaced_by_code`]), then the user, on one device:
-    /// "Sync it again?". Where it says no, or this device has none, suggest
-    /// running Lost or Stolen with the code instead. Nothing records a "no":
-    /// the vault goes on saying it isn't indexed, so go on offering it there.
+    /// Ask the user first, on one device: "Sync it again?". Offer as `members`
+    /// only devices this one knows from outside the fleet, as said there:
+    /// whoever last replaced the account's keys chose which devices it lists,
+    /// and may not be the user. Nothing records a "no": the vault goes on
+    /// saying it isn't indexed, so go on offering it there.
     ///
     /// Said yes to on two devices before either heard of the other, the
     /// account keeps one. The device that made the other is refused it
@@ -457,8 +449,7 @@ impl SyncService {
     ///
     /// # Errors
     /// As for [`Self::rekey_vault`], with
-    /// [`SyncRekeyVaultRefused::AlreadyIndexed`] if the account indexes it,
-    /// [`SyncRekeyVaultRefused::NotReplacedByCode`] and
+    /// [`SyncRekeyVaultRefused::AlreadyIndexed`] if the account indexes it, and
     /// [`SyncRekeyVaultRefused::AccountFull`].
     pub async fn put_back_vault(
         &self,
@@ -466,11 +457,8 @@ impl SyncService {
         account: Arc<PairingAccountKeys>,
         members: Vec<Vec<u8>>,
         my_key: Arc<DeviceVaultKey>,
-        backup_key: Arc<BackupKey>,
     ) -> Result<(), SyncVerbError> {
-        let place = ks::RekeyedVaultIs::LeftOut {
-            backup_key: Box::new(backup_key.inner().clone()),
-        };
+        let place = ks::RekeyedVaultIs::LeftOut;
         let request = rekey_request(vault_id, &account, &members, &my_key, place)?;
         Ok(self.inner.rekey_vault(request).await?)
     }

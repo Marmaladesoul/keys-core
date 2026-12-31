@@ -252,11 +252,8 @@ impl BackupKey {
 
     /// Whether the recovery code signed the last replacement of the
     /// account's keys (Lost or Stolen, run with the code), as `account` has
-    /// them now. A vault the account doesn't index is put back
-    /// ([`crate::SyncService::put_back_vault`]) only then, so offer it only
-    /// then. Otherwise a lost device could have run it, and chosen which
-    /// devices are in the account: say it wasn't confirmed with the code, and
-    /// suggest running Lost or Stolen with it. `false` too where this key can't tell: it is out of
+    /// them now. Otherwise a lost device could have run it, and chosen which
+    /// devices are in the account. `false` too where this key can't tell: it is out of
     /// step with the account, or was set up again since.
     #[must_use]
     pub fn replaced_by_code(&self, account: Arc<PairingAccountKeys>) -> bool {

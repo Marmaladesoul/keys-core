@@ -115,7 +115,7 @@ impl<B: TransportBinder> Actor<B> {
                 .ok_or(VaultRekeyRefused::NotCurrent)?;
             let named = match &request.vault_is {
                 RekeyedVaultIs::Indexed => self.named_fleet_vault_on(&read, &request.vault, now_on),
-                RekeyedVaultIs::LeftOut { .. } => self.wanted_fleet_vault(&request.vault),
+                RekeyedVaultIs::LeftOut => self.wanted_fleet_vault(&request.vault),
             };
             let vault_id = named.ok_or(VaultRekeyRefused::NotIndexedHere)?;
             // The random source failing is also what fails a seal.
@@ -138,9 +138,7 @@ impl<B: TransportBinder> Actor<B> {
                 RekeyedVaultIs::Indexed => {
                     plan_vault_rekey(view, account, &me, &request.vault_key, &vault, access)
                 }
-                RekeyedVaultIs::LeftOut { backup_key } => {
-                    plan_vault_put_back(view, account, backup_key, &me, &vault, access)
-                }
+                RekeyedVaultIs::LeftOut => plan_vault_put_back(view, account, &me, &vault, access),
             }?;
             Ok::<_, RekeyVaultError>((transport, self.seal_all(&records)?))
         })();

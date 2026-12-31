@@ -196,6 +196,7 @@ sync-lifecycle-merge-killed.sh 44
 sync-lifecycle-put-back-password.sh 139
 sync-lifecycle-put-back-twice-at-once.sh 205
 sync-lifecycle-put-back-unticked.sh 206
+sync-lifecycle-put-back-written-off.sh 220
 sync-lifecycle-put-back.sh 193
 sync-lifecycle-records-gone-quiet.sh 67
 sync-lifecycle-records-gone.sh 68
