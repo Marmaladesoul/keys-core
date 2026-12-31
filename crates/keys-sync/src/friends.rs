@@ -97,7 +97,7 @@
 //! devices, taken over by a replacement, still have them as verified.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use keys_account::fleet::{DeviceId, PersonId};
@@ -107,6 +107,7 @@ use keys_account::friendship::{
 };
 use keys_account::{DeviceEnrolment, Roster};
 use keys_pairing::AccountKeys;
+use keys_pairing::verified_once::VerifiedOnce;
 
 use crate::fleet::{self, Allowances, FetchLimits, Fetching, Missed, ReadFailure};
 use crate::ids::{AuthorId, DocId};
@@ -292,6 +293,9 @@ pub(crate) struct FriendReadInput {
     pub(crate) fetches_stale: bool,
     pub(crate) allowances: Allowances,
     pub(crate) holding: HoldingPlaces,
+    /// The signatures the friendship's reads have found good, so each is
+    /// checked once rather than on every read ([`VerifiedOnce`]).
+    pub(crate) verified: Arc<Mutex<VerifiedOnce>>,
 }
 
 /// Which of the writers it doesn't know a read looks at: the next few in
@@ -426,6 +430,7 @@ pub(crate) async fn read<T: Transport>(
         friend: input.friend,
         our_devices: input.our_devices,
         kept: input.kept,
+        verified: input.verified,
     });
     let mut read = read_off_thread(&reader, Vec::new()).await?;
     // Each kept entry counted when it was kept, and nothing here is newer.
@@ -657,6 +662,7 @@ struct FriendReader {
     friend: FriendDoc,
     our_devices: BTreeSet<DeviceId>,
     kept: BTreeSet<FriendEntry>,
+    verified: Arc<Mutex<VerifiedOnce>>,
 }
 
 /// [`read_friendship`] of what was kept and `fetched`, off the async
@@ -668,13 +674,19 @@ async fn read_off_thread(
     let reader = Arc::clone(reader);
     tokio::task::spawn_blocking(move || {
         let FriendDoc { friendship, place } = &reader.friend;
-        read_friendship(
-            friendship,
-            place,
-            &reader.our_devices,
-            reader.kept.iter().cloned(),
-            fetched,
-        )
+        let mut verified = reader
+            .verified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        verified.scope(|| {
+            read_friendship(
+                friendship,
+                place,
+                &reader.our_devices,
+                reader.kept.iter().cloned(),
+                fetched,
+            )
+        })
     })
     .await
     .map_err(|_| ReadFailure::Transport(TransportError::Failed))

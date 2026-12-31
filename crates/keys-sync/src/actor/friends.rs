@@ -3,7 +3,7 @@
 //! ending one.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keys_account::DeviceEnrolment;
@@ -14,6 +14,7 @@ use keys_account::fleet::{
 use keys_account::friendship::{
     FriendRecord, FriendSide, Friendship, FriendshipPlace, FriendshipRead,
 };
+use keys_pairing::verified_once::VerifiedOnce;
 use keys_pairing::{AccountKeys, AccountPublicKeys};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -106,6 +107,9 @@ struct Session {
     /// Its fetches under way began on a node that is gone: the next read
     /// ends them, but keeps the allowances.
     fetches_stale: bool,
+    /// The signatures its reads have found good. In memory only, dropped
+    /// with the session.
+    verified: Arc<Mutex<VerifiedOnce>>,
 }
 
 impl Session {
@@ -129,6 +133,7 @@ impl Session {
             writes: Arc::default(),
             fetching: Arc::new(tokio::sync::Mutex::new(Fetching::friendship())),
             fetches_stale: false,
+            verified: Arc::default(),
         }
     }
 
@@ -706,6 +711,7 @@ impl<B: TransportBinder> Actor<B> {
         (ids, writers)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn read_friendship(&mut self, person: PersonId, transport: Arc<B::Transport>, now: Instant) {
         let generation = self.next_generation();
         let (our_devices, our_writers) = self.our_devices_and_writers(&transport);
@@ -764,6 +770,7 @@ impl<B: TransportBinder> Actor<B> {
                     fetches_stale,
                     allowances,
                     holding: self.friends.holding.clone(),
+                    verified: Arc::clone(&session.verified),
                 };
                 tokio::spawn(async move {
                     let result = friends::read(transport, input)

@@ -69,8 +69,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -81,6 +81,7 @@ use keys_account::fleet::{
 };
 use keys_account::next_sequence;
 use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
+use keys_pairing::verified_once::VerifiedOnce;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 
 use crate::budget::{Budget, Rate};
@@ -576,6 +577,9 @@ pub(crate) struct ReadInput {
     pub(crate) patience: Duration,
     pub(crate) deadline: Duration,
     pub(crate) allowances: Allowances,
+    /// The signatures this account's reads have found good, so each is
+    /// checked once rather than on every read ([`VerifiedOnce`]).
+    pub(crate) verified: Arc<Mutex<VerifiedOnce>>,
 }
 
 /// Lists, fetches and reads the fleet document.
@@ -594,8 +598,9 @@ pub(crate) async fn read<T: Transport>(
         patience,
         deadline,
         allowances,
+        verified,
     } = input;
-    if !kept.is_empty() && !kept_still_opens(&config, kept.clone()).await? {
+    if !kept.is_empty() && !kept_still_opens(&config, kept.clone(), &verified).await? {
         return Err(ReadFailure::Mismatch);
     }
     let (listed, known) = list(
@@ -644,7 +649,7 @@ pub(crate) async fn read<T: Transport>(
         .into_iter()
         .map(|(entry, value)| fleet_entry(entry, value))
         .collect();
-    let read = read_off_thread(config, kept, entries).await?;
+    let read = read_off_thread(config, kept, entries, verified).await?;
     Ok(ReadOutcome {
         read,
         missed,
@@ -1431,20 +1436,24 @@ impl Outstanding {
 }
 
 /// [`read_fleet`] of `kept` and `fetched` under `config`, off the async
-/// threads.
+/// threads, checking each signature `verified` hasn't found good already.
 async fn read_off_thread(
     config: AccountConfig,
     kept: Vec<FleetEntry>,
     fetched: Vec<FleetEntry>,
+    verified: Arc<Mutex<VerifiedOnce>>,
 ) -> Result<FleetRead, ReadFailure> {
     tokio::task::spawn_blocking(move || {
-        read_fleet(
-            &config.anchor(),
-            &config.fleet_key,
-            &config.doc.0,
-            kept,
-            fetched,
-        )
+        let mut verified = verified.lock().unwrap_or_else(PoisonError::into_inner);
+        verified.scope(|| {
+            read_fleet(
+                &config.anchor(),
+                &config.fleet_key,
+                &config.doc.0,
+                kept,
+                fetched,
+            )
+        })
     })
     .await
     .map_err(|_| ReadFailure::Transport(TransportError::Failed))
@@ -1457,8 +1466,9 @@ async fn read_off_thread(
 async fn kept_still_opens(
     config: &AccountConfig,
     kept: Vec<FleetEntry>,
+    verified: &Arc<Mutex<VerifiedOnce>>,
 ) -> Result<bool, ReadFailure> {
-    let read = read_off_thread(config.clone(), kept, Vec::new()).await?;
+    let read = read_off_thread(config.clone(), kept, Vec::new(), Arc::clone(verified)).await?;
     Ok(read
         .refused
         .iter()

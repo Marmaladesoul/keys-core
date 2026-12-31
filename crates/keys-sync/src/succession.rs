@@ -558,6 +558,7 @@ impl<T: Transport> Ctx<T> {
     ) -> Result<FleetRead, VerbError> {
         let deadline = tokio::time::Instant::now() + self.tunables.fleet_follow_deadline;
         let mut fetching = Fetching::default();
+        let verified = Arc::default();
         loop {
             let input = ReadInput {
                 config: config.clone(),
@@ -574,6 +575,7 @@ impl<T: Transport> Ctx<T> {
                     writer: self.tunables.fleet_writer_allowance,
                     others: self.tunables.fleet_others_allowance,
                 },
+                verified: Arc::clone(&verified),
             };
             match fleet::read(Arc::clone(&self.transport), input).await {
                 Ok(outcome) => {

@@ -62,6 +62,7 @@ mod secret;
 pub mod session;
 pub mod sheet;
 pub mod vault_seal;
+pub mod verified_once;
 mod wire;
 
 pub use address::{AddressError, PairingAddress, sanitize_display_name};
