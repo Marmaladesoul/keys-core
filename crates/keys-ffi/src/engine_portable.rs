@@ -15,6 +15,7 @@ use crate::engine_error::EngineError;
 #[derive(uniffi::Object)]
 pub struct EnginePortableEntry {
     pub(crate) inner: Mutex<Option<keys_engine::PortableEntry>>,
+    modified_at: i64,
 }
 
 impl std::fmt::Debug for EnginePortableEntry {
@@ -25,7 +26,16 @@ impl std::fmt::Debug for EnginePortableEntry {
             .expect("EnginePortableEntry mutex poisoned");
         f.debug_struct("EnginePortableEntry")
             .field("consumed", &guard.is_none())
-            .finish()
+            .finish_non_exhaustive()
+    }
+}
+
+#[uniffi::export]
+impl EnginePortableEntry {
+    /// When the version exported was last modified (epoch milliseconds), for
+    /// [`crate::Engine::delete_moved_entry`]. Still there after the import.
+    pub fn modified_at(&self) -> i64 {
+        self.modified_at
     }
 }
 
@@ -33,6 +43,7 @@ impl EnginePortableEntry {
     /// Wrap a `keys-engine` portable entry for FFI transit.
     pub(crate) fn new(portable: keys_engine::PortableEntry) -> Self {
         Self {
+            modified_at: portable.modified_at(),
             inner: Mutex::new(Some(portable)),
         }
     }

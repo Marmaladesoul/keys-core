@@ -19,12 +19,11 @@
 #     moved straight back it still has them all.
 #   * copied: a copy is a new entry without history, and the original stays.
 #   * old UUID: why a moved entry gets a new one. Under its old UUID and with
-#     its own dates it is older than its own deletion record, so the next merge
-#     with a copy that holds the record deletes it.
+#     its own dates it is no newer than its own deletion record, so the next
+#     merge with a copy that holds the record deletes it.
 #
-# Not covered: an edit another device made before the move and hadn't synced.
-# The move takes the entry without it, and the deletion record is later than the
-# edit, so a merge drops it, as after any delete.
+# An edit another device made before the move and hadn't synced is
+# move-keeps-unseen-edit.sh's.
 #
 # Every check rebuilds the mirror, so it reads the vault file.
 

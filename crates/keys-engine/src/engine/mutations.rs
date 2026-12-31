@@ -526,6 +526,12 @@ impl Engine {
     pub fn delete_entry(&mut self, uuid: Uuid) -> Result<(), EngineError> {
         let now = self.now_ms();
         let outcome = mutations::delete_entry(&mut self.conn, uuid, now)?;
+        self.entry_deleted(uuid, &outcome);
+        Ok(())
+    }
+
+    /// What follows an entry's permanent deletion.
+    fn entry_deleted(&mut self, uuid: Uuid, outcome: &mutations::DeleteEntryOutcome) {
         // Entry gone → its parked conflict rows are orphans (Finding #11);
         // reconcile drops them so the badge doesn't haunt a deleted entry.
         crate::reconcile::sweep_conflict_rows_after_commit(self, uuid);
@@ -533,7 +539,31 @@ impl Engine {
             uuid,
             previous_group: outcome.previous_group,
         }]));
-        Ok(())
+    }
+
+    /// Delete the original of an entry that was moved to another vault, once
+    /// that vault is saved. `taken_modified_at` is the exported version's
+    /// [`PortableEntry::modified_at`]. Returns whether it was deleted: an
+    /// original with another modified date by then stays.
+    ///
+    /// The deletion record has that date too, so a merge keeps another replica's
+    /// copy only if it is dated later.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row matches.
+    /// - [`EngineError::Sqlite`] on delete failure.
+    pub fn delete_moved_entry(
+        &mut self,
+        uuid: Uuid,
+        taken_modified_at: i64,
+    ) -> Result<bool, EngineError> {
+        let outcome = mutations::delete_moved_entry(&mut self.conn, uuid, taken_modified_at)?;
+        let Some(outcome) = outcome else {
+            return Ok(false);
+        };
+        self.entry_deleted(uuid, &outcome);
+        Ok(true)
     }
 
     /// Move an entry to a different group.

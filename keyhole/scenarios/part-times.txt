@@ -102,6 +102,7 @@ lock-saves-first.sh 6
 lock-then-close.sh 8
 meta-recycle-bin-converges.sh 3
 mirror-predates-facets.sh 3
+move-keeps-unseen-edit.sh 25
 move-lww.sh 2
 move-propagates.sh 2
 move-to-another-vault.sh 9

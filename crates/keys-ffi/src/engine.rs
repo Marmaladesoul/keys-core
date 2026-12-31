@@ -938,6 +938,18 @@ impl Engine {
         self.with_engine_mut(|e| Ok(e.delete_entry(u)?))
     }
 
+    /// See [`keys_engine::Engine::delete_moved_entry`]: deletes the original
+    /// of an entry moved to another vault. Returns `false`, and keeps it, if it
+    /// has another modified date than the version exported.
+    pub fn delete_moved_entry(
+        &self,
+        uuid: String,
+        taken_modified_at: i64,
+    ) -> Result<bool, EngineError> {
+        let u = parse_uuid(&uuid, "entry")?;
+        self.with_engine_mut(|e| Ok(e.delete_moved_entry(u, taken_modified_at)?))
+    }
+
     pub fn move_entry(&self, uuid: String, new_group_uuid: String) -> Result<(), EngineError> {
         let u = parse_uuid(&uuid, "entry")?;
         let g = parse_uuid(&new_group_uuid, "group")?;

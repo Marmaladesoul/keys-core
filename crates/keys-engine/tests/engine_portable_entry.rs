@@ -144,6 +144,31 @@ fn a_moved_entry_brings_its_history_and_dates() {
     }
 }
 
+/// An original edited after the export stays.
+#[test]
+fn a_moved_entrys_original_is_deleted_only_as_the_version_taken() {
+    let (mut source, root, _dir) = engine_with_empty_vault();
+    let uuid = create_loaded_entry(&mut source, root, IconRef::Builtin(0));
+    let taken = source.export_entry(uuid).expect("export").modified_at();
+    assert_eq!(taken, source.entry(uuid).unwrap().unwrap().modified_at);
+
+    // Dates are in milliseconds.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    source
+        .set_attachment(uuid, "readme.txt", b"edited since")
+        .expect("edit");
+    assert!(!source.delete_moved_entry(uuid, taken).expect("refused"));
+    assert!(source.entry(uuid).expect("entry").is_some(), "it stays");
+
+    let taken = source.export_entry(uuid).expect("export").modified_at();
+    assert!(source.delete_moved_entry(uuid, taken).expect("deleted"));
+    assert!(source.entry(uuid).expect("entry").is_none());
+    assert!(matches!(
+        source.delete_moved_entry(uuid, taken).unwrap_err(),
+        keys_engine::EngineError::NotFound { entity: "entry" }
+    ));
+}
+
 #[test]
 fn importing_into_a_missing_group_is_refused() {
     let (mut engine, root, _dir) = engine_with_empty_vault();
