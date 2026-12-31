@@ -2098,6 +2098,11 @@ enum Command {
         /// when the user adds the vault back.
         #[arg(long, requires = "switched_on")]
         add_back: bool,
+        /// Before `--create` or `--switched-on`, let go of the records the
+        /// vault has here, which the account must not list, as a client
+        /// does with records none of the account's devices share.
+        #[arg(long, conflicts_with_all = ["join", "establish"])]
+        drop_records: bool,
         /// Act as a client killed after `--join`, `--switched-on` or a
         /// re-key taken up put the vault on a document and before it kept
         /// the document: keep nothing and end the run. The next run finds
@@ -2523,6 +2528,7 @@ async fn main() -> Result<()> {
             switch_off,
             switched_on,
             add_back,
+            drop_records,
             unrecorded,
             also_reads,
             decline_kdf,
@@ -2606,6 +2612,7 @@ async fn main() -> Result<()> {
                 switch_on,
                 switch_off,
                 add_back,
+                drop_records,
                 recording: if unrecorded {
                     sync_serve::Recording::Lose
                 } else {
