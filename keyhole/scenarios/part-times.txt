@@ -103,6 +103,7 @@ meta-recycle-bin-converges.sh 3
 mirror-predates-facets.sh 3
 move-lww.sh 2
 move-propagates.sh 2
+move-to-another-vault.sh 9
 move-within-bin.sh 4
 nil-root-stamped-identity.sh 6
 noop-save-no-history.sh 2

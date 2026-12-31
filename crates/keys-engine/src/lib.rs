@@ -59,7 +59,7 @@ pub use model::{
     Pagination, PermanentDelete, RecycleBinFilter, SaveOutcome, SearchScope, SmartFolder,
     StrengthBucket,
 };
-pub use portable::{PortableAttachment, PortableEntry};
+pub use portable::PortableEntry;
 pub use predicate::Predicate;
 pub use predicate_builtin::{
     BUILTIN_SMART_FOLDERS, BuiltinFolderIcon, BuiltinSmartFolder, BuiltinSmartFolderKind,

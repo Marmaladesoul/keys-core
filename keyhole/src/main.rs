@@ -1090,6 +1090,23 @@ enum Command {
         #[arg(long)]
         to: String,
     },
+    /// Move an entry to another vault, which opens with the same password and
+    /// keyfile: import it there, save that vault, and only then delete it
+    /// here. Prints its new UUID.
+    MoveEntryToVault {
+        /// Path to the .kdbx vault the entry is in.
+        vault: PathBuf,
+        /// UUID of the entry to move (see `list`).
+        uuid: String,
+        /// Path to the .kdbx vault to move it to.
+        target: PathBuf,
+        /// Group UUID there. Defaults to its root.
+        #[arg(long)]
+        to: Option<String>,
+        /// Add a copy there instead, and leave the entry here.
+        #[arg(long)]
+        copy: bool,
+    },
     /// Restore a recycled entry out of the bin, then persist.
     Restore {
         /// Path to the .kdbx vault.
@@ -3274,6 +3291,19 @@ async fn main() -> Result<()> {
             session.move_entry(&uuid, &to)?;
             session.finish().await?;
         }
+        Command::MoveEntryToVault {
+            vault,
+            uuid,
+            target,
+            to,
+            copy,
+        } => {
+            let source =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            let target =
+                Session::open(&target, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            source.move_entry_to_vault(&uuid, &target, to, copy).await?;
+        }
         Command::Restore { vault, uuid } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
@@ -4955,6 +4985,39 @@ impl Session {
             .move_entry(uuid.to_owned(), group_uuid.to_owned())
             .map_err(|e| anyhow::anyhow!("move_entry: {e:?}"))?;
         println!("moved {uuid} to {group_uuid} and saved to disk");
+        Ok(())
+    }
+
+    /// Move `uuid` to the vault `target` has open, or copy it there.
+    async fn move_entry_to_vault(
+        &self,
+        uuid: &str,
+        target: &Session,
+        group: Option<String>,
+        copy: bool,
+    ) -> Result<()> {
+        let group = match group {
+            Some(group) => group,
+            None => target.root_uuid()?,
+        };
+        let portable = self
+            .engine
+            .export_entry(uuid.to_owned())
+            .map_err(|e| anyhow::anyhow!("export_entry: {e:?}"))?;
+        let imported = if copy {
+            target.engine.import_entry(portable, group)
+        } else {
+            target.engine.import_moved_entry(portable, group)
+        }
+        .map_err(|e| anyhow::anyhow!("import: {e:?}"))?;
+        target.finish().await?;
+        if !copy {
+            self.engine
+                .delete_entry(uuid.to_owned())
+                .map_err(|e| anyhow::anyhow!("delete_entry: {e:?}"))?;
+            self.finish().await?;
+        }
+        println!("{imported}");
         Ok(())
     }
 

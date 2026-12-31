@@ -717,13 +717,47 @@ fn load_history(conn: &Connection) -> Result<HashMap<Uuid, Vec<HistorySnapshotIo
     Ok(out)
 }
 
+/// One entry's history snapshots, oldest first.
+pub(crate) fn load_entry_history(
+    conn: &Connection,
+    entry_uuid: Uuid,
+) -> Result<Vec<HistorySnapshotIo>, EngineError> {
+    conn.prepare(
+        "SELECT snapshot_json FROM entry_history WHERE entry_uuid = ?1 ORDER BY history_index",
+    )?
+    .query_map([entry_uuid.to_string()], |row| row.get::<_, String>(0))?
+    .map(|json| {
+        serde_json::from_str(&json?).map_err(|e| EngineError::Projection(ProjectionError::Json(e)))
+    })
+    .collect()
+}
+
+/// Rebuild an entry from the snapshot of it as it is now and those of its
+/// history, oldest first. See [`snapshot_to_entry`] for the rest.
+pub(crate) fn snapshots_to_entry(
+    entry_uuid: Uuid,
+    live: &HistorySnapshotIo,
+    history: &[HistorySnapshotIo],
+    session_key: &SessionKey,
+    conn: &Connection,
+    binary_pool: &mut Vec<Binary>,
+    sha_to_ref: &mut HashMap<[u8; 32], u32>,
+) -> Result<Entry, EngineError> {
+    let mut rebuild = |snap: &HistorySnapshotIo| {
+        snapshot_to_entry(entry_uuid, snap, session_key, conn, binary_pool, sha_to_ref)
+    };
+    let mut entry = rebuild(live)?;
+    entry.history = history.iter().map(rebuild).collect::<Result<_, _>>()?;
+    Ok(entry)
+}
+
 /// Rebuild one [`HistorySnapshotIo`] record into an [`Entry`] — the single
 /// inverse of [`HistorySnapshotIo::from_entry`]. Protected fields are
 /// unsealed under `session_key`; attachments resolve by sha through
 /// `attachment_blob` into `binary_pool` (deduplicated via `sha_to_ref`).
 /// The result carries no `<History>` and no location (a snapshot is a
-/// content revision, not a placement); a caller rebuilding a whole entry
-/// attaches those itself (see [`crate::conflict_rows`]).
+/// content revision, not a placement); [`snapshots_to_entry`] rebuilds a
+/// whole entry, history included.
 pub(crate) fn snapshot_to_entry(
     entry_uuid: Uuid,
     snap: &HistorySnapshotIo,

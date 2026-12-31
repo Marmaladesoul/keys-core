@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::error::{EngineError, IngestError, ProjectionError};
 use crate::history_snapshot::HistorySnapshotIo;
 use crate::ingest::store_attachment_blobs;
-use crate::projection::snapshot_to_entry;
+use crate::projection::snapshots_to_entry;
 use crate::reconcile::Owner;
 
 /// The `conflict_entry.entry_json` record: a peer's whole entry, as the
@@ -37,7 +37,8 @@ use crate::reconcile::Owner;
 /// resolver splices "theirs" into local's placement.
 ///
 /// The snapshot's derived fields (`url_host`, password strength) ride along
-/// unread: the rebuild reads only what [`snapshot_to_entry`] restores.
+/// unread: the rebuild reads only what [`crate::projection::snapshot_to_entry`]
+/// restores.
 ///
 /// The record is local-only, and the shape carries no back-compat defaults. A
 /// peer's is re-derivable: the next ingest from that peer rewrites it. The
@@ -228,16 +229,15 @@ pub(crate) fn reconstruct_peer_entry(
             .entry(Sha256::digest(&bin.data).into())
             .or_insert(idx);
     }
-    let mut rebuild = |snap: &HistorySnapshotIo| {
-        snapshot_to_entry(uuid, snap, session_key, conn, binary_pool, &mut sha_to_ref)
-    };
-    let mut entry = rebuild(&record.entry)?;
-    entry.history = record
-        .history
-        .iter()
-        .map(&mut rebuild)
-        .collect::<Result<_, _>>()?;
-    Ok(entry)
+    snapshots_to_entry(
+        uuid,
+        &record.entry,
+        &record.history,
+        session_key,
+        conn,
+        binary_pool,
+        &mut sha_to_ref,
+    )
 }
 
 /// Drop ONE owner's conflict rows for `entry_uuid`, leaving any other

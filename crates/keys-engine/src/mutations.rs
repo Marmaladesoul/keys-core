@@ -106,7 +106,7 @@ pub(crate) struct DeleteGroupOutcome {
 }
 
 /// Acquire one session key for the duration of a single mutation.
-fn session_key(protector: &dyn FieldProtector) -> Result<SessionKey, EngineError> {
+pub(crate) fn session_key(protector: &dyn FieldProtector) -> Result<SessionKey, EngineError> {
     protector
         .acquire_session_key()
         .map_err(|e| EngineError::SessionKey(e.to_string()))
@@ -341,7 +341,7 @@ pub(crate) fn ensure_attachments_fit(
 /// added: the entries, their history and the framing. 5,000 entries come to
 /// about 4 MB. A vault that needs more than this is still held to the limit
 /// when it's saved.
-const XML_ALLOWANCE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const XML_ALLOWANCE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Refuse ([`EngineError::VaultTooLarge`]) if adding the attachments `adding`
 /// would leave the vault more than its file has room for: `limit` bytes, less
@@ -679,7 +679,7 @@ fn refuse_reserved_field_name(name: &str) -> Result<(), EngineError> {
 /// one is to remove the attachment. The carry-forward and removal paths are
 /// exempt and do NOT pass through here: removal (`apply_attachment_remove`),
 /// history restore, peer ingest, and import of an entry from another vault
-/// (`apply_attachment_put_carried`). So an entry that already holds such a name
+/// ([`crate::portable`]). So an entry that already holds such a name
 /// still saves, can still have the attachment removed, and can still be moved
 /// to another vault — though its own KDBX save still strips the character, as
 /// it did before this guard existed; the guard only stops a NEW unstorable name
@@ -895,28 +895,18 @@ fn write_new_entry_fields(
 /// was written, computed inside the transaction before the commit — so a
 /// committed create never fails on a post-commit read, which would leave
 /// the caller without a uuid and risk a duplicate on retry.
-///
-/// `carry_attachment_names` selects the attachment-name policy for `edits.put`:
-/// `false` (the normal create) refuses an unstorable name, `true` carries it
-/// forward unchecked for a cross-vault import of an entry that already holds it
-/// (see [`apply_attachment_put_carried`]). `expires_at`, when set, is written
-/// inside the same transaction so the whole entry — fields, attachments and
-/// expiry — lands all-or-none.
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 pub(crate) fn create_entry_with_attachments(
     conn: &mut Connection,
     fingerprint_key: &[u8; 32],
     protector: &dyn FieldProtector,
     group_uuid: Uuid,
-    mut fields: NewEntryFields,
-    custom_icon_png: Option<&[u8]>,
+    fields: NewEntryFields,
     edits: AttachmentEdits,
     now: i64,
     new_uuid: Uuid,
-    carry_attachment_names: bool,
-    expires_at: Option<i64>,
     limit: usize,
-) -> Result<(Uuid, EntryRevision, bool), EngineError> {
+) -> Result<(Uuid, EntryRevision), EngineError> {
     for cf in &fields.custom_fields {
         refuse_reserved_field_name(&cf.name)?;
     }
@@ -936,19 +926,6 @@ pub(crate) fn create_entry_with_attachments(
     let adding: Vec<&[u8]> = edits.put.iter().map(|a| a.bytes.as_slice()).collect();
     ensure_room_for(&tx, &adding, limit)?;
 
-    // Rehome a carried custom icon inside this transaction, so a create that
-    // fails below rolls the icon row back too rather than orphaning it in the
-    // content-addressed pool. Only when the caller both asks for a custom icon
-    // and supplies its bytes; a `Custom` icon with no bytes names one already
-    // in this vault's pool and is written as-is.
-    let icon_inserted = if let (IconRef::Custom(_), Some(png)) = (&fields.icon, custom_icon_png) {
-        let (uuid, inserted) = crate::meta::add_custom_icon_dedup(&tx, png)?;
-        fields.icon = IconRef::Custom(uuid);
-        inserted
-    } else {
-        false
-    };
-
     write_new_entry_fields(
         &tx,
         fingerprint_key,
@@ -958,32 +935,15 @@ pub(crate) fn create_entry_with_attachments(
         &fields,
         now,
     )?;
-    // `write_new_entry_fields` writes a null expiry; set it in the same
-    // transaction when the caller carries one, clamped as `update_entry` does.
-    if let Some(expiry) = expires_at {
-        tx.execute(
-            "UPDATE entry SET expires_at = ?1 WHERE uuid = ?2",
-            params![clamp_ms_to_kdbx_range(expiry), entry_uuid_str],
-        )?;
-    }
     for attachment in &edits.put {
-        if carry_attachment_names {
-            apply_attachment_put_carried(
-                &tx,
-                &entry_uuid_str,
-                &attachment.name,
-                &attachment.bytes,
-            )?;
-        } else {
-            apply_attachment_put(&tx, &entry_uuid_str, &attachment.name, &attachment.bytes)?;
-        }
+        apply_attachment_put(&tx, &entry_uuid_str, &attachment.name, &attachment.bytes)?;
     }
 
     // The revision of exactly what this call wrote, read in the transaction
     // before the commit, with the session key already held.
     let revision = read_entry_content(&tx, &entry_uuid_str, &session)?.revision(fingerprint_key);
     tx.commit()?;
-    Ok((new_uuid, revision, icon_inserted))
+    Ok((new_uuid, revision))
 }
 
 fn insert_tags(tx: &Transaction<'_>, entry_uuid: &str, tags: &[String]) -> Result<(), EngineError> {
@@ -1377,23 +1337,6 @@ fn attachment_exists(
         .is_some())
 }
 
-#[cfg(test)]
-thread_local! {
-    // Test-only failure injection for `apply_attachment_put_carried`: when set
-    // to a name, the next put of that name returns an error. See
-    // `arm_attachment_put_failure`.
-    static FAIL_ATTACHMENT_PUT_NAMED: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Test-only: arm `apply_attachment_put_carried` to fail the next put of the
-/// attachment named `name`, so a test can force a mid-transaction attachment
-/// failure and prove the whole create rolls back.
-#[cfg(test)]
-pub(crate) fn arm_attachment_put_failure(name: &str) {
-    FAIL_ATTACHMENT_PUT_NAMED.with(|c| *c.borrow_mut() = Some(name.to_owned()));
-}
-
 /// Add or replace an attachment on `uuid_str` within `tx`: the blob joins
 /// the content-addressed pool (dedup'd by SHA-256) and the per-entry link
 /// row is upserted by name. The caller owns the transaction, the history
@@ -1407,41 +1350,9 @@ fn apply_attachment_put(
     // The one place every add/replace of a NEW, caller-supplied name is gated:
     // an unstorable name is refused here before any write, so it can never
     // reach the KDBX and be silently stripped (and collapsed onto another
-    // name). Removal, and the carry-forward paths below, are separate.
+    // name). Removal, and the paths that take a name an entry already holds
+    // (see `refuse_unstorable_attachment_name`), are separate.
     refuse_unstorable_attachment_name(name)?;
-    apply_attachment_put_carried(tx, uuid_str, name, bytes)
-}
-
-/// Add or replace an attachment WITHOUT the storable-name guard, for a path
-/// that carries an already-stored name forward rather than minting a fresh
-/// one: importing an entry from another vault, the same exemption that
-/// history-restore and peer-ingest already have. A name another tool wrote is
-/// data to relocate faithfully, not a new name to police — and the file's own
-/// save normalises it on the KDBX side exactly as it would for any name the
-/// entry already held. Callers that take a name from the user must go through
-/// [`apply_attachment_put`], which guards first. Across the FFI the carrier is
-/// opaque and minted only by `export_entry`, so a client can't reach this with a
-/// hand-made name; only an in-crate caller building a `PortableEntry` directly
-/// can, and it owns that choice.
-fn apply_attachment_put_carried(
-    tx: &Transaction<'_>,
-    uuid_str: &str,
-    name: &str,
-    bytes: &[u8],
-) -> Result<(), EngineError> {
-    #[cfg(test)]
-    {
-        // Test-only: when armed with this name, fail here so a test can prove a
-        // mid-transaction attachment failure rolls the whole create back (no
-        // partial entry). One-shot, self-disarming; compiled out of release.
-        let armed = FAIL_ATTACHMENT_PUT_NAMED.with(|c| c.borrow().as_deref() == Some(name));
-        if armed {
-            FAIL_ATTACHMENT_PUT_NAMED.with(|c| *c.borrow_mut() = None);
-            return Err(EngineError::Serialise(
-                "injected attachment-put failure (test)".to_owned(),
-            ));
-        }
-    }
     let sha = Sha256::digest(bytes);
     let sha_bytes: &[u8] = sha.as_slice();
     let size_i64 = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
@@ -2831,7 +2742,7 @@ fn protected_field_names(
 /// engine's session key, and the new history JSON inherits that
 /// cipher chain, so no unwrap/re-wrap is needed here.
 #[allow(clippy::too_many_lines)]
-fn build_live_snapshot(
+pub(crate) fn build_live_snapshot(
     tx: &Transaction<'_>,
     uuid_str: &str,
 ) -> Result<HistorySnapshotIo, EngineError> {
@@ -4574,12 +4485,9 @@ mod tests {
                 &protector,
                 root,
                 new_fields("New"),
-                None,
                 edits,
                 1,
                 Uuid::new_v4(),
-                false,
-                None,
                 limit_with_room(ROOM),
             )
             .map(|_| ()),
@@ -4718,12 +4626,9 @@ mod tests {
             &protector,
             root,
             new_fields("New"),
-            None,
             edits,
             1,
             Uuid::new_v4(),
-            false,
-            None,
             limit_with_room(1000),
         );
         assert!(res.is_err(), "the aborted write fails the create");
@@ -4749,15 +4654,12 @@ mod tests {
             &protector,
             root,
             new_fields("New"),
-            None,
             AttachmentEdits {
                 put: Vec::new(),
                 remove: vec!["ghost".to_owned()],
             },
             1,
             Uuid::new_v4(),
-            false,
-            None,
             limit_with_room(1000),
         );
         assert!(
@@ -4786,7 +4688,6 @@ mod tests {
             &protector,
             root,
             new_fields("New"),
-            None,
             AttachmentEdits {
                 put: vec![
                     crate::model::NewAttachment {
@@ -4802,8 +4703,6 @@ mod tests {
             },
             1,
             Uuid::new_v4(),
-            false,
-            None,
             limit_with_room(1000),
         );
         assert!(
@@ -5026,273 +4925,9 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_whose_attachments_dont_all_fit_is_not_imported() {
-        const ROOM: usize = 10;
-        let (mut conn, _) = bare_db_with_entry();
-        let root: String = conn
-            .query_row("SELECT uuid FROM \"group\"", [], |r| r.get(0))
-            .unwrap();
-        let root = Uuid::parse_str(&root).unwrap();
-        let import = |conn: &mut Connection, second: &[u8]| {
-            let attachment = |name: &str, bytes: &[u8]| crate::portable::PortableAttachment {
-                name: name.to_owned(),
-                bytes: bytes.to_vec(),
-                mime: None,
-            };
-            let entry = crate::portable::PortableEntry {
-                title: "t".into(),
-                username: String::new(),
-                url: String::new(),
-                notes: String::new(),
-                icon: IconRef::Builtin(0),
-                tags: Vec::new(),
-                created_at: None,
-                modified_at: None,
-                accessed_at: None,
-                last_used_at: None,
-                expires_at: None,
-                custom_fields: Vec::new(),
-                password: SecretString::from("p"),
-                protected_fields: Vec::new(),
-                attachments: vec![attachment("a", b"123456"), attachment("b", second)],
-                custom_icon_png: None,
-            };
-            crate::portable::import_entry(
-                conn,
-                &[0; 32],
-                &FixedProtector([7; 32]),
-                root,
-                entry,
-                1,
-                Uuid::new_v4(),
-                limit_with_room(ROOM),
-            )
-            .map(|_| ())
-        };
-        assert_refused(import(&mut conn, b"abcde"), 11, ROOM);
-        assert_eq!(count(&conn, "entry"), 1, "nothing of the entry arrived");
-        import(&mut conn, b"abcd").expect("fits exactly");
-        assert_eq!(count(&conn, "entry_attachment"), 2);
-    }
-
-    #[test]
-    fn a_size_refused_import_leaves_no_custom_icon_row() {
-        const ROOM: usize = 10;
-        let (mut conn, _) = bare_db_with_entry();
-        let root = root_group(&conn);
-        assert_eq!(count(&conn, "meta_custom_icon"), 0, "the pool starts empty");
-        // A carrier with a custom icon and an attachment that overflows the
-        // vault. The icon is rehomed inside the create-entry transaction, so a
-        // refused import — the in-transaction room check rejects the oversized
-        // attachment before the icon is written — strands no orphan icon.
-        let mut entry = importable(vec![att("big", &[0_u8; 20])]);
-        entry.icon = IconRef::Custom(Uuid::new_v4());
-        entry.custom_icon_png = Some(b"icon-bytes".to_vec());
-        let res = crate::portable::import_entry(
-            &mut conn,
-            &[0; 32],
-            &FixedProtector([7; 32]),
-            root,
-            entry,
-            1,
-            Uuid::new_v4(),
-            limit_with_room(ROOM),
-        );
-        assert!(matches!(res, Err(EngineError::VaultTooLarge(_))), "{res:?}");
-        assert_eq!(
-            count(&conn, "meta_custom_icon"),
-            0,
-            "a size-refused import writes no icon row"
-        );
-    }
-
-    #[test]
-    fn a_reserved_field_refused_import_leaves_no_custom_icon_row() {
-        // A carrier with a custom icon and a custom field that takes a standard
-        // field's name. The create is refused, and because the icon is now
-        // rehomed inside that same transaction it strands no orphan row in the
-        // pool — before the rehoming moved in-transaction the icon committed
-        // first and was left behind here.
-        let (mut conn, _) = bare_db_with_entry();
-        let root = root_group(&conn);
-        assert_eq!(count(&conn, "meta_custom_icon"), 0, "the pool starts empty");
-        let mut entry = importable(Vec::new());
-        entry.icon = IconRef::Custom(Uuid::new_v4());
-        entry.custom_icon_png = Some(b"icon-bytes".to_vec());
-        entry.custom_fields = vec![("Title".to_owned(), "x".to_owned())];
-        let res = crate::portable::import_entry(
-            &mut conn,
-            &[0; 32],
-            &FixedProtector([7; 32]),
-            root,
-            entry,
-            1,
-            Uuid::new_v4(),
-            limit_with_room(10_000),
-        );
-        assert!(
-            matches!(res, Err(EngineError::ReservedFieldName { .. })),
-            "{res:?}"
-        );
-        assert_eq!(
-            count(&conn, "meta_custom_icon"),
-            0,
-            "a refused import writes no icon row"
-        );
-    }
-
-    /// The rehomed custom icon rolls back with a create that fails AFTER the
-    /// in-transaction icon insert. The sibling "refused import" tests above
-    /// refuse before the icon is inserted (an oversized attachment, a reserved
-    /// field name), so they prove "no orphan"; this forces a failure INSIDE the
-    /// transaction and so proves the rollback.
-    ///
-    /// The lever is a duplicate entry UUID: `create_entry_with_attachments`
-    /// inserts the deduped custom icon first, then inserts the entry row, which
-    /// collides with the entry already in the vault and aborts — rolling the
-    /// whole transaction, icon row included, back.
-    #[test]
-    fn a_duplicate_uuid_create_rolls_the_rehomed_custom_icon_back() {
-        let (mut conn, existing) = bare_db_with_entry();
-        let root = root_group(&conn);
-        assert_eq!(count(&conn, "meta_custom_icon"), 0, "the pool starts empty");
-        let existing = Uuid::parse_str(&existing).expect("parse the existing entry's uuid");
-
-        // A carrier with a custom icon, imported under the UUID of the entry
-        // already in the vault. The icon is rehomed inside the create-entry
-        // transaction, then the entry-row insert collides on the primary key.
-        let mut entry = importable(Vec::new());
-        entry.icon = IconRef::Custom(Uuid::new_v4());
-        entry.custom_icon_png = Some(b"icon-bytes".to_vec());
-        let res = crate::portable::import_entry(
-            &mut conn,
-            &[0; 32],
-            &FixedProtector([7; 32]),
-            root,
-            entry,
-            1,
-            existing,
-            limit_with_room(10_000),
-        );
-        assert!(
-            matches!(res, Err(EngineError::Sqlite(_))),
-            "a duplicate-UUID create must fail on the entry insert: {res:?}",
-        );
-        assert_eq!(
-            count(&conn, "meta_custom_icon"),
-            0,
-            "the failed create rolled the rehomed icon row back",
-        );
-    }
-
-    // Build a minimal importable carrier with the given attachments.
-    #[cfg(test)]
-    fn importable(
-        attachments: Vec<crate::portable::PortableAttachment>,
-    ) -> crate::portable::PortableEntry {
-        crate::portable::PortableEntry {
-            title: "t".into(),
-            username: String::new(),
-            url: String::new(),
-            notes: String::new(),
-            icon: IconRef::Builtin(0),
-            tags: Vec::new(),
-            created_at: None,
-            modified_at: None,
-            accessed_at: None,
-            last_used_at: None,
-            expires_at: None,
-            custom_fields: Vec::new(),
-            password: SecretString::from("p"),
-            protected_fields: Vec::new(),
-            attachments,
-            custom_icon_png: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn root_group(conn: &Connection) -> Uuid {
-        let root: String = conn
-            .query_row("SELECT uuid FROM \"group\"", [], |r| r.get(0))
-            .unwrap();
-        Uuid::parse_str(&root).unwrap()
-    }
-
-    #[cfg(test)]
-    fn att(name: &str, bytes: &[u8]) -> crate::portable::PortableAttachment {
-        crate::portable::PortableAttachment {
-            name: name.to_owned(),
-            bytes: bytes.to_vec(),
-            mime: None,
-        }
-    }
-
-    #[test]
-    fn a_late_attachment_failure_during_import_writes_nothing() {
-        let (mut conn, _) = bare_db_with_entry();
-        let root = root_group(&conn);
-        let entry = importable(vec![att("a", b"first"), att("boom", b"second")]);
-        // The import writes its entry and first attachment, then "boom" fails
-        // inside the same transaction — the whole thing must roll back.
-        let before = count(&conn, "entry");
-        arm_attachment_put_failure("boom");
-        let res = crate::portable::import_entry(
-            &mut conn,
-            &[0; 32],
-            &FixedProtector([7; 32]),
-            root,
-            entry,
-            1,
-            Uuid::new_v4(),
-            limit_with_room(10_000),
-        );
-        assert!(matches!(res, Err(EngineError::Serialise(_))), "{res:?}");
-        assert_eq!(
-            count(&conn, "entry"),
-            before,
-            "the half-imported entry rolled back"
-        );
-        assert_eq!(
-            count(&conn, "entry_attachment"),
-            0,
-            "its first attachment rolled back too"
-        );
-    }
-
-    #[test]
-    fn an_entry_with_an_unstorable_attachment_name_still_imports() {
-        let bad = "bad\u{1}.txt";
-        let (mut conn, _) = bare_db_with_entry();
-        let root = root_group(&conn);
-        let entry = importable(vec![att(bad, b"x")]);
-        // A guarded add would refuse this name; import carries it forward like
-        // history-restore and peer-ingest, so a legacy-named entry can still
-        // be moved between vaults.
-        crate::portable::import_entry(
-            &mut conn,
-            &[0; 32],
-            &FixedProtector([7; 32]),
-            root,
-            entry,
-            1,
-            Uuid::new_v4(),
-            limit_with_room(10_000),
-        )
-        .expect("import carries an already-stored name forward");
-        let held: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM entry_attachment WHERE attachment_name = ?1",
-                params![bad],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(held, 1, "the carried name is stored verbatim");
-    }
-
-    #[test]
     fn creating_with_an_unstorable_attachment_name_is_refused() {
         let (mut conn, _) = bare_db_with_entry();
-        let root = root_group(&conn);
+        let root = root_of(&conn);
         let key = [0; 32];
         let protector = FixedProtector([7; 32]);
         let before = count(&conn, "entry");
@@ -5304,7 +4939,6 @@ mod tests {
             &protector,
             root,
             new_fields("New"),
-            None,
             AttachmentEdits {
                 put: vec![crate::model::NewAttachment {
                     name: "bad\u{1}.txt".to_owned(),
@@ -5314,8 +4948,6 @@ mod tests {
             },
             1,
             Uuid::new_v4(),
-            false,
-            None,
             limit_with_room(10_000),
         );
         assert!(
