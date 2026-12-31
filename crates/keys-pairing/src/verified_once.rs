@@ -28,9 +28,11 @@ use sha2::{Digest, Sha256};
 use crate::hybrid::SigPublic;
 use crate::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 
-/// How many good signatures one reader remembers: twice the most entries a
-/// fleet document's read takes, so the whole of one read and the next stay
-/// in. 32 bytes each.
+/// How many good signatures one reader remembers, 32 bytes each. An account
+/// at its limits (16 devices, 50 vaults, each vault held by every device)
+/// has about 900 records carrying about 1,000 distinct signatures (an
+/// enrolment carries several). This holds eight times that, room for the
+/// records replaced over a long session, before it starts again; 256 KB.
 pub const MAX_VERIFIED: usize = 8_192;
 
 /// How many parsed signing keys one read keeps: two full accounts' devices
@@ -63,7 +65,7 @@ struct Restore<'a>(&'a mut VerifiedOnce);
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
         if let Some(mut memory) = ACTIVE.take() {
-            memory.keys.clear();
+            memory.keys = HashMap::new();
             *self.0 = memory;
         }
     }
@@ -83,8 +85,8 @@ impl VerifiedOnce {
     }
 
     /// How many good signatures it remembers.
-    #[must_use]
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.good.len()
     }
 
@@ -183,13 +185,13 @@ mod tests {
     }
 
     #[test]
-    fn a_good_signature_is_remembered_and_taken_from_memory() {
+    fn a_good_signature_is_remembered_once_and_found_again() {
         let device = signer();
         let signature = sign(&device, RECORD);
         let mut memory = VerifiedOnce::default();
         assert!(memory.scope(|| STATEMENT.verify(&key_of(&device), RECORD, &signature)));
         assert_eq!(memory.len(), 1);
-        assert!(memory.keys.is_empty(), "a parsed key outlasted its read");
+        assert_eq!(memory.keys.capacity(), 0, "a parsed key outlasted its read");
         assert!(memory.scope(|| STATEMENT.verify(&key_of(&device), RECORD, &signature)));
         assert_eq!(memory.len(), 1);
     }
@@ -294,6 +296,54 @@ mod tests {
         }));
         assert!(memory.scope(|| STATEMENT.verify(&key_of(&device), RECORD, &signature)));
         assert_eq!(memory.len(), 1);
+    }
+
+    /// A remembered signature changed in either half, or checked under its
+    /// key changed in either half, is checked in full and refused: the
+    /// signature and the key are both part of what is remembered.
+    #[test]
+    fn a_remembered_record_with_either_half_changed_is_refused() {
+        let device = signer();
+        let key = key_of(&device);
+        let signature = sign(&device, RECORD);
+        let mut memory = VerifiedOnce::default();
+        assert!(memory.scope(|| STATEMENT.verify(&key, RECORD, &signature)));
+        // ML-DSA's half comes first in both, Ed25519's last.
+        for at in [0, SIGNATURE_BYTES - 1] {
+            let mut changed = signature;
+            changed[at] ^= 1;
+            assert!(
+                !memory.scope(|| STATEMENT.verify(&key, RECORD, &changed)),
+                "a signature changed at byte {at} was taken as proven"
+            );
+        }
+        for at in [0, SIGNING_PUBLIC_KEY_BYTES - 1] {
+            let mut changed = key;
+            changed[at] ^= 1;
+            assert!(
+                !memory.scope(|| STATEMENT.verify(&changed, RECORD, &signature)),
+                "a key changed at byte {at} was taken as proven"
+            );
+        }
+        assert_eq!(memory.len(), 1);
+    }
+
+    /// One read with more signers than [`MAX_PARSED_KEYS`] keeps no more
+    /// parsed keys than that.
+    #[test]
+    fn a_read_keeps_at_most_its_bound_of_parsed_keys() {
+        let mut memory = VerifiedOnce::default();
+        let most = memory.scope(|| {
+            let mut most = 0;
+            for _ in 0..=MAX_PARSED_KEYS {
+                let device = signer();
+                assert!(STATEMENT.verify(&key_of(&device), RECORD, &sign(&device, RECORD)));
+                most = most.max(ACTIVE.with_borrow(|a| a.as_ref().map_or(0, |m| m.keys.len())));
+            }
+            most
+        });
+        assert!(most <= MAX_PARSED_KEYS, "{most} keys kept");
+        assert_eq!(memory.len(), MAX_PARSED_KEYS + 1);
     }
 
     /// The bytes [`STATEMENT`] signs over `fields`.
