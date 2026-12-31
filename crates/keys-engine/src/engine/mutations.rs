@@ -18,7 +18,7 @@ use crate::model::{
     NewEntryFields, NewGroupFields, PermanentDelete, SaveOutcome,
 };
 use crate::mutations::{self, RecycleEntryOutcome};
-use crate::portable::PortableEntry;
+use crate::portable::{ImportAs, PortableEntry};
 
 use super::Engine;
 
@@ -109,126 +109,115 @@ impl Engine {
     ) -> Result<CreatedEntry, EngineError> {
         let now = self.now_ms();
         let new_uuid = self.next_uuid();
-        let (uuid, revision, _) = mutations::create_entry_with_attachments(
+        let (uuid, revision) = mutations::create_entry_with_attachments(
             &mut self.conn,
             &self.fingerprint_key,
             &*self.field_protector,
             group_uuid,
             fields,
-            None,
             attachments,
             now,
             new_uuid,
-            false,
-            None,
             DEFAULT_LIMIT_BYTES,
         )?;
         self.emit(ChangeEvent::EntriesAdded(vec![uuid]));
         Ok(CreatedEntry { uuid, revision })
     }
 
-    /// Serialise an entry into a [`PortableEntry`] suitable for
-    /// importing into a different (or the same) database via
-    /// [`Engine::import_entry`].
-    ///
-    /// Read-only on the source: reveals every protected field through
-    /// this engine's [`keepass_core::protector::FieldProtector`], copies attachment bytes out of
-    /// the content-addressed pool, and — when the entry references a
-    /// custom icon — pulls the icon's PNG bytes so the target can
-    /// rehome it under its own UUID rather than inheriting a dangling
-    /// reference into a pool it doesn't share.
-    ///
-    /// The carrier is **in-process only**: it isn't serialised across
-    /// the wire and the protected-field plaintext sits in
-    /// [`SecretString`]s that zero on drop. The
-    /// expected flow is
-    /// `source.export_entry(uuid)` → `target.import_entry(carrier, …)` →
-    /// `source.delete_entry(uuid)` in one breath.
+    /// Read an entry whole into a [`PortableEntry`], for another vault (or
+    /// this one) to import: every field, its history, its dates, what other
+    /// apps keep on it, and the attachments and custom icons it refers to.
+    /// Changes nothing here. See [`crate::portable`] for how to move an entry.
     ///
     /// # Errors
     ///
-    /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row
-    ///   matches.
-    /// - [`EngineError::Reveal`] if any protected-field unwrap fails.
+    /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row matches.
+    /// - [`EngineError::Projection`] if a stored version or secret can't be
+    ///   read.
+    /// - [`EngineError::SessionKey`] if the session key isn't available.
     /// - [`EngineError::Sqlite`] on query failure.
     pub fn export_entry(&self, entry_uuid: Uuid) -> Result<PortableEntry, EngineError> {
         crate::portable::export_entry(&self.conn, &*self.field_protector, entry_uuid)
     }
 
-    /// Insert a [`PortableEntry`] (produced by [`Engine::export_entry`])
-    /// under `target_group_uuid` as a brand new entry. Returns the
-    /// freshly-minted UUID.
+    /// Add a copy of an exported entry to the group `target_group_uuid`: a
+    /// new entry, made now, with no history. Returns its UUID.
     ///
-    /// Reuses the same atomic core as [`Engine::create_entry`] so the
-    /// fields, expiry and every attachment land in one transaction —
-    /// all of it or none of it. Derived columns (URL host, password
-    /// strength, fingerprint, `has_totp`) are recomputed against the
-    /// target's per-vault fingerprint key and every protected slot is
-    /// re-sealed under the target's
-    /// [`keepass_core::protector::FieldProtector`].
-    ///
-    /// Attachment names ride through verbatim, including any a fresh add
-    /// would refuse as unstorable: a move must not drop a file the
-    /// source vault already holds (same exemption as history restore and
-    /// peer ingest). Field keys are still validated, so a reserved key
-    /// refuses the move before any entry data is written.
-    ///
-    /// **Custom-icon rehoming.** If the carrier ferries
-    /// `custom_icon_png` bytes, they land in the target's icon pool
-    /// via SHA-256 dedup ([`Engine::add_custom_icon`]); the resulting
-    /// entry's `icon_custom_uuid` points at the target's pool. A
-    /// carrier with `IconRef::Custom` but no PNG is rejected with
-    /// [`EngineError::NotFound`] (`entity = "custom_icon"`) — silently
-    /// downgrading would corrupt the user's intent.
-    ///
-    /// **Timestamps.** `created_at` / `modified_at` / `accessed_at`
-    /// stamp `now` (matching `create_entry`'s usual semantics);
-    /// `expires_at` is preserved when present.
-    ///
-    /// Emits [`ChangeEvent::EntriesAdded`] for the new uuid (via
-    /// `create_entry_with_attachments`), and — when the icon pool grew —
-    /// [`ChangeEvent::MetaUpdated`] for `meta.custom_icons`.
+    /// Everything else comes with it, as
+    /// [`import_moved_entry`](Self::import_moved_entry) describes, and it
+    /// refuses the same things.
     ///
     /// # Errors
     ///
-    /// - [`EngineError::NotFound`] (`entity = "group"`) if
-    ///   `target_group_uuid` doesn't match a group row in the target.
-    /// - [`EngineError::NotFound`] (`entity = "custom_icon"`) if the
-    ///   carrier promised a custom icon but didn't supply its bytes.
-    /// - [`EngineError::ReservedFieldName`] if a carried field key is one
-    ///   the model reserves; the move is refused before anything is written
-    ///   (the custom icon is rehomed inside the create transaction).
-    /// - [`EngineError::ConflictingAttachmentEdit`] if the carrier names
-    ///   the same attachment twice.
-    /// - [`EngineError::VaultTooLarge`] if its attachments don't fit;
-    ///   nothing is written.
-    /// - [`EngineError::Wrap`] / [`EngineError::SessionKey`] on wrap
-    ///   failure.
-    /// - [`EngineError::Sqlite`] on insert failure.
+    /// Those of [`import_moved_entry`](Self::import_moved_entry).
     pub fn import_entry(
         &mut self,
         portable: PortableEntry,
         target_group_uuid: Uuid,
     ) -> Result<Uuid, EngineError> {
+        self.import_portable(portable, target_group_uuid, ImportAs::Copy)
+    }
+
+    /// Add an exported entry to the group `target_group_uuid` as the same
+    /// entry, moved: its history and its dates come with it. Returns its
+    /// **new** UUID; [`crate::portable`] says why it can't keep the old one.
+    ///
+    /// Secrets are sealed under this vault's protector. Attachments keep their
+    /// names, even ones a fresh add would refuse. Custom icons join this
+    /// vault's pool, or the same picture already there is used. The history
+    /// isn't trimmed to this vault's limits until the entry is next edited or
+    /// merged here.
+    ///
+    /// It is all one transaction: an import that fails writes nothing. The
+    /// original stays where it is, for the caller to delete once this vault
+    /// is saved.
+    ///
+    /// Emits [`ChangeEvent::EntriesAdded`], and [`ChangeEvent::MetaUpdated`]
+    /// for `meta.custom_icons` if this vault gained an icon.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::NotFound`] (`entity = "group"`) if no group row
+    ///   matches `target_group_uuid`.
+    /// - [`EngineError::VaultTooLarge`] if its attachments, those of old
+    ///   versions included, don't fit.
+    /// - [`EngineError::Ingest`] / [`EngineError::SessionKey`] if a secret
+    ///   can't be sealed.
+    /// - [`EngineError::Sqlite`] on insert failure.
+    pub fn import_moved_entry(
+        &mut self,
+        portable: PortableEntry,
+        target_group_uuid: Uuid,
+    ) -> Result<Uuid, EngineError> {
+        self.import_portable(portable, target_group_uuid, ImportAs::Moved)
+    }
+
+    fn import_portable(
+        &mut self,
+        portable: PortableEntry,
+        target_group_uuid: Uuid,
+        import_as: ImportAs,
+    ) -> Result<Uuid, EngineError> {
         let now = self.now_ms();
         let entry_uuid = self.next_uuid();
-        let (new_uuid, icon_inserted) = crate::portable::import_entry(
+        let icons_added = crate::portable::import_entry(
             &mut self.conn,
             &self.fingerprint_key,
             &*self.field_protector,
             target_group_uuid,
             portable,
+            import_as,
             now,
             entry_uuid,
             DEFAULT_LIMIT_BYTES,
         )?;
-        self.emit(ChangeEvent::EntriesAdded(vec![new_uuid]));
-        if icon_inserted {
+        self.emit(ChangeEvent::EntriesAdded(vec![entry_uuid]));
+        if icons_added {
             self.emit(ChangeEvent::MetaUpdated {
                 keys: vec![crate::meta::KEY_CUSTOM_ICONS.to_string()],
             });
         }
-        Ok(new_uuid)
+        Ok(entry_uuid)
     }
 
     /// Update an existing entry. Each field of `update` is `Option`:

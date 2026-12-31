@@ -1,12 +1,7 @@
-//! Tests for the Phase 6.17-F `Engine::export_entry` /
-//! `Engine::import_entry` cross-database move surface.
-//!
-//! Three scenarios stand out: same-engine round-trip (lightest path,
-//! exercises every field type), cross-engine move (two distinct
-//! databases — what the legacy `Vault::export_entry` / `importEntry`
-//! actually backs), and custom-icon rehoming (source has a custom
-//! icon, target doesn't — import must dedup the bytes into the target's
-//! pool and rewrite the new entry's `icon_custom_uuid`).
+//! Taking an entry to another vault through the public API:
+//! `Engine::export_entry`, then `Engine::import_moved_entry` or
+//! `Engine::import_entry`. What a carrier holds and how an import can fail is
+//! tested beside the code, in `portable.rs`.
 
 use std::sync::Arc;
 
@@ -15,7 +10,6 @@ use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
     DbKey, Engine, IconRef, KeyProvider, KeyProviderError, NewCustomField, NewEntryFields,
-    PortableAttachment, PortableEntry,
 };
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
@@ -118,35 +112,50 @@ fn create_loaded_entry(engine: &mut Engine, group: Uuid, icon: IconRef) -> Uuid 
 // ─────────────────────── tests ───────────────────────
 
 #[test]
-fn export_carries_every_field_type() {
+fn a_moved_entry_brings_its_history_and_dates() {
+    let (mut source, root, _dir) = engine_with_empty_vault();
+    let (mut target, target_root, _target_dir) = engine_with_empty_vault();
+    let uuid = create_loaded_entry(&mut source, root, IconRef::Builtin(5));
+    source
+        .set_attachment(uuid, "readme.txt", b"replaced")
+        .expect("replace the file");
+    let before = source.entry(uuid).expect("entry").expect("found");
+    assert!(before.history_count > 0, "the edits left old versions");
+
+    let portable = source.export_entry(uuid).expect("export");
+    let moved = target
+        .import_moved_entry(portable, target_root)
+        .expect("move");
+
+    let after = target.entry(moved).expect("entry").expect("found");
+    assert_eq!(after.history_count, before.history_count);
+    // To the second, which is all a file keeps.
+    let seconds = |ms: i64| ms / 1000;
+    assert_eq!(seconds(after.created_at), seconds(before.created_at));
+    assert_eq!(seconds(after.modified_at), seconds(before.modified_at));
+    let versions = |engine: &Engine, id| engine.history(id).expect("history");
+    for (old, new) in versions(&source, uuid)
+        .iter()
+        .zip(&versions(&target, moved))
+    {
+        assert_eq!(new.tags, old.tags);
+        assert_eq!(new.attachments, old.attachments);
+        assert_eq!(seconds(new.modified_at), seconds(old.modified_at));
+    }
+}
+
+#[test]
+fn importing_into_a_missing_group_is_refused() {
     let (mut engine, root, _dir) = engine_with_empty_vault();
-    let uuid = create_loaded_entry(&mut engine, root, IconRef::Builtin(7));
-
+    let uuid = create_loaded_entry(&mut engine, root, IconRef::Builtin(0));
     let portable = engine.export_entry(uuid).expect("export");
-
-    assert_eq!(portable.title, "Acme");
-    assert_eq!(portable.username, "alice");
-    assert_eq!(portable.url, "https://example.com/login");
-    assert_eq!(portable.notes, "demo notes");
-    assert!(matches!(portable.icon, IconRef::Builtin(7)));
-    assert!(portable.custom_icon_png.is_none());
-    assert_eq!(portable.password.expose_secret(), "hunter2");
-    // Protected custom fields, excluding the canonical Password slot.
-    assert_eq!(portable.protected_fields.len(), 1);
-    let (name, val) = &portable.protected_fields[0];
-    assert_eq!(name, "Token");
-    assert_eq!(val.expose_secret(), "tok-abc");
-    // Non-protected custom fields.
-    assert_eq!(
-        portable.custom_fields,
-        vec![("Website".to_owned(), "example.com".to_owned())]
-    );
-    let mut tags = portable.tags.clone();
-    tags.sort();
-    assert_eq!(tags, vec!["team".to_owned(), "work".to_owned()]);
-    assert_eq!(portable.attachments.len(), 1);
-    assert_eq!(portable.attachments[0].name, "readme.txt");
-    assert_eq!(portable.attachments[0].bytes, b"hello world");
+    let err = engine
+        .import_moved_entry(portable, Uuid::new_v4())
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        keys_engine::EngineError::NotFound { entity: "group" }
+    ));
 }
 
 #[test]
@@ -253,9 +262,6 @@ fn custom_icon_rehomes_into_target_pool() {
 
     // Sanity: the target has no entries yet, no icons that match TINY_PNG.
     let portable = src_engine.export_entry(src_uuid).expect("export");
-    assert!(portable.custom_icon_png.is_some(), "carrier ferries PNG");
-    assert_eq!(portable.custom_icon_png.as_deref(), Some(TINY_PNG));
-
     let new_uuid = tgt_engine.import_entry(portable, tgt_root).expect("import");
     let imported = tgt_engine.entry(new_uuid).expect("entry").expect("found");
 
@@ -309,31 +315,6 @@ fn custom_icon_dedupes_when_target_already_has_bytes() {
 }
 
 #[test]
-fn import_carrier_without_target_group_returns_not_found() {
-    let (mut engine, _root, _dir) = engine_with_empty_vault();
-    let portable = manual_portable("solo", IconRef::Builtin(0));
-    let err = engine.import_entry(portable, Uuid::new_v4()).unwrap_err();
-    assert!(matches!(
-        err,
-        keys_engine::EngineError::NotFound { entity: "group" }
-    ));
-}
-
-#[test]
-fn import_carrier_with_custom_icon_but_no_bytes_errors() {
-    let (mut engine, root, _dir) = engine_with_empty_vault();
-    let mut portable = manual_portable("solo", IconRef::Custom(Uuid::new_v4()));
-    portable.custom_icon_png = None; // belt-and-braces — already None
-    let err = engine.import_entry(portable, root).unwrap_err();
-    assert!(matches!(
-        err,
-        keys_engine::EngineError::NotFound {
-            entity: "custom_icon"
-        }
-    ));
-}
-
-#[test]
 fn import_preserves_expires_at() {
     let (mut src_engine, src_root, _dir_src) = engine_with_empty_vault();
     let (mut tgt_engine, tgt_root, _dir_tgt) = engine_with_empty_vault();
@@ -363,29 +344,6 @@ fn import_preserves_expires_at() {
     let new_uuid = tgt_engine.import_entry(portable, tgt_root).expect("import");
     let imported = tgt_engine.entry(new_uuid).expect("entry").expect("found");
     assert_eq!(imported.expires_at, Some(1_700_000_000_000));
-}
-
-/// Build a minimal carrier without going through `export_entry`. Used
-/// by error-path tests that don't need a fully loaded source entry.
-fn manual_portable(title: &str, icon: IconRef) -> PortableEntry {
-    PortableEntry {
-        title: title.into(),
-        username: String::new(),
-        url: String::new(),
-        notes: String::new(),
-        icon,
-        tags: Vec::new(),
-        created_at: None,
-        modified_at: None,
-        accessed_at: None,
-        last_used_at: None,
-        expires_at: None,
-        password: SecretString::from(""),
-        protected_fields: Vec::new(),
-        custom_fields: Vec::new(),
-        attachments: Vec::<PortableAttachment>::new(),
-        custom_icon_png: None,
-    }
 }
 
 /// Touch the unused PNG so a stray edit doesn't accidentally drop the

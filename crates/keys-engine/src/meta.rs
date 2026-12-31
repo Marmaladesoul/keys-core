@@ -628,6 +628,25 @@ pub(crate) fn add_custom_icon_dedup(
     conn: &Connection,
     bytes: &[u8],
 ) -> Result<(Uuid, bool), EngineError> {
+    add_icon_dedup(conn, bytes, "", Some(Utc::now().timestamp_millis()))
+}
+
+/// [`add_custom_icon_dedup`] for an icon from another vault's pool, which
+/// keeps its name and modification time.
+pub(crate) fn rehome_custom_icon(
+    conn: &Connection,
+    icon: &CustomIcon,
+) -> Result<(Uuid, bool), EngineError> {
+    let last_modified = icon.last_modified.map(|d| d.timestamp_millis());
+    add_icon_dedup(conn, &icon.data, &icon.name, last_modified)
+}
+
+fn add_icon_dedup(
+    conn: &Connection,
+    bytes: &[u8],
+    name: &str,
+    last_modified_ms: Option<i64>,
+) -> Result<(Uuid, bool), EngineError> {
     use sha2::{Digest, Sha256};
     let incoming: [u8; 32] = Sha256::digest(bytes).into();
 
@@ -666,11 +685,10 @@ pub(crate) fn add_custom_icon_dedup(
     // too — for every sync backend (iroh, Syncthing, manual copy),
     // not just one.
     let uuid = crate::util::codec::uuid_from_sha256(&incoming);
-    let now_ms = Utc::now().timestamp_millis();
     conn.execute(
         "INSERT INTO meta_custom_icon (uuid, name, bytes, last_modified_at) \
-         VALUES (?1, '', ?2, ?3)",
-        params![uuid.to_string(), bytes, now_ms],
+         VALUES (?1, ?2, ?3, ?4)",
+        params![uuid.to_string(), name, bytes, last_modified_ms],
     )?;
     Ok((uuid, true))
 }
@@ -795,7 +813,7 @@ pub(crate) fn read_deleted_objects(conn: &Connection) -> Result<Vec<DeletedObjec
     Ok(out)
 }
 
-fn read_custom_icons(conn: &Connection) -> Result<Vec<CustomIcon>, EngineError> {
+pub(crate) fn read_custom_icons(conn: &Connection) -> Result<Vec<CustomIcon>, EngineError> {
     let mut stmt = conn.prepare(
         "SELECT uuid, name, bytes, last_modified_at FROM meta_custom_icon ORDER BY uuid",
     )?;

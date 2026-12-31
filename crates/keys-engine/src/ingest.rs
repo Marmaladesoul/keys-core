@@ -369,7 +369,6 @@ fn replace_vault(
 
     walk_entries(
         &tx,
-        vault,
         &vault.root,
         recycle_bin_uuid,
         false,
@@ -489,7 +488,6 @@ fn walk_groups(
 #[allow(clippy::too_many_arguments)]
 fn walk_entries(
     conn: &Connection,
-    vault: &Vault,
     group: &Group,
     recycle_bin_uuid: Option<GroupId>,
     is_under_recycle_bin: bool,
@@ -504,7 +502,6 @@ fn walk_entries(
     for entry in &group.entries {
         insert_entry(
             conn,
-            vault,
             entry,
             group.id,
             in_recycle_bin,
@@ -518,7 +515,6 @@ fn walk_entries(
     for child in &group.groups {
         walk_entries(
             conn,
-            vault,
             child,
             recycle_bin_uuid,
             in_recycle_bin,
@@ -533,9 +529,8 @@ fn walk_entries(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn insert_entry(
+pub(crate) fn insert_entry(
     conn: &Connection,
-    vault: &Vault,
     entry: &Entry,
     group_id: GroupId,
     is_recycled: bool,
@@ -701,11 +696,6 @@ fn insert_entry(
     for (idx, hist) in entry.history.iter().enumerate() {
         insert_history_snapshot(conn, &entry_uuid, idx, hist, session_key, binaries)?;
     }
-
-    // Suppress unused warnings for vault when history snapshots don't
-    // need to consult the meta — keeps the parameter list a single
-    // shape across future revisions.
-    let _ = vault;
 
     Ok(())
 }
@@ -1040,7 +1030,6 @@ pub(crate) fn ingest_peer(
             };
             insert_entry(
                 &tx,
-                peer,
                 peer_entry,
                 group_id,
                 false,
@@ -1108,7 +1097,6 @@ pub(crate) fn ingest_peer(
                 drop_settled_row(&tx, owner, uuid)?;
                 advance_local_entry(
                     &tx,
-                    peer,
                     peer_entry,
                     fingerprint_key,
                     &session_key,
@@ -1163,14 +1151,7 @@ pub(crate) fn ingest_peer(
                     (local_entry, &local.binaries),
                     (peer_entry, &peer.binaries),
                 );
-                advance_local_entry(
-                    &tx,
-                    local,
-                    &merged,
-                    fingerprint_key,
-                    &session_key,
-                    &local_bin_refs,
-                )?;
+                advance_local_entry(&tx, &merged, fingerprint_key, &session_key, &local_bin_refs)?;
                 // 5c: apply the LCA-backed one-sided peer attachment
                 // changes the classifier adopted. The bytes ride the
                 // instruction (a merged entry can't reference two
@@ -3807,7 +3788,6 @@ fn index_entries(root: &Group) -> HashMap<Uuid, &Entry> {
 /// pool (`binaries`).
 fn advance_local_entry(
     tx: &Connection,
-    local_vault: &Vault,
     merged: &Entry,
     fingerprint_key: &[u8; 32],
     session_key: &SessionKey,
@@ -3829,7 +3809,6 @@ fn advance_local_entry(
     tx.execute("DELETE FROM entry WHERE uuid = ?1", params![uuid_str])?;
     insert_entry(
         tx,
-        local_vault,
         merged,
         group_id,
         is_recycled,

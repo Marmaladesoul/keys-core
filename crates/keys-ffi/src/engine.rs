@@ -1023,11 +1023,9 @@ impl Engine {
         self.with_engine_mut(|e| Ok(e.restore_history_version(u, &version_id.into())?))
     }
 
-    /// See [`keys_engine::Engine::export_entry`]. Returns an opaque
-    /// [`EnginePortableEntry`] handle the caller passes to
-    /// [`Self::import_entry`] on the destination engine (or the same
-    /// engine, for a within-database copy). The carrier is **single-use**
-    /// — a second `import_entry` returns [`EngineError::Internal`].
+    /// See [`keys_engine::Engine::export_entry`]. The carrier is
+    /// **single-use**: importing it a second time, either way, returns
+    /// [`EngineError::Internal`].
     pub fn export_entry(
         &self,
         entry_uuid: String,
@@ -1039,10 +1037,8 @@ impl Engine {
         })
     }
 
-    /// See [`keys_engine::Engine::import_entry`]. Consumes the carrier
-    /// produced by [`Self::export_entry`] and returns the new entry's
-    /// UUID. Custom-icon bytes (when present) are rehomed into the
-    /// target engine's icon pool via SHA-256 dedup.
+    /// See [`keys_engine::Engine::import_entry`]: adds a copy, a new entry
+    /// with no history. Returns its UUID.
     pub fn import_entry(
         &self,
         portable: std::sync::Arc<EnginePortableEntry>,
@@ -1051,6 +1047,19 @@ impl Engine {
         let g = parse_uuid(&target_group_uuid, "group")?;
         let inner = portable.take()?;
         self.with_engine_mut(|e| Ok(e.import_entry(inner, g)?.to_string()))
+    }
+
+    /// See [`keys_engine::Engine::import_moved_entry`]: adds the entry with
+    /// its history and dates. Returns its new UUID. Save this vault before
+    /// deleting the original.
+    pub fn import_moved_entry(
+        &self,
+        portable: std::sync::Arc<EnginePortableEntry>,
+        target_group_uuid: String,
+    ) -> Result<String, EngineError> {
+        let g = parse_uuid(&target_group_uuid, "group")?;
+        let inner = portable.take()?;
+        self.with_engine_mut(|e| Ok(e.import_moved_entry(inner, g)?.to_string()))
     }
 
     pub fn create_group(
