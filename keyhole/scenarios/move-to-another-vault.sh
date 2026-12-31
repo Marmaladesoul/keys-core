@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Scenario: AN ENTRY MOVED TO ANOTHER VAULT ARRIVES WHOLE, AND NO MERGE ON
-# ANOTHER DEVICE LOSES IT.
+# Scenario: AN ENTRY MOVED TO ANOTHER VAULT ARRIVES WHOLE, AND THE DELETION
+# RECORD ITS MOVE LEAVES NEVER DELETES IT.
 #
 # The entry has old versions with their own dates, a protected field, a
 # replaced attachment, a custom icon and every setting another client can give
@@ -21,6 +21,10 @@
 #   * old UUID: why a moved entry gets a new one. Under its old UUID and with
 #     its own dates it is older than its own deletion record, so the next merge
 #     with a copy that holds the record deletes it.
+#
+# Not covered: an edit another device made before the move and hadn't synced.
+# The move takes the entry without it, and the deletion record is later than the
+# edit, so a merge drops it, as after any delete.
 #
 # Every check rebuilds the mirror, so it reads the vault file.
 
@@ -184,4 +188,4 @@ cp "$TMP/home-start.kdbx" "$TMP/old.kdbx"
 uuids="$(titled "$TMP/old.kdbx")" || fail "old UUID" "the vault can't be read"
 grep "$uuid" <<<"$uuids" >/dev/null && fail "old UUID" "a merge kept it, so a move could keep the UUID"
 
-echo "PASS: a moved entry arrives whole, and no merge on another device loses it"
+echo "PASS: a moved entry arrives whole, and its move's deletion record never deletes it"
