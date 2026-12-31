@@ -9,7 +9,8 @@
 # save-fidelity-facets.sh). Device B holds the same vault after another
 # client changed only facets, the way KeePassXC's editor does: the entry's
 # old version goes to history and both modification times move on
-# (fixtures/facets-kdbx4-edited.kdbx). After A ingests B:
+# (fixtures/facets-kdbx4-edited.kdbx). B held the vault before that, and reads
+# the change in from its file. After A ingests B:
 #
 #   * A carries B's facet changes, and every other facet survives: A's whole
 #     payload equals B's (keepass-core's view, unknown XML included);
@@ -22,8 +23,8 @@
 #
 # Then a genuine two-sided edit of the entry whose facets B changed: A edits
 # its password (March), B its username (July, after its facet edit). The
-# merge stamps a new version on A, and B's facets must still win, because B
-# made the later edit before the sync touched anything.
+# merge stamps a new version on A, and B's facets must still win: A never
+# changed them.
 
 set -euo pipefail
 
@@ -36,8 +37,16 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 A="$TMP/device-a.kdbx"
 B="$TMP/device-b.kdbx"
-cp "$HERE/fixtures/facets-kdbx4.kdbx" "$A"
-cp "$HERE/fixtures/facets-kdbx4-edited.kdbx" "$B"
+# both_devices: A holds the vault, and B as another client then edited it.
+both_devices() {
+    rm -rf "$A.mirror" "$B.mirror"
+    cp "$HERE/fixtures/facets-kdbx4.kdbx" "$A"
+    cp "$HERE/fixtures/facets-kdbx4.kdbx" "$B"
+    "$KEYHOLE" list "$B" >/dev/null
+    cp "$HERE/fixtures/facets-kdbx4-edited.kdbx" "$B"
+    "$KEYHOLE" flush "$B" >/dev/null
+}
+both_devices
 
 # Leaves of a keepass-core XML dump, minus what legitimately differs between
 # two replicas' files (the writer's Generator stamp).
@@ -102,15 +111,14 @@ expect_same_payload "A after both rebuilt and saved" "$A" "$B"
 
 # A facet change riding on a field edit, against a field edit on A.
 FACET_ENTRY=face0000-0000-4000-8000-000000000030
+FACET_ENTRY_IN_FILE='+s4AAAAAQACAAAAAAAAAMA==' # the same id, as the XML spells it
 MARCH_2025=1740787200000
 JULY_2025=1751328000000
-cp "$HERE/fixtures/facets-kdbx4.kdbx" "$A"
-cp "$HERE/fixtures/facets-kdbx4-edited.kdbx" "$B"
-rm -rf "$A.mirror" "$B.mirror"
+both_devices
 "$KEYHOLE" --at "$MARCH_2025" update-entry "$A" "$FACET_ENTRY" --entry-password changed-on-a >/dev/null
 "$KEYHOLE" --at "$JULY_2025" update-entry "$B" "$FACET_ENTRY" --username changed-on-b >/dev/null
 live_facets() { # the facet entry's live (not history) colour and auto-type sequence
-    flat "$1" | grep "/Entry\[$FACET_ENTRY\]/" | grep -v '/History/' \
+    flat "$1" | grep -F "/Entry[$FACET_ENTRY_IN_FILE]/" | grep -v '/History/' \
         | grep -E '/(ForegroundColor|AutoType/DefaultSequence)	'
 }
 "$KEYHOLE" ingest-peer "$A" "$B" --owner device-b >/dev/null
@@ -127,6 +135,21 @@ fi
 [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ] \
     && [ "$(live_facets "$A")" = "$(live_facets "$B")" ] \
     || { echo "FAIL(merge): replicas did not converge"; fail=1; }
+
+# B first opens the vault after the other client edited it, so nothing says
+# when the facets changed. The later entry's stand.
+rm -rf "$A.mirror" "$B.mirror"
+cp "$HERE/fixtures/facets-kdbx4.kdbx" "$A"
+cp "$HERE/fixtures/facets-kdbx4-edited.kdbx" "$B"
+live_facets "$B" > "$TMP/edited"
+"$KEYHOLE" ingest-peer "$A" "$B" --owner device-b >/dev/null
+"$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
+for v in "$A" "$B"; do
+    live_facets "$v" | diff "$TMP/edited" - \
+        || { echo "FAIL(first seen): $(basename "$v") lost the later facets"; fail=1; }
+done
+[ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ] \
+    || { echo "FAIL(first seen): replicas did not converge"; fail=1; }
 
 if [ "$fail" -ne 0 ]; then
     exit 1

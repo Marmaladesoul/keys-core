@@ -11,12 +11,12 @@
 //! every table — land in Phase 4.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use keepass_core::format::OuterHeader;
 use keepass_core::kdbx::{Kdbx, Unlocked, compute_history_drop_count};
-use keepass_core::model::{Binary, CustomDataItem, CustomIcon, Entry, Group, GroupId, Meta, Vault};
+use keepass_core::model::{Binary, CustomIcon, Entry, Group, GroupId, Meta, Vault};
 use keepass_core::protector::{FieldProtector, SessionKey, seal_with_key};
 use keepass_merge::{
     Classification, Granularity, TombstoneKind, classify, merge_meta_scalars,
@@ -34,6 +34,7 @@ use crate::fingerprint;
 use crate::history_snapshot::HistorySnapshotIo;
 use crate::history_version::{HistoryVersionId, identify, knows_version};
 use crate::meta;
+use crate::quiet::{CHANGED_AT_KEY, Quiet};
 use crate::reconcile::Owner;
 use crate::strength;
 use crate::totp;
@@ -1272,25 +1273,17 @@ pub(crate) fn ingest_peer(
         // drop+reinsert; touches only history rows + the tombstone custom_data
         // item, never the live entry. Loop-safe: idempotent once both sides
         // agree.
-        // The facet bundle has no field merge and no conflict UI, so a
-        // peer's facet-only edit settles as in sync above. Once the fields
-        // have settled, the later version's bundle wins (see
-        // `adopt_later_entry_facets`), and the entry takes the later time. The
-        // vault's own file can also show that its copy was edited from ours:
-        // then all the merge doesn't compare is the file's. A
-        // held conflict leaves both until the conflict resolves, and a clash
-        // our side settled until the peer has pulled that.
-        if !matches!(history_base, HistoryBase::Held | HistoryBase::Untouched) {
-            let facets_changed = adopt_later_entry_facets(&tx, local_entry, peer_entry)?;
-            let time_changed = take_later_modified_time(&tx, local_entry, peer_entry)?;
-            let taken_from_file = owner == Owner::File
-                && edited_from_ours(local_entry, peer_entry)
-                && take_uncompared_from_file(&tx, local_entry, peer_entry)?;
-            if (facets_changed || time_changed || taken_from_file)
-                && !outcome.auto_merged.contains(&uuid)
-            {
-                outcome.auto_merged.push(uuid);
-            }
+        // The quiet values have an order of their own (see `quiet`), whatever
+        // became of the fields, so they are merged here, a held conflict's
+        // too. The entry takes the later time once its fields have settled: a
+        // held conflict leaves that until it resolves, and a clash our side
+        // settled until the peer has pulled that.
+        let rebuilt = matches!(history_base, HistoryBase::AutoMerged(_) | HistoryBase::Peer);
+        let quiet_changed = merge_quiet(&tx, local_entry, peer_entry, owner, rebuilt)?;
+        let time_changed = !matches!(history_base, HistoryBase::Held | HistoryBase::Untouched)
+            && take_later_modified_time(&tx, local_entry, peer_entry)?;
+        if (quiet_changed || time_changed) && !outcome.auto_merged.contains(&uuid) {
+            outcome.auto_merged.push(uuid);
         }
 
         let fold = match &history_base {
@@ -1896,10 +1889,9 @@ fn reconcile_peer_groups(
 /// The group's expiry follows the rule the content facets follow. It has to
 /// come with `modified_at` from every copy: a replica that took an edit's time
 /// but not its expiry would hold two expiries for one edit, and the tie could
-/// undo it where it was made. An entry's is taken only from the vault's own
-/// file, when its history shows the file was edited from ours
-/// ([`edited_from_ours`]); a group has no history, so here the later edit wins,
-/// even one made without having seen our expiry.
+/// undo it where it was made. A group has no records of its changes, as an
+/// entry has ([`Quiet`]), so the later edit wins, even one made without having
+/// seen our expiry.
 fn reconcile_group_metadata(
     tx: &Connection,
     peer_group: &Group,
@@ -2614,38 +2606,26 @@ fn differing_parts(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> HashSet<En
     parts
 }
 
-/// What [`since_shared`] finds.
-struct SinceShared<'a> {
-    /// The versions local has had since the last one the two share.
-    since: Vec<&'a Entry>,
-    /// That one as local and as the held version has it, if both histories
-    /// still do. The two can differ in what no merge compares.
-    shared: Option<(&'a Entry, &'a Entry)>,
-}
-
-/// How far `local` has come since the last version it shares with `held`.
+/// The versions `local` has had since the last one it shares with `held`,
+/// newest first.
 fn since_shared<'a>(
     local: (&'a Entry, &[Binary]),
     held: (&'a Entry, &[Binary]),
-) -> Result<SinceShared<'a>, EngineError> {
-    let mut known = HashMap::new();
+) -> Result<Vec<&'a Entry>, EngineError> {
+    let mut known = HashSet::new();
     for version in held.0.history.iter().chain([held.0]) {
-        known.insert(identify(version, held.1)?.as_str().to_owned(), version);
+        known.insert(identify(version, held.1)?.as_str().to_owned());
     }
     // Older ones that only `held` has lost, to a cap say, are no change made
     // since.
     let mut since = Vec::new();
     for version in local.0.history.iter().rev() {
-        if let Some(theirs) = known.get(identify(version, local.1)?.as_str()) {
-            let shared = Some((version, *theirs));
-            return Ok(SinceShared { since, shared });
+        if known.contains(identify(version, local.1)?.as_str()) {
+            break;
         }
         since.push(version);
     }
-    Ok(SinceShared {
-        since,
-        shared: None,
-    })
+    Ok(since)
 }
 
 /// The parts in which landing `merged`, the clean merge of `local` and `held`,
@@ -2663,7 +2643,7 @@ pub(crate) fn parts_put_back(
     held: (&Entry, &[Binary]),
     merged: (&Entry, &[Binary]),
 ) -> Result<HashSet<EntryPart>, EngineError> {
-    let since = since_shared(local, held)?.since;
+    let since = since_shared(local, held)?;
     let ours = part_changes(local, since);
     let theirs = part_changes(held, held.0.history.iter().rev());
     let mut parts = differing_parts(local, merged);
@@ -2798,198 +2778,50 @@ pub(crate) fn rebind_attachments(
     Ok(())
 }
 
-/// Converge one shared entry's facet bundle once its fields have settled.
+/// Merge what the field merge doesn't compare of `local` and `peer`, one
+/// entry's two copies as they were before this pass, into the mirror (see
+/// [`Quiet::merged_with`]). `rebuilt`: the verdict arm wrote the entry anew,
+/// so the mirror's may be neither's.
 ///
-/// The bundle (`AutoType`, colours, `OverrideURL`, unknown XML, ...) is left out
-/// of keepass-merge's field merge: it has no conflict UI, and a facet
-/// difference must never park a conflict. [`EntryFacets::settle`] decides it
-/// on each side's modification time from BEFORE the verdict arm ran (an
-/// auto-merge restamps local's), against the bundle the arm left in the
-/// mirror.
+/// Another app may have edited the vault's own file, and it records nothing
+/// (see [`Quiet::with_app_edit`]).
 ///
-/// Returns whether the mirror's bundle changed.
-fn adopt_later_entry_facets(
+/// Returns whether the mirror's entry changed.
+fn merge_quiet(
     tx: &Connection,
     local: &Entry,
     peer: &Entry,
+    owner: Owner<'_>,
+    rebuilt: bool,
 ) -> Result<bool, EngineError> {
     let uuid_str = local.id.0.to_string();
-    let current = facets::read_entry_facets(tx, &uuid_str)?;
-    let settled = EntryFacets::settle(
-        &current,
-        &EntryFacets::from_entry(peer),
-        dt_to_ms(local.times.last_modification_time),
-        dt_to_ms(peer.times.last_modification_time),
-    )?;
-    if settled == current {
+    let modified = |e: &Entry| facets::whole_seconds(dt_to_ms(e.times.last_modification_time));
+    let peer_is_later = modified(peer) > modified(local);
+    let (ours, theirs) = (Quiet::of(local), Quiet::of(peer));
+    let mut merged = ours.clone();
+    if owner == Owner::File {
+        let base = version_in_file(local, peer).map(Quiet::of);
+        merged = ours.with_app_edit(&theirs, base.as_ref())?;
+    }
+    merged = merged.merged_with(&theirs)?;
+    let held = facets::read_entry_facets(tx, &uuid_str)?;
+    let facets = held
+        .clone()
+        .with_use_and_order_of(theirs.facets(), peer_is_later)
+        .with_content_of(merged.facets());
+    if !rebuilt && merged == ours && facets == held {
         return Ok(false);
     }
-    facets::write_entry_facets(tx, &uuid_str, &settled)?;
+    merged.write(tx, &uuid_str, &facets)?;
     Ok(true)
 }
 
-/// Was the vault file's copy of an entry edited from the version the mirror
-/// holds? It was if the file's history has that version: whoever wrote the file
-/// had it, so what the copy says otherwise is their change.
-///
-/// Not having it proves nothing, so the mirror's stands: this device may have
-/// changed the entry since, or another device sharing the file may have written
-/// its own version over ours without taking what this one holds.
-fn edited_from_ours(local: &Entry, file: &Entry) -> bool {
-    let version = |e: &Entry| {
-        let modified = facets::whole_seconds(dt_to_ms(e.times.last_modification_time));
-        let expiry = expiry_ms(&e.times).map(facets::whole_seconds);
-        (modified, expiry, e.icon_id)
-    };
-    file.history.iter().any(|v| version(v) == version(local))
-}
-
-/// Take from the vault's own file what the field merge doesn't compare and no
-/// conflict can show: the expiry, the built-in icon, the content facets and
-/// the `<CustomData>`, a value cleared there included. A save rebuilds the
-/// file from the mirror, so whatever is left behind here is wiped by the next.
-///
-/// Only where [`edited_from_ours`]. `local` is the mirror's entry from
-/// before this pass. Returns whether anything changed.
-fn take_uncompared_from_file(
-    tx: &Connection,
-    local: &Entry,
-    file: &Entry,
-) -> Result<bool, EngineError> {
-    let uuid_str = file.id.0.to_string();
-    let mut changed = false;
-
-    let columns = |e: &Entry| (expiry_ms(&e.times).map(facets::whole_seconds), e.icon_id);
-    if columns(local) != columns(file) {
-        tx.execute(
-            "UPDATE entry SET expires_at = ?1, icon_index = ?2 WHERE uuid = ?3",
-            params![expiry_ms(&file.times), i64::from(file.icon_id), uuid_str],
-        )?;
-        changed = true;
-    }
-
-    let current = facets::read_entry_facets(tx, &uuid_str)?;
-    let taken = current.with_content_of(&EntryFacets::from_entry(file));
-    if taken != current {
-        facets::write_entry_facets(tx, &uuid_str, &taken)?;
-        changed = true;
-    }
-
-    let (ours, theirs) = (uncompared_custom_data(local), uncompared_custom_data(file));
-    if ours != theirs {
-        for key in ours.keys().filter(|key| !theirs.contains_key(*key)) {
-            tx.execute(
-                "DELETE FROM entry_custom_data WHERE entry_uuid = ?1 AND key = ?2",
-                params![uuid_str, key],
-            )?;
-        }
-        for (key, (value, modified)) in &theirs {
-            tx.execute(
-                "INSERT OR REPLACE INTO entry_custom_data \
-                 (entry_uuid, key, value, last_modified_at) VALUES (?1, ?2, ?3, ?4)",
-                params![uuid_str, key, value, modified],
-            )?;
-        }
-        changed = true;
-    }
-    Ok(changed)
-}
-
-/// Is this `<CustomData>` item any but the tombstone list, which is
-/// keepass-merge's to merge?
-fn is_uncompared(item: &CustomDataItem) -> bool {
-    item.key != keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY
-}
-
-/// Settle what `landed`, a merge of `local` with `held`, has of what
-/// [`take_uncompared_from_file`] takes, each setting apart (see
-/// [`Versions::source`]).
-pub(crate) fn settle_uncompared(
-    landed: &mut Entry,
-    local: (&Entry, &[Binary]),
-    held: (&Entry, &[Binary]),
-) -> Result<(), EngineError> {
-    let modified = |e: &Entry| e.times.last_modification_time.map(floor_to_second);
-    let versions = Versions {
-        ours: local.0,
-        held: held.0,
-        parted: since_shared(local, held)?,
-        held_is_later: modified(local.0) < modified(held.0),
-        unset: &Entry::empty(landed.id),
-    };
-    if let Some(from) = versions.source(|e| e.icon_id) {
-        landed.icon_id = from.icon_id;
-    }
-    if let Some(from) = versions.source(|e| expiry_ms(&e.times).map(facets::whole_seconds)) {
-        landed.times.expires = from.times.expires;
-        landed.times.expiry_time = from.times.expiry_time;
-    }
-    let content = |e: &Entry| EntryFacets::default().with_content_of(&EntryFacets::from_entry(e));
-    if let Some(from) = versions.source(content) {
-        EntryFacets::from_entry(landed)
-            .with_content_of(&content(from))
-            .apply_to(landed)
-            .map_err(EngineError::Serialise)?;
-    }
-    if let Some(from) = versions.source(uncompared_custom_data) {
-        landed.custom_data.retain(|item| !is_uncompared(item));
-        let items = from.custom_data.iter().filter(|item| is_uncompared(item));
-        landed.custom_data.extend(items.cloned());
-    }
-    Ok(())
-}
-
-/// Two versions of an entry since they parted, for [`settle_uncompared`].
-struct Versions<'a> {
-    ours: &'a Entry,
-    held: &'a Entry,
-    parted: SinceShared<'a>,
-    held_is_later: bool,
-    /// An entry with nothing set.
-    unset: &'a Entry,
-}
-
-impl<'a> Versions<'a> {
-    /// The version whose `setting` stands: the one that changed it since the
-    /// two parted. If both did, or no shared version says, ours stands unless
-    /// the held one is later; then `None`, for what the merge gave. If neither
-    /// did and they differ all the same, a merge once left it behind, so the
-    /// one that has it set stands.
-    fn source<T: PartialEq>(&self, setting: impl Fn(&'a Entry) -> T) -> Option<&'a Entry> {
-        let ours = setting(self.ours);
-        let (we_did, they_did) = match self.parted.shared {
-            Some((our_copy, their_copy)) => (
-                self.parted
-                    .since
-                    .iter()
-                    .chain([&our_copy])
-                    .any(|version| setting(version) != ours),
-                setting(their_copy) != setting(self.held),
-            ),
-            None => (true, true),
-        };
-        if we_did && they_did {
-            return (!self.held_is_later).then_some(self.ours);
-        }
-        let theirs = !we_did && (they_did || ours == setting(self.unset));
-        Some(if theirs { self.held } else { self.ours })
-    }
-}
-
-/// An entry's `<CustomData>` as key to value and modification time, but for
-/// the lists that are keepass-merge's ([`is_uncompared`]).
-fn uncompared_custom_data(entry: &Entry) -> BTreeMap<&str, (&str, Option<i64>)> {
-    entry
-        .custom_data
-        .iter()
-        .filter(|c| is_uncompared(c))
-        .map(|c| {
-            let modified = c
-                .last_modified
-                .map(|d| facets::whole_seconds(d.timestamp_millis()));
-            (c.key.as_str(), (c.value.as_str(), modified))
-        })
-        .collect()
+/// The version the mirror has of an entry, as the vault file's history has it.
+/// Whoever wrote the file had that version, so where the file's entry differs
+/// from it is a change made since.
+fn version_in_file<'a>(local: &Entry, file: &'a Entry) -> Option<&'a Entry> {
+    let modified = |e: &Entry| facets::whole_seconds(dt_to_ms(e.times.last_modification_time));
+    file.history.iter().find(|v| modified(v) == modified(local))
 }
 
 /// Bring the mirror's entry up to the later of the times `local` (as it was
@@ -3386,34 +3218,17 @@ fn shared_entries<'a>(
         .filter_map(move |ours| Some((ours, *in_file.get(&ours.id.0)?)))
 }
 
-/// Do two copies of an entry differ in what no merge compares: the expiry,
-/// the built-in icon or the custom data?
-fn uncompared_differs(a: &Entry, b: &Entry) -> bool {
-    let columns = |e: &Entry| (expiry_ms(&e.times).map(facets::whole_seconds), e.icon_id);
-    columns(a) != columns(b) || uncompared_custom_data(a) != uncompared_custom_data(b)
-}
-
-/// Does `landed` lack something of `held`'s that no merge compares: what
-/// [`uncompared_differs`] looks at, or the content facets?
-pub(crate) fn lacks_uncompared_of(landed: &Entry, held: &Entry) -> bool {
-    let facets = EntryFacets::from_entry(landed);
-    uncompared_differs(landed, held)
-        || facets.with_content_of(&EntryFacets::from_entry(held)) != facets
-}
-
-/// The entries both vaults hold of which `file` lacks something the digest
-/// doesn't see: an old version `mirror` has, or its expiry, built-in icon or
-/// custom data.
+/// The entries both vaults hold of which `file` lacks an old version `mirror`
+/// has. The digest doesn't see those.
 pub(crate) fn held_in_part(mirror: &Vault, file: &Vault) -> Vec<Uuid> {
     shared_entries(mirror, file)
         .filter(|(ours, theirs)| {
-            uncompared_differs(ours, theirs)
-                || ours.history.iter().any(|old| {
-                    !theirs
-                        .history
-                        .iter()
-                        .any(|h| same_record((old, &mirror.binaries), (h, &file.binaries)))
-                })
+            ours.history.iter().any(|old| {
+                !theirs
+                    .history
+                    .iter()
+                    .any(|h| same_record((old, &mirror.binaries), (h, &file.binaries)))
+            })
         })
         .map(|(ours, _)| ours.id.0)
         .collect()
@@ -3491,7 +3306,11 @@ fn insert_history_snapshot(
     session_key: &SessionKey,
     binaries: &[&[u8]],
 ) -> Result<(), EngineError> {
-    let snapshot = HistorySnapshotIo::from_entry(hist, session_key, binaries)?;
+    let mut snapshot = HistorySnapshotIo::from_entry(hist, session_key, binaries)?;
+    // About the live entry only, as in `build_live_snapshot`.
+    snapshot
+        .custom_data
+        .retain(|item| item.key != CHANGED_AT_KEY);
     let json =
         serde_json::to_string(&snapshot).map_err(|e| EngineError::Ingest(IngestError::Json(e)))?;
     conn.execute(

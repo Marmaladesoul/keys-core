@@ -286,6 +286,12 @@ enum Command {
         /// KDBX file can hold.
         #[arg(long, allow_hyphen_values = true)]
         expires_at: Option<i64>,
+        /// Switch the entry's expiry off.
+        #[arg(long, conflicts_with = "expires_at")]
+        no_expiry: bool,
+        /// Give the entry this built-in icon, by its number.
+        #[arg(long)]
+        icon: Option<u32>,
         /// Leave the change in the mirror, unsaved.
         #[arg(long)]
         no_save: bool,
@@ -2735,6 +2741,8 @@ async fn main() -> Result<()> {
             set_protected,
             set_plain,
             expires_at,
+            no_expiry,
+            icon,
             no_save,
             notes,
             peer_arrives,
@@ -2761,7 +2769,12 @@ async fn main() -> Result<()> {
                 username,
                 notes,
                 field,
-                expires_at,
+                expires_at: if no_expiry {
+                    Some(None)
+                } else {
+                    expires_at.map(Some)
+                },
+                icon,
             };
             let peer = peer_arrives.map(|peer| (peer, password.clone()));
             // A refused save still leaves the peer's merge to write back,
@@ -2788,6 +2801,7 @@ async fn main() -> Result<()> {
                 notes,
                 field: None,
                 expires_at: None,
+                icon: None,
             };
             let attachments = AttachmentEdits {
                 put: parse_put_specs(&put)?,
@@ -3532,11 +3546,14 @@ async fn main() -> Result<()> {
 }
 
 /// What a `save-entry` changes in the state an editor read.
+#[allow(clippy::option_option)] // The three cases `EntryUpdate` takes.
 struct EditorEdits {
     username: Option<String>,
     notes: Option<String>,
     field: Option<NewCustomField>,
-    expires_at: Option<i64>,
+    /// `Some(None)` switches it off.
+    expires_at: Option<Option<i64>>,
+    icon: Option<u32>,
 }
 
 /// An opened vault: the engine over the vault's *persistent* mirror
@@ -4023,6 +4040,7 @@ impl Session {
             notes,
             field,
             expires_at,
+            icon,
         } = edits;
         // The revision before the state it vouches for: a change landing
         // between the two reads then only gets the save refused, where the
@@ -4069,8 +4087,8 @@ impl Session {
             url: e.url,
             notes: notes.unwrap_or(e.notes),
             password,
-            icon: e.icon,
-            expires_at: expires_at.or(e.expires_at),
+            icon: icon.map_or(e.icon, |index| IconRef::Builtin { index }),
+            expires_at: expires_at.unwrap_or(e.expires_at),
             custom_fields,
             tags: e.tags,
             base_revision,
@@ -4115,6 +4133,7 @@ impl Session {
             notes,
             field,
             expires_at,
+            icon,
         } = edits;
         // The revision before the state it vouches for — same ordering as
         // `save_entry`, so a change landing between the two reads only gets
@@ -4161,8 +4180,8 @@ impl Session {
             url: e.url,
             notes: notes.unwrap_or(e.notes),
             password,
-            icon: e.icon,
-            expires_at: expires_at.or(e.expires_at),
+            icon: icon.map_or(e.icon, |index| IconRef::Builtin { index }),
+            expires_at: expires_at.unwrap_or(e.expires_at),
             custom_fields,
             tags: e.tags,
             base_revision,

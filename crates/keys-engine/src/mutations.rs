@@ -1440,6 +1440,7 @@ fn finish_entry_edit(
         tx.rollback()?;
         return Ok((false, revision));
     }
+    crate::quiet::record_changes(&tx, uuid, &start.snapshot, now)?;
     archive_snapshot(&tx, uuid, &start.snapshot, protector, now)?;
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
@@ -1470,7 +1471,8 @@ struct EntryContent {
     tags: BTreeSet<String>,
     /// `(name, blob sha256)`.
     attachments: BTreeSet<(String, Vec<u8>)>,
-    /// `(key, value)`.
+    /// `(key, value)`. Not the records of when a value changed, which can
+    /// arrive with nothing changed.
     custom_data: BTreeSet<(String, String)>,
 }
 
@@ -1659,8 +1661,10 @@ fn read_entry_content(
         .query_map(params![uuid_str], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let custom_data = tx
-        .prepare("SELECT key, value FROM entry_custom_data WHERE entry_uuid = ?1")?
-        .query_map(params![uuid_str], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .prepare("SELECT key, value FROM entry_custom_data WHERE entry_uuid = ?1 AND key <> ?2")?
+        .query_map(params![uuid_str, crate::quiet::CHANGED_AT_KEY], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<Result<_, _>>()?;
     Ok(EntryContent {
         title,
@@ -2750,7 +2754,10 @@ pub(crate) fn restore_entry_from_history(
     // ── 9. Recompute has_totp from the freshly restored state ────────
     recompute_has_totp(&tx, &uuid_str)?;
 
-    // ── 10. Archive the pre-restore state, trimming like any edit ────
+    // ── 10. Record what the merge doesn't compare that this changed ──
+    crate::quiet::record_changes(&tx, uuid, &pre_restore, now)?;
+
+    // ── 11. Archive the pre-restore state, trimming like any edit ────
     archive_snapshot(&tx, uuid, &pre_restore, protector, now)?;
 
     tx.commit()?;
@@ -2940,15 +2947,19 @@ pub(crate) fn build_live_snapshot(
     };
 
     // Per-entry CustomData rows (migration 0006), so they round-trip
-    // through the history. Not the tombstone list: that is about the entry,
-    // and a copy in every old version would store it many times over.
+    // through the history. Not the tombstone list, nor the records of when a
+    // value changed: those are about the entry, and a copy in every old
+    // version would store them many times over.
     let custom_data: Vec<HistoryCustomDataItemIo> = {
         let mut stmt = tx.prepare(
             "SELECT key, value, last_modified_at FROM entry_custom_data \
-             WHERE entry_uuid = ?1 AND key <> ?2 ORDER BY key ASC",
+             WHERE entry_uuid = ?1 AND key NOT IN (?2, ?3) ORDER BY key ASC",
         )?;
-        let key = keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY;
-        let rows = stmt.query_map(params![uuid_str, key], |r| {
+        let lists = [
+            keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY,
+            crate::quiet::CHANGED_AT_KEY,
+        ];
+        let rows = stmt.query_map(params![uuid_str, lists[0], lists[1]], |r| {
             Ok(HistoryCustomDataItemIo {
                 key: r.get(0)?,
                 value: r.get(1)?,

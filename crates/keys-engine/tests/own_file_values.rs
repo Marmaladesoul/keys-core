@@ -309,11 +309,20 @@ fn read(file: &std::path::Path) -> Kdbx<keepass_core::kdbx::Unlocked> {
         .expect("unlock")
 }
 
+/// The entry without the list of when its values changed, which Keys adds.
+fn without_records(entry: &Entry) -> Entry {
+    let mut entry = entry.clone();
+    entry
+        .custom_data
+        .retain(|item| item.key != "keys.changed_at.v1");
+    entry
+}
+
 /// Every field of `got`'s entry and group is as it is in `want`, but for the
 /// `edited` ones.
 fn assert_kept(want: &Vault, got: &Vault, edited: &[&str]) {
     let (want_group, got_group) = (&want.root.groups[0], &got.root.groups[0]);
-    let (want_entry, got_entry) = (entry(want), entry(got));
+    let (want_entry, got_entry) = (entry(want), &without_records(entry(got)));
     let mut lost = Vec::new();
     for (what, fields) in [
         (
@@ -440,7 +449,11 @@ fn quiet(vault: &Vault) -> (Option<DateTime<Utc>>, u32, Vec<String>, String) {
             .then_some(entry.times.expiry_time)
             .flatten(),
         entry.icon_id,
-        entry.custom_data.iter().map(|c| c.key.clone()).collect(),
+        without_records(entry)
+            .custom_data
+            .iter()
+            .map(|c| c.key.clone())
+            .collect(),
         entry.foreground_color.clone(),
     )
 }
@@ -454,6 +467,91 @@ fn a_value_another_app_clears_stays_cleared() {
         write(&device.file, &edited_elsewhere(&set, modified, clear));
         device.reconcile();
         assert_eq!(quiet(&device.saved()), (None, 0, vec![], String::new()));
+    }
+}
+
+/// Some apps save a change without keeping the old version, and some give the
+/// new value a text that sorts before the old. The later edit is taken.
+#[test]
+fn a_change_another_app_keeps_no_old_version_of_is_taken() {
+    let (_, set) = plain_and_set();
+    let mut device = Device::opening(&set);
+    let mut edited = set.clone();
+    let theirs = entry_mut(&mut edited);
+    theirs.times.last_modification_time = at(EDITED + 1);
+    clear(theirs);
+    write(&device.file, &edited);
+    device.reconcile();
+    assert_eq!(quiet(&device.saved()), (None, 0, vec![], String::new()));
+}
+
+/// The app edits again before it has loaded what Keys wrote after its first
+/// edit, so its file lacks the record of that. The correction is taken.
+#[test]
+fn a_second_change_by_another_app_is_taken() {
+    let (_, set) = plain_and_set();
+    let mut device = Device::opening(&set);
+    let expiring = |vault: &Vault, modified, expiry| {
+        edited_elsewhere(vault, modified, |e| e.times.expiry_time = at(expiry))
+    };
+    let first = expiring(&set, EDITED + 1, EXPIRES + 1_000);
+    write(&device.file, &first);
+    device.reconcile();
+    assert_eq!(quiet(&device.saved()).0, at(EXPIRES + 1_000));
+    let second = expiring(&first, EDITED + 2, EXPIRES + 500);
+    write(&device.file, &second);
+    device.reconcile();
+    assert_eq!(quiet(&device.saved()).0, at(EXPIRES + 500));
+}
+
+/// A date cleared on another device and pulled here isn't undone by an app that
+/// had loaded this one's file before that, and changes something else in it.
+#[test]
+fn an_app_with_an_older_copy_does_not_undo_what_was_pulled() {
+    let (_, vault) = plain_and_set();
+    let [mut a, mut b] = [Device::opening(&vault), Device::opening(&vault)];
+    let cleared = EntryUpdate {
+        expires_at: Some(None),
+        ..Default::default()
+    };
+    b.edit(&vault, cleared);
+    std::thread::sleep(PAST_EARLIER_EDITS);
+    let notes = EntryUpdate {
+        notes: Some("of a".into()),
+        ..Default::default()
+    };
+    a.edit(&vault, notes);
+    let loaded = a.saved();
+    a.engine.ingest_peer("b", &b.saved()).expect("pull");
+    let soon = Utc::now().timestamp() + 60;
+    let titled = edited_elsewhere(&loaded, soon, |e| e.title = "of the app".into());
+    write(&a.file, &titled);
+    a.reconcile();
+    let saved = a.saved();
+    assert_eq!(entry(&saved).title, "of the app");
+    assert_eq!(quiet(&saved).0, None);
+}
+
+/// A date cleared here isn't brought back by a device that hasn't seen that,
+/// though it edits the entry later. Nor does the conflict screen decide it.
+#[test]
+fn a_cleared_expiry_stays_cleared_through_a_clash() {
+    let expiry = |expires_at| EntryUpdate {
+        expires_at: Some(expires_at),
+        ..username("from a")
+    };
+    let (_, vault) = plain_and_set();
+    let [mut a, mut b] = devices_holding(&vault, expiry(None), username("from b"));
+    // Already, while the username waits.
+    for device in [&mut a, &mut b] {
+        assert_eq!(quiet(&device.saved()).0, None);
+    }
+    a.edit(&vault, username("from b"));
+    for _ in 0..2 {
+        pull_both_ways(&mut a, &mut b);
+    }
+    for device in [&mut a, &mut b] {
+        assert_eq!((held(device), quiet(&device.saved()).0), (0, None));
     }
 }
 
@@ -670,6 +768,8 @@ fn a_later_edit_keeps_the_group_expiry_it_merged() {
 fn devices_holding(vault: &Vault, a_sets: EntryUpdate, b_sets: EntryUpdate) -> [Device; 2] {
     let [mut a, mut b] = [Device::opening(vault), Device::opening(vault)];
     a.edit(vault, a_sets);
+    // Long enough for the clock to tell the two edits apart.
+    std::thread::sleep(std::time::Duration::from_millis(5));
     b.edit(vault, b_sets);
     pull_both_ways(&mut a, &mut b);
     assert_eq!(
@@ -836,8 +936,8 @@ fn a_value_put_back_outlasts_a_later_edit_of_another_field() {
     }
 }
 
-/// The merge compares no expiry and no built-in icon. Set in the version held,
-/// and never touched here, they clash with nothing: both devices have them
+/// An expiry and a built-in icon clash with nothing. Set in the version held,
+/// and never touched here, they come over at once: both devices have them
 /// once the clash is over, whether `a` puts its value back or types `b`'s.
 #[test]
 fn settings_only_the_held_version_changed_reach_both_devices() {
@@ -873,10 +973,10 @@ fn settings_only_the_held_version_changed_reach_both_devices() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// One set here since the two versions parted stays, in the same edit that
-/// puts the username back or in one before it.
+/// Where both set one, the later change stands on both, though the clash on the
+/// username is settled the other way.
 #[test]
-fn an_expiry_set_here_is_not_replaced_by_the_held_versions() {
+fn the_later_of_two_expiries_stands_through_a_clash() {
     const OURS: i64 = EXPIRES + 1_000;
     let (vault, _) = plain_and_set();
     let ours = |name| EntryUpdate {
@@ -887,9 +987,9 @@ fn an_expiry_set_here_is_not_replaced_by_the_held_versions() {
         expires_at: Some(Some(EXPIRES * 1_000)),
         ..username("from b")
     };
-    for (first, then) in [
-        (username("from a"), ours("")),
-        (ours("from a"), username("")),
+    for (first, then, want) in [
+        (username("from a"), ours(""), OURS),
+        (ours("from a"), username(""), EXPIRES),
     ] {
         let [mut a, mut b] = devices_holding(&vault, first, of_b());
         a.edit(&vault, then);
@@ -897,17 +997,16 @@ fn an_expiry_set_here_is_not_replaced_by_the_held_versions() {
             pull_both_ways(&mut a, &mut b);
         }
         for device in [&mut a, &mut b] {
-            assert_eq!(entry(&device.saved()).times.expiry_time, at(OURS));
+            assert_eq!(entry(&device.saved()).times.expiry_time, at(want));
         }
         assert_eq!(held(&a) + held(&b), 0);
     }
 }
 
-/// A merge between devices carries no expiry, so one set before the clash is
-/// on the device that set it alone. Neither side changed it since, and neither
-/// loses it, though the held version is without it or changed its icon.
+/// An expiry set before the clash, on either device, is on both once it is
+/// over, and so is an icon one of them changed in it.
 #[test]
-fn an_expiry_only_one_device_has_outlasts_a_clash() {
+fn an_expiry_set_before_a_clash_outlasts_it() {
     let (vault, _) = plain_and_set();
     let expiry = || EntryUpdate {
         expires_at: Some(Some(EXPIRES * 1_000)),
@@ -942,9 +1041,7 @@ fn an_expiry_only_one_device_has_outlasts_a_clash() {
             };
             let got = [settings(&mut a), settings(&mut b)];
             let want = (at(EXPIRES), 42);
-            // Typing `b`'s value leaves `b` nothing to take from `a`.
-            let b_gets_it = !set_on_a || typed.is_empty();
-            if got[0] != want || (b_gets_it && got[1] != want) {
+            if got != [want; 2] {
                 wrong.push(format!("set on a: {set_on_a}, {typed:?}: {got:?}"));
             }
         }

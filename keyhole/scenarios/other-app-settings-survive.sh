@@ -60,7 +60,9 @@ def walk(el, path):
         if len(c) == 0:
             print(p, c.text or "")
         elif c.tag == "Item":
-            print(p, c.findtext("Key"), "=", c.findtext("Value"))
+            # Not the lists Keys keeps there itself.
+            if not c.findtext("Key").startswith("keys."):
+                print(p, c.findtext("Key"), "=", c.findtext("Value"))
         else:
             walk(c, p)
 for group in ET.parse(sys.stdin).getroot().iter("Group"):

@@ -195,7 +195,7 @@ mutate() { # $1=vault $2=device-prefix (unused since attachment names went share
     # second as a resolution (the sub-second hazard that silently
     # auto-merges a real clash — caught when this fuzzer first ran a
     # contended edit every round).
-    op=$((RANDOM % 13))
+    op=$((RANDOM % 14))
     case $op in
         7) "$KEYHOLE" --at "$AT" --uuid-seed "$(mix "$n")" create-group "$v" "g-$n" >/dev/null ;;
         8) g="$(random_group "$v")"
@@ -249,6 +249,18 @@ mutate() { # $1=vault $2=device-prefix (unused since attachment names went share
            if [ -n "$e" ]; then
                old="$(version_at "$v" "$e" 0)"
                if [ -n "$old" ]; then "$KEYHOLE" --at "$AT" delete-history "$v" "$e" "$old" >/dev/null; fi
+           fi ;;
+        13) e="$(random_entry "$v")"
+           # Set the expiry and the built-in icon, or clear them one time in
+           # three. No conflict: the last change made stands, and the digest
+           # covers both. Proven path: quiet-values-travel.sh.
+           if [ -n "$e" ]; then
+               if [ $((n % 3)) -eq 0 ]; then
+                   "$KEYHOLE" --at "$AT" save-entry "$v" "$e" --no-expiry --icon 0 >/dev/null
+               else
+                   "$KEYHOLE" --at "$AT" save-entry "$v" "$e" --icon $((n % 60 + 1)) \
+                       --expires-at "$(((n + 2000000) * 1000000))" >/dev/null
+               fi
            fi ;;
     esac
 }

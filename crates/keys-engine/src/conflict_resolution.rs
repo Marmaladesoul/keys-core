@@ -77,7 +77,8 @@ use crate::engine::{Engine, MERGE_REPROJECT_ATTEMPTS};
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, ConflictPayload};
 use crate::ingest::{EntryPart, ProjectedIngest};
-use crate::reconcile::{MergeStats, conflict_as_shown};
+use crate::quiet::Quiet;
+use crate::reconcile::{MergeStats, conflict_as_shown, swap_entry_in_tree};
 
 use crate::util::PASSWORD_FIELD;
 use crate::util::tree::find_entry;
@@ -221,6 +222,18 @@ fn resolved_vault(
             reason: e.to_string(),
         })?;
     keepass_merge::reconcile_timestamps(&mut merged, &shown.remote_vault);
+    // The choice is about what clashed. The quiet values were merged when the
+    // conflict was held, so ours stand, whichever side was chosen.
+    for conflict in &shown.outcome.entry_conflicts {
+        let id = conflict.entry_id;
+        if let (Some(ours), Some(mut landed)) = (
+            find_entry(&shown.local_vault.root, id),
+            find_entry(&merged.root, id).cloned(),
+        ) {
+            Quiet::of(ours).apply_to(&mut landed)?;
+            swap_entry_in_tree(&mut merged.root, landed);
+        }
+    }
 
     // 3. Record the resolution into the merged vault's Meta so it
     //    propagates: the next save writes a `keys.conflict_resolutions.v1`

@@ -63,8 +63,8 @@ pub struct SavedState {
     /// mirror, so don't delete the mirror while this names any, unless
     /// another copy is known to hold that side.
     pub held_conflicts: Vec<String>,
-    /// The entries the file has without everything the mirror holds of them:
-    /// an old version, the expiry, the built-in icon or the custom data.
+    /// The entries the file has without every old version the mirror holds of
+    /// them.
     /// Another writer put back a file without it. Known from this engine's
     /// own merges: one opened since then may name none, though the file is
     /// still short.

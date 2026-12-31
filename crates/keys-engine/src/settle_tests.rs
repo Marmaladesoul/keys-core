@@ -986,11 +986,11 @@ fn a_choice_answers_the_same_version_stored_again_by_any_owner() {
     }
 }
 
-/// What the resolver doesn't ask about, such as the expiry, comes from the
-/// side edited last. A later date on the same version, which the user was
-/// never shown, mustn't change which side that is.
+/// The version held can come back with a later date, which the user was never
+/// shown. The choice stands. No choice is about the expiry, and nothing says
+/// when it was set, so the later entry's stands.
 #[test]
-fn a_choice_keeps_to_the_dates_shown_when_the_version_held_comes_back_later() {
+fn a_choice_stands_when_the_version_held_comes_back_later() {
     for moves in [false, true] {
         let mut f = fixture();
         let shown = chrono::Utc::now() - chrono::Duration::hours(1);
@@ -1019,8 +1019,9 @@ fn a_choice_keeps_to_the_dates_shown_when_the_version_held_comes_back_later() {
         let entry = f.engine.entry(f.seed).expect("entry").expect("present");
         assert_eq!(entry.username, "u-local");
         assert_eq!(
-            entry.expires_at, None,
-            "the held version's expiry came with a choice of local (mirror moved: {moves})"
+            entry.expires_at,
+            Some(shown.timestamp() * 1_000),
+            "the held version's expiry was lost (mirror moved: {moves})"
         );
         assert_eq!(
             f.engine.conflict_owners(f.seed).expect("owners"),
