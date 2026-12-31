@@ -82,6 +82,8 @@ Vault contents rest on the first of three layers. The other two protect the keys
 
 **The master password travels to the vault's member devices, and to no others.** It is kept in the account's fleet document, sealed under that random key and padded to one length, so a device the user switches a vault on for opens it without being told the password. Opening it needs the member's own key behind the app's unlock. The key is not made from the keyfile, so holding the keyfile neither opens the password nor tests a guess at it, and a re-key makes a new one. A device that has told the account it had the vault isn't given the password when the vault is switched on there again: its user must type it (section 5 of `KNOWN-SECURITY-LIMITATIONS.md` lists what that leaves). The only other place the password leaves a device is the disaster-recovery backup (below).
 
+Changing the password on one member device changes it for all of them: the new one goes into the account's fleet document sealed the same way, and each member then changes its own copy of the vault. It is no way to take the vault back from a device, which gets the new password like any other member; removing the device, or re-keying the vault without it, is.
+
 The account's own **fleet document** (its devices, its vaults, each vault's sealed secrets, its settings and its People) protects itself the same way. Every value in it is sealed under a fleet key that is never stored in the sync store, and is a statement signed by the device that wrote it, whose enrolment the account identity key signed. The account identity key itself is on every device paired into the account, behind the app's unlock.
 
 ### Who it protects against

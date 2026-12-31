@@ -14,9 +14,10 @@
 //! that doesn't open, or whose writer isn't a current device, is ignored,
 //! whatever version it claims.
 //!
-//! **Each device writes the version it has in its own word**, once its own
-//! copy opens with it, so the password outlives any one device's records and
-//! comes along as each device follows the account to a new fleet document. At
+//! **Each device writes the version it has in its own word**, before its own
+//! copy changes to it ([`super::password_change`]), so the password outlives
+//! any one device's records and comes along as each device follows the
+//! account to a new fleet document. At
 //! a new epoch only the device that signs it writes the first version, before
 //! the epoch: any other that finds none waits, as it may have missed a change.
 //!
@@ -76,9 +77,26 @@ impl PasswordVersion {
     pub fn first() -> Result<Self, VaultSealError> {
         Ok(Self {
             version: FIRST_VERSION,
-            change_id: keys_pairing::random_id().map_err(|_| VaultSealError::Random)?,
+            change_id: change_id()?,
         })
     }
+
+    /// The version a change makes from this one. `None` past the last there
+    /// is.
+    ///
+    /// # Errors
+    /// [`SealSecretsError::Seal`] if the system random source fails.
+    pub(super) fn next(&self) -> Result<Option<Self>, SealSecretsError> {
+        let change_id = change_id()?;
+        Ok(self
+            .version
+            .checked_add(1)
+            .map(|version| Self { version, change_id }))
+    }
+}
+
+fn change_id() -> Result<[u8; CHANGE_ID_BYTES], VaultSealError> {
+    keys_pairing::random_id().map_err(|_| VaultSealError::Random)
 }
 
 /// Which of a writer's two slots for a vault a password record is in.

@@ -353,18 +353,23 @@ impl FleetVault {
             .max_by_key(|opened| opened.version)
     }
 
-    /// Whether `writer`'s own word has the password's version `version`, and
-    /// it opens under the epoch's password key, `key`.
-    pub(super) fn has_password_of(
+    /// The devices whose own word has `current` too, its version and the
+    /// password (a member can copy a version's number and id onto another
+    /// password), under the epoch's password key, `key`, in ascending order
+    /// of id.
+    pub(super) fn has_password(
         &self,
-        writer: &DeviceId,
         key: &PasswordKey,
-        version: PasswordVersion,
-    ) -> bool {
+        current: &OpenedPassword,
+    ) -> Vec<DeviceId> {
         self.passwords
             .iter()
-            .filter(|(by, _)| by == writer)
-            .any(|(by, record)| record.version() == version && record.open(by, key).is_some())
+            .filter(|(by, record)| {
+                let has = |password: Zeroizing<Vec<u8>>| *password == *current.password;
+                record.version() == current.version && record.open(by, key).is_some_and(has)
+            })
+            .map(|(by, _)| *by)
+            .collect()
     }
 
     /// The slot `writer`'s password record at the vault's epoch is in, if it

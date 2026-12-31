@@ -49,7 +49,7 @@ use std::sync::Arc;
 
 use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetVaultHere, PairingAccountKeys, SyncAccount,
-    SyncFleetMove, SyncRekeyedVault, SyncService, SyncVerbError,
+    SyncFleetMove, SyncRekeyedVault, SyncRemovalRefused, SyncService, SyncVerbError,
 };
 
 use crate::account::{
@@ -110,7 +110,7 @@ pub async fn remove_device(
     service: &SyncService,
     dir: &Path,
     removing: &RemoveDevice,
-    rekeyed: Option<Vec<u8>>,
+    rekeyed: RekeyedTo,
     written_off: Vec<Vec<u8>>,
 ) -> Result<()> {
     let removed = device_id_at(&removing.device)?;
@@ -136,7 +136,7 @@ pub async fn remove_device(
             .remove_device(
                 removed.clone(),
                 Arc::clone(&account),
-                rekeyed_vaults(rekeyed.as_ref(), &keyfile, &members),
+                rekeyed_vaults(&rekeyed, &keyfile, &members),
                 written_off.clone(),
             )
             .await
@@ -147,6 +147,19 @@ pub async fn remove_device(
             }
             Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(SYNC_POLL).await;
+            }
+            // As a client does at each unlock, so that the vault is known to
+            // open here with the account's password.
+            Err(SyncVerbError::RemovalRefused {
+                reason: SyncRemovalRefused::PasswordDiffers { .. },
+            }) if tokio::time::Instant::now() < deadline => {
+                let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+                match service.take_part(my_key).await {
+                    Ok(part) if part.password_differs.is_empty() => {}
+                    Ok(_) => bail!("removal refused (the vault's password differs)"),
+                    Err(SyncVerbError::FleetUnread) => tokio::time::sleep(SYNC_POLL).await,
+                    Err(error) => bail!("taking part before a removal was refused ({error:?})"),
+                }
             }
             Err(error) => bail!("removal refused ({error:?})"),
         }
@@ -172,6 +185,7 @@ pub async fn rekey_vault(
     dir: &Path,
     vault_id: &str,
     args: &RekeyVaultArgs,
+    new_password: Option<Vec<u8>>,
 ) -> Result<()> {
     let left_out = device_ids_at(&args.leave_out)?;
     let me = device_keys(dir)?.device_id();
@@ -188,7 +202,9 @@ pub async fn rekey_vault(
             let asked = service.put_back_vault(vault, account, chosen, my_key).await;
             ("put back", asked)
         } else {
-            let asked = service.rekey_vault(vault, account, chosen, my_key).await;
+            let asked = service
+                .rekey_vault(vault, account, chosen, my_key, new_password.clone())
+                .await;
             ("re-keyed", asked)
         };
         match asked {
@@ -233,18 +249,26 @@ fn new_keyfile() -> Result<Vec<u8>> {
 /// The vault `vault_id` names, if any, re-keyed under `keyfile` for
 /// `members`.
 fn rekeyed_vaults(
-    vault_id: Option<&Vec<u8>>,
+    rekeyed: &RekeyedTo,
     keyfile: &[u8],
     members: &[Vec<u8>],
 ) -> Vec<SyncRekeyedVault> {
-    vault_id
+    (rekeyed.vault_id.iter())
         .map(|vault_id| SyncRekeyedVault {
             vault_id: vault_id.clone(),
             keyfile: keyfile.to_vec(),
             members: members.to_vec(),
+            new_password: rekeyed.new_password.clone(),
         })
-        .into_iter()
         .collect()
+}
+
+/// The vault a move re-keys, by its id in the account, if it does, and the
+/// password it changes it to, if it does that.
+#[derive(Default)]
+pub struct RekeyedTo {
+    pub vault_id: Option<Vec<u8>>,
+    pub new_password: Option<Vec<u8>>,
 }
 
 /// What `--lost-or-stolen` was asked.
@@ -329,6 +353,10 @@ pub async fn lost_or_stolen(
     let listed: Vec<Vec<u8>> = survivors.iter().cloned().chain([me]).collect();
     wait_until_listed(service, &listed, args.recovery_code.is_some(), deadline).await?;
     print_left_out(service, dir, vault, rekeyed.as_ref(), &survivors).await?;
+    let rekeyed = RekeyedTo {
+        vault_id: rekeyed,
+        new_password: None,
+    };
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let new_account = if dir.join(NEW_ACCOUNT_FILE).exists() {
         PairingAccountKeys::from_stored(read(dir, NEW_ACCOUNT_FILE)?)?
@@ -364,7 +392,7 @@ pub async fn lost_or_stolen(
                 recovery_code.clone(),
                 backup_key.clone(),
                 my_enrolment.clone(),
-                rekeyed_vaults(rekeyed.as_ref(), &keyfile, &members),
+                rekeyed_vaults(&rekeyed, &keyfile, &members),
             )
             .await
         {

@@ -494,7 +494,7 @@ pub(crate) enum IndexSays {
 
 impl IndexSays {
     /// What a round reports instead of publishing, or `None` to go on.
-    fn holds(self) -> Option<PublishStatus> {
+    pub(crate) fn holds(self) -> Option<PublishStatus> {
         match self {
             Self::Publish => None,
             Self::MovedOn => Some(PublishStatus::MovedOn),
@@ -526,9 +526,13 @@ pub(crate) struct RoundInput<T: Transport> {
     /// its current epoch: it may be published to, as a document this device
     /// created may.
     pub(crate) standing: bool,
-    /// What the account's latest fleet read says of publishing to `doc`.
-    pub(crate) index: IndexSays,
-    /// The epoch that read indexes a vault at on `doc`, unless `index` stops
+    /// What to report instead of publishing, if the account's latest fleet
+    /// read ([`IndexSays`]) says not to.
+    pub(crate) holds: Option<PublishStatus>,
+    /// What to report instead of publishing another file, unless the vault is
+    /// known to open here with the account's password.
+    pub(crate) password_holds: Option<PublishStatus>,
+    /// The epoch that read indexes a vault at on `doc`, unless the read stops
     /// it being published to.
     pub(crate) epoch: Option<CommittedEpoch>,
     pub(crate) memo: RoundMemo,
@@ -1827,7 +1831,7 @@ async fn publish<T: Transport>(
     report: &mut RoundReport,
 ) {
     let t = &input.tunables;
-    if let Some(held) = input.index.holds() {
+    if let Some(held) = input.holds {
         report.publish = held;
         return;
     }
@@ -1855,6 +1859,10 @@ async fn publish<T: Transport>(
     if own == Some(vouched.hash) || (own.is_some() && peer_copies.contains(&vouched.hash)) {
         report.publish = PublishStatus::Current;
         report.clear(ProblemKey::SendingPaused);
+        return;
+    }
+    if let Some(held) = input.password_holds {
+        report.publish = held;
         return;
     }
     if report.memo.publish_mismatch == Some(vouched.hash) {

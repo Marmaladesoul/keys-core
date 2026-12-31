@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::index::{index_alone, once_read};
+use common::index::{index_alone, once_read, password_agrees};
 use common::{
     Account, Device, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol,
     fleet_key, pair, syncing, tunables, until, vault, wanted,
@@ -657,6 +657,7 @@ async fn a_document_the_account_signs_may_be_published_to() {
         .set_desired(vec![named(&v, Some(doc))])
         .await
         .expect("desired");
+    password_agrees(&p.a, &v).await;
     p.a.offers(doc, b"a's").await;
     until("a to be current", || {
         p.a.status(&v).publish == PublishStatus::Current
@@ -682,6 +683,7 @@ async fn a_vault_indexed_on_another_document_publishes_no_more_to_the_old_one() 
     let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     indexed(&p, doc, 1).await;
     let (engine_a, _engine_b) = (p.a.unlock(&v).await, p.b.unlock(&v).await);
+    password_agrees(&p.a, &v).await;
     engine_a.save(b"before");
     p.a.offers(doc, b"before").await;
 
@@ -723,6 +725,7 @@ async fn a_vault_named_by_an_id_the_account_doesnt_index_publishes_nothing() {
     assert!(!net.offers(doc, p.da.author, b"before it was indexed"));
 
     indexed(&p, doc, 1).await;
+    password_agrees(&p.a, &v).await;
     p.a.offers(doc, b"before it was indexed").await;
     assert!(p.a.service.share_ticket(v.clone()).await.is_ok());
 }
@@ -769,6 +772,7 @@ async fn status_says_what_this_device_has_merged_from_each_device() {
     })
     .await;
     let engine_a = p.a.unlock(&v).await;
+    password_agrees(&p.a, &v).await;
     engine_a.save(b"two");
     p.a.offers(doc, b"two").await;
     until("b to merge a's next copy", || engine_b.ingest_count() == 1).await;

@@ -176,9 +176,10 @@ subtree-membership.sh 1
 sync-lifecycle-account-full.sh 380
 sync-lifecycle-account.sh 27
 sync-lifecycle-away-for-two-removals.sh 305
+sync-lifecycle-change-password.sh 495
 sync-lifecycle-conflict.sh 37
 sync-lifecycle-establish.sh 48
-sync-lifecycle-first-copy.sh 90
+sync-lifecycle-first-copy.sh 136
 sync-lifecycle-join-late-peer.sh 50
 sync-lifecycle-kdf-unasked.sh 60
 sync-lifecycle-keyfile-required.sh 38

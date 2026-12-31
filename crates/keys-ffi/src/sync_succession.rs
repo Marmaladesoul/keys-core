@@ -94,13 +94,17 @@ use zeroize::Zeroizing;
 /// A vault a removal re-keys: its id in the account, its new `keyfile`
 /// (the file contents, in any format a vault's keyfile may take, as
 /// [`crate::generate_keyfile`] mints one), and the remaining devices the
-/// user chose as its `members` by device id, this one among them. The
-/// removal makes its new document.
+/// user chose as its `members` by device id, this one among them. With a
+/// `new_password`, its password changes too: each member gets it as it takes
+/// the re-key up. The removal makes its new document. Asked again to finish a
+/// removal cut short, the keyfile and password it was first asked with stand.
 #[derive(uniffi::Record)]
 pub struct SyncRekeyedVault {
     pub vault_id: Vec<u8>,
     pub keyfile: Vec<u8>,
     pub members: Vec<Vec<u8>>,
+    #[uniffi(default = None)]
+    pub new_password: Option<Vec<u8>>,
 }
 
 /// Device ids as a client gives them.
@@ -126,6 +130,7 @@ pub(crate) fn synced_keyfile_key(
 impl SyncRekeyedVault {
     /// As the sync service's removal takes it: the keyfile read to its key.
     fn into_sync(self) -> Result<ks::RekeyedVaultInput, SyncVerbError> {
+        let new_password = self.new_password.map(Zeroizing::new);
         let keyfile_key = synced_keyfile_key(self.keyfile)?;
         let vault_id = vault_id(&self.vault_id).map_err(|_| SyncVerbError::InvalidId {
             kind: SyncIdKind::Vault,
@@ -135,6 +140,7 @@ impl SyncRekeyedVault {
             vault_id,
             keyfile_key,
             members,
+            new_password,
         })
     }
 }
@@ -228,6 +234,15 @@ pub enum SyncRemovalRefused {
     /// nor the one its holding names (keep one), its sync for the vault is
     /// off, or the client hasn't given its list of vaults since launch.
     NotHeldByRemover { vault_id: Vec<u8> },
+    /// A re-keyed vault given no new password opens here with one that isn't
+    /// known to be the account's current one, which its members would all
+    /// change to: open it if it is shut, then ask
+    /// [`SyncService::current_password`] and settle what it says, or give
+    /// the vault a new password. Ask for the current one just before a
+    /// removal too: a change another device has only now made isn't refused,
+    /// and the removal would undo it. Never from Lost or Stolen, which
+    /// re-keys it with the password it opens with here.
+    PasswordDiffers { vault_id: Vec<u8> },
     /// A vault's move to its new document isn't proven by the document it
     /// is at, nor by one below its epoch this device holds it on (removing
     /// a device, as its holding says; Lost or Stolen, as it syncs it):
@@ -345,6 +360,11 @@ impl From<ks::RemoveDeviceError> for SyncVerbError {
     fn from(error: ks::RemoveDeviceError) -> Self {
         match error {
             ks::RemoveDeviceError::Refused(refused) => refused.into(),
+            ks::RemoveDeviceError::PasswordDiffers(id) => Self::RemovalRefused {
+                reason: SyncRemovalRefused::PasswordDiffers {
+                    vault_id: id.to_vec(),
+                },
+            },
             ks::RemoveDeviceError::Verb(verb) => verb.into(),
         }
     }

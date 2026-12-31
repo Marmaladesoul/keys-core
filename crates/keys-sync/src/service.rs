@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use keys_account::Roster;
 use keys_account::fleet::{
-    AccountFull, FleetRecord, HeadHash, PersonId, SwitchIntent, SwitchIntentRefused,
+    AccountFull, CurrentPassword, FleetRecord, HeadHash, PersonId, SwitchIntent,
+    SwitchIntentRefused,
 };
 use keys_account::friendship::FriendshipPlace;
 use keys_pairing::{AccountKeys, DeviceVaultKey};
@@ -30,6 +31,7 @@ use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, VaultId};
 use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
 use crate::keyfile::SealedFactors;
+use crate::password::{ChangePassword, PasswordAsked, PasswordError, PasswordOf};
 use crate::rekey::{RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault};
 use crate::round::AdoptionSave;
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
@@ -820,7 +822,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::KeyUnavailable`] (ask again) or
     /// [`VerbError::KeyFactorsUnusable`] for what a re-keyed vault opens with
     /// here (its keyfile proves the move, and its password goes with it, so
-    /// one the user has shut is opened first), [`VerbError::KeyfileRequired`] if that
+    /// one the user has shut is opened first, and its password found to be
+    /// the account's: [`RemoveDeviceError::PasswordDiffers`]), [`VerbError::KeyfileRequired`] if that
     /// vault opens without one, or a write's.
     pub async fn remove_device(
         &self,
@@ -1116,6 +1119,71 @@ impl<B: TransportBinder> SyncService<B> {
                 request: Box::new(request),
                 reply,
             })
+            .map_err(|_| VerbError::ShutDown)?;
+        answer.await.unwrap_or(Err(VerbError::ShutDown.into()))
+    }
+
+    /// Changes the master password of `request.vault` for every device that
+    /// has it ([`crate::password`]). Only the account hears of it here: the
+    /// client then changes the vault file and what the key provider gives, and
+    /// calls [`Self::take_part`]. Keep the new password aside before calling
+    /// this: from then on the other devices may already open the vault with
+    /// it.
+    ///
+    /// The password the vault opens with here must be the account's current
+    /// one. Where something that doesn't sync changed the file's password,
+    /// passing that one on is this call with it as the new password.
+    ///
+    /// Following another device's change is this call too, with the password
+    /// [`Self::current_password`] gave: it puts it in this device's own word.
+    ///
+    /// Asked again after an answer was lost, it writes nothing if the change
+    /// landed. Two devices changing it at once each succeed, and
+    /// [`Self::current_password`] tells the one whose change lost. A failure
+    /// other than a refusal may have landed: ask again.
+    ///
+    /// # Errors
+    /// [`PasswordError::Refused`]; else [`PasswordError::Verb`], as for
+    /// [`Self::switch_on`] (`KeyUnavailable` for a vault that is shut).
+    pub async fn change_password(&self, request: ChangePassword) -> Result<(), PasswordError> {
+        let of = PasswordOf {
+            vault: request.vault,
+            vault_key: request.vault_key,
+        };
+        self.password(of, |reply| {
+            PasswordAsked::Change(request.new_password, reply)
+        })
+        .await
+    }
+
+    /// The current password of `vault`, if it isn't the one the vault opens
+    /// with here ([`crate::password`]), and the devices that have it. It
+    /// writes nothing, and goes by the account's latest read, complete or not:
+    /// ask at each unlock and after each change to the account's status. The
+    /// key provider must give the
+    /// password the vault opened with here until now, so a vault that is shut
+    /// is told nothing.
+    ///
+    /// # Errors
+    /// As for [`Self::change_password`].
+    pub async fn current_password(
+        &self,
+        vault: VaultId,
+        vault_key: Arc<DeviceVaultKey>,
+    ) -> Result<CurrentPassword, PasswordError> {
+        self.password(PasswordOf { vault, vault_key }, PasswordAsked::Current)
+            .await
+    }
+
+    async fn password<T>(
+        &self,
+        of: PasswordOf,
+        asked: impl FnOnce(oneshot::Sender<Result<T, PasswordError>>) -> PasswordAsked,
+    ) -> Result<T, PasswordError> {
+        let (reply, answer) = oneshot::channel();
+        let asked = asked(reply);
+        self.inputs
+            .send(Input::Password { of, asked })
             .map_err(|_| VerbError::ShutDown)?;
         answer.await.unwrap_or(Err(VerbError::ShutDown.into()))
     }

@@ -120,12 +120,13 @@ impl<B: TransportBinder> Actor<B> {
             let vault_id = named.ok_or(VaultRekeyRefused::NotIndexedHere)?;
             // The random source failing is also what fails a seal.
             let factors = VaultFactors::mint().map_err(|_| VerbError::Unsealable)?;
+            let held_password = &made.from_factors.password;
             let vault = fleet::RekeyedVault {
                 vault_id,
                 doc_id: made.doc.0,
                 ticket: made.ticket.as_bytes(),
                 factors: &factors,
-                password: &made.from_factors.password,
+                password: request.new_password.as_ref().unwrap_or(held_password),
                 members: request.members.clone(),
                 from: MovedFrom {
                     access: &made.from,
@@ -136,7 +137,8 @@ impl<B: TransportBinder> Actor<B> {
             let (view, account) = (&read.view, &request.account);
             let records = match &request.vault_is {
                 RekeyedVaultIs::Indexed => {
-                    plan_vault_rekey(view, account, &me, &request.vault_key, &vault, access)
+                    let key = &request.vault_key;
+                    plan_vault_rekey(view, account, &me, key, &vault, held_password, access)
                 }
                 RekeyedVaultIs::LeftOut => plan_vault_put_back(view, account, &me, &vault, access),
             }?;

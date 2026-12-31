@@ -90,6 +90,7 @@ pub mod host;
 pub mod ids;
 pub mod index;
 mod keyfile;
+pub mod password;
 pub mod redact;
 pub mod rekey;
 mod round;
@@ -122,6 +123,7 @@ pub use host::{
 pub use ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId, VaultIdError};
 pub use index::{IndexOutcome, IndexVault, IndexVaultError, IndexedVault, TakePart, TakenPart};
 pub use keyfile::SealedFactors;
+pub use password::{ChangePassword, PasswordError};
 pub use rekey::{
     MoveWord, OfferedMove, RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault,
     RekeyedVaultIs, Vouch,

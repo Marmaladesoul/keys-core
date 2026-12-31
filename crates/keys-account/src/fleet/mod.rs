@@ -37,6 +37,7 @@ pub mod last_copy;
 pub mod limits;
 pub mod lost_or_stolen;
 pub mod password;
+pub mod password_change;
 pub mod people;
 pub mod read;
 pub mod record;
@@ -69,6 +70,9 @@ pub use lost_or_stolen::{
     vaults_left_out,
 };
 pub use password::{MAX_VAULT_PASSWORD_BYTES, PasswordSlot, PasswordVersion, VaultPassword};
+pub use password_change::{
+    CurrentPassword, PasswordRefused, current_password, plan_password_change,
+};
 pub use people::{
     InviteKnock, IssuedInvite, PERSON_ID_BYTES, PERSON_SALT_BYTES, PersonId, PersonName, PersonPin,
     PersonRemoved, PersonRetired, PersonSalt, ReceivedInvite, Verified, person_id_of,

@@ -58,6 +58,7 @@ use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexVault, TakePart, TakenPart};
 use crate::keyfile::{HeldFactors, KeyfileKeys, SealedFactors};
+use crate::password::{PasswordAsked, PasswordOf};
 use crate::redact;
 use crate::rekey::{RekeyOffer, RekeyVault};
 use crate::round::{
@@ -84,12 +85,14 @@ use crate::transport::{
 mod friends;
 mod indexing;
 mod moving;
+mod password;
 mod rekey;
 mod switch;
 mod take_up;
 
 use indexing::{HeldToTake, IndexReply};
 use moving::{LetGo, Moving, RemovalReply};
+use password::PasswordFound;
 use rekey::{RekeyDoc, RekeyReply};
 use switch::SwitchReply;
 pub(crate) use take_up::{HeldHere, TakeUpRequest};
@@ -238,6 +241,17 @@ pub(crate) enum Input<T> {
         held: Vec<HeldToTake>,
         left_out: Box<TakenPart>,
         reply: Reply<TakenPart>,
+    },
+    /// A vault's password changes, or its current one is asked for.
+    Password {
+        of: PasswordOf,
+        asked: PasswordAsked,
+    },
+    /// What this device holds that vault with.
+    PasswordHeld {
+        of: PasswordOf,
+        asked: PasswordAsked,
+        held: Box<HeldToTake>,
     },
     /// A holding that carries no earlier claim was written for each vault,
     /// planned when its merges had been forgotten that many times.
@@ -606,6 +620,9 @@ struct Slot {
     /// document. In memory only: a client that starts again changes nothing
     /// with a keyfile it was given before.
     handed_over_on: BTreeSet<DocId>,
+    /// What was last found of the vault's password here against the
+    /// account's. In memory only: a client asks at each unlock.
+    password: Option<PasswordFound>,
     /// How often [`Actor::forget_merged`] has run.
     forgets: u64,
     /// This device has written a holding since that claims nothing from
@@ -745,6 +762,7 @@ impl Slot {
             merged_copies: BTreeMap::new(),
             void_through: None,
             handed_over_on: BTreeSet::new(),
+            password: None,
             forgets: 0,
             claims_dropped: false,
             decisions: Vec::new(),
@@ -1545,6 +1563,7 @@ impl<B: TransportBinder> Actor<B> {
             Input::TakePart { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
+            Input::Password { asked, .. } => asked.refuse(unavailable.into()),
             Input::SealedFactors { reply, .. } | Input::SealedFactorsFrom { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
@@ -1805,6 +1824,8 @@ impl<B: TransportBinder> Actor<B> {
                 left_out,
                 reply,
             } => self.take_part_tickets(&request, &held, *left_out, reply),
+            Input::Password { of, asked } => self.password(of, asked),
+            Input::PasswordHeld { of, asked, held } => self.password_held(&of, asked, &held),
             Input::ClaimsDropped(vaults) => self.claims_dropped(vaults),
             Input::RekeyOffer {
                 vault,
@@ -2440,6 +2461,8 @@ impl<B: TransportBinder> Actor<B> {
         });
         slot.memo.unlocked();
         slot.resets.unlocks += 1;
+        // Something else may have changed the file's password meanwhile.
+        slot.password = None;
         slot.dirty = true;
     }
 
@@ -4821,6 +4844,7 @@ impl<B: TransportBinder> Actor<B> {
         let standing = self.has_standing(vault, doc);
         let index = self.index_says(vault, doc);
         let epoch = self.committed_epoch(vault, doc, index);
+        let password_holds = (epoch.as_ref()).and_then(|_| self.password_holds(vault, doc));
         let attached = self.engines.get(vault);
         let engine = attached.map(|a| Arc::clone(&a.engine));
         let attachment = attached.map(|a| a.attachment);
@@ -4866,7 +4890,8 @@ impl<B: TransportBinder> Actor<B> {
             merge_again,
             handed_over: self.slot(vault).handed_over_on.contains(&doc),
             standing,
-            index,
+            holds: index.holds(),
+            password_holds,
             epoch,
             memo,
             hold_publish,

@@ -4,8 +4,8 @@
 //! **Re-keying one vault** ([`SyncService::rekey_vault`]) moves it to a new
 //! document under a new keyfile for the devices the user chooses, with no
 //! device removed from the account: a device left out keeps the copy it has
-//! and gets nothing newer. The password stays as it is, and goes to the
-//! members sealed under a key the re-key makes.
+//! and gets nothing newer. The password stays as it is unless a new one is
+//! given, and goes to the members sealed under a key the re-key makes.
 //!
 //! **Taking a re-key up.** When the account moves a vault this device syncs
 //! to a new document under a new keyfile (this, or a removal that re-keys
@@ -171,13 +171,16 @@ fn rekey_request(
     account: &PairingAccountKeys,
     members: &[Vec<u8>],
     my_key: &DeviceVaultKey,
+    new_password: Option<Vec<u8>>,
     place: ks::RekeyedVaultIs,
 ) -> Result<ks::RekeyVault, SyncVerbError> {
+    let new_password = new_password.map(Zeroizing::new);
     Ok(ks::RekeyVault {
         vault: self::vault_id(vault_id)?,
         account: Arc::clone(&account.inner),
         vault_key: my_key.shared(),
         members: device_ids(members)?,
+        new_password,
         vault_is: place,
     })
 }
@@ -400,8 +403,10 @@ impl SyncService {
     /// that hadn't taken the vault's last re-key up may be refused it
     /// ([`SyncRekeyRefused::NotSealedHere`]).
     ///
-    /// The vault's password goes with it, as this device has it. It is refused
-    /// where that isn't the account's current one, but a device no member has
+    /// The vault's password goes with it, as this device has it, or changed to
+    /// `new_password`: keep that aside first, as for
+    /// [`Self::change_password`]. It is refused where the one this device has
+    /// isn't the account's current one, but a device no member has
     /// switched the vault on for ([`crate::SyncTakenPart::not_switched_on`])
     /// can't tell: every member's copy then takes this device's. So offer it
     /// there only when no member is left to switch the vault on for it.
@@ -410,15 +415,17 @@ impl SyncService {
     /// [`SyncVerbError::RekeyVaultRefused`] with the reason (nothing
     /// written); [`SyncVerbError::InvalidId`] for a member that isn't a device id;
     /// else as for [`Self::switch_on`].
+    #[uniffi::method(default(new_password = None))]
     pub async fn rekey_vault(
         &self,
         vault_id: String,
         account: Arc<PairingAccountKeys>,
         members: Vec<Vec<u8>>,
         my_key: Arc<DeviceVaultKey>,
+        new_password: Option<Vec<u8>>,
     ) -> Result<(), SyncVerbError> {
         let place = ks::RekeyedVaultIs::Indexed;
-        let request = rekey_request(vault_id, &account, &members, &my_key, place)?;
+        let request = rekey_request(vault_id, &account, &members, &my_key, new_password, place)?;
         Ok(self.inner.rekey_vault(request).await?)
     }
 
@@ -459,7 +466,7 @@ impl SyncService {
         my_key: Arc<DeviceVaultKey>,
     ) -> Result<(), SyncVerbError> {
         let place = ks::RekeyedVaultIs::LeftOut;
-        let request = rekey_request(vault_id, &account, &members, &my_key, place)?;
+        let request = rekey_request(vault_id, &account, &members, &my_key, None, place)?;
         Ok(self.inner.rekey_vault(request).await?)
     }
 

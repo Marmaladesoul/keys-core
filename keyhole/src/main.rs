@@ -42,6 +42,7 @@ mod pairing_net;
 mod save_owed;
 mod sync_account;
 mod sync_fill;
+mod sync_password;
 mod sync_serve;
 mod sync_succession;
 
@@ -2065,6 +2066,26 @@ enum Command {
         /// device had the vault before.
         #[arg(long)]
         typed_password_env: Option<String>,
+        /// Change the vault's password for every device that has it to what
+        /// this environment variable holds, once the run has taken its part.
+        #[arg(long)]
+        change_password: Option<String>,
+        /// With `--rekey` or `--rekey-vault`: change the vault's password in
+        /// the re-key to what this environment variable holds.
+        #[arg(long, requires = "rekeying", conflicts_with_all = ["put_back", "lost_or_stolen"])]
+        rekey_password: Option<String>,
+        /// Follow a change of the vault's password, or finish one of this
+        /// device's own cut short.
+        #[arg(long)]
+        follow_password: bool,
+        /// With `--follow-password`: where another app changed the file's
+        /// password, pass it on to the account's other devices.
+        #[arg(long, requires = "follow_password")]
+        pass_on_password: bool,
+        /// End the process part-way through changing the file to a new
+        /// password, as one killed there: nothing is saved or shut down.
+        #[arg(long, value_enum)]
+        stop_changing: Option<sync_password::StopChanging>,
         /// With `--vouch-for`: the code the user read off that device.
         #[arg(long, requires = "vouch_for")]
         vouch_code: Option<String>,
@@ -2550,6 +2571,11 @@ async fn main() -> Result<()> {
             unjoined,
             hold_move,
             typed_password_env,
+            change_password,
+            rekey_password,
+            follow_password,
+            pass_on_password,
+            stop_changing,
             vouch_for,
             vouch_code,
             device_code,
@@ -2643,6 +2669,13 @@ async fn main() -> Result<()> {
                 typed_password: typed_password_env
                     .map(|var| read_password(&var))
                     .transpose()?,
+                changing: sync_password::PasswordArgs {
+                    change_to: change_password.map(|var| read_password(&var)).transpose()?,
+                    follow: follow_password,
+                    pass_on: pass_on_password,
+                    stop: stop_changing,
+                },
+                rekey_password: rekey_password.map(|var| read_password(&var)).transpose()?,
                 show_device_code: device_code,
                 never_fetch_from,
                 previous_doc_window: serve_window_secs.map(std::time::Duration::from_secs),

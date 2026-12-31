@@ -313,6 +313,14 @@ three_members() {
     echo "ok: the vault is indexed with three members"
 }
 
+# opens_with <name> <password>: whether that device's file opens with it,
+# read by a fresh process with the mirror gone.
+opens_with() {
+    as "$1"
+    rm -rf "${WORK:?}/${1:?}.kdbx.mirror"
+    KEYHOLE_PASSWORD="$2" "$KEYHOLE" list "$WORK/$1.kdbx" $(keyfile) >/dev/null 2>&1
+}
+
 # opens_only_with_its_keyfile <name>: the device's vault file opens with the
 # keyfile it keeps, and not with the one the vault began with.
 opens_only_with_its_keyfile() {

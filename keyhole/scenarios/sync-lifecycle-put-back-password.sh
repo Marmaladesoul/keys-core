@@ -12,14 +12,6 @@ source "$(dirname "$0")/sync-put-back.inc"
 B_PASSWORD="chosen-on-b-since"
 B_LATER="Made on B under its new password"
 
-# opens_with <name> <password>: whether that device's file opens with it,
-# read by a fresh process with the mirror gone.
-opens_with() {
-    as "$1"
-    rm -rf "${WORK:?}/${1:?}.kdbx.mirror"
-    KEYHOLE_PASSWORD="$2" "$KEYHOLE" list "$WORK/$1.kdbx" $(keyfile) >/dev/null 2>&1
-}
-
 edit_apart
 as b
 KEYHOLE_NEW_PASSWORD="$B_PASSWORD" "$KEYHOLE" rekey "$VB" $(keyfile) --new-keyfile "$KEYFILE" >/dev/null

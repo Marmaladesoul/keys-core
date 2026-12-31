@@ -139,14 +139,16 @@ impl FleetMove {
 /// new keyfile's key, and the remaining devices the user chose as its
 /// members (this device among them). The removal makes the vault's new
 /// document and mints the key its password is sealed under there (the
-/// password is the one the key provider gives, so a vault the user has shut
-/// is opened first); each member, this device included, then takes the re-key
+/// password is the one the key provider gives, unless `new_password` changes
+/// it, so a vault the user has shut is opened first); each member, this device included, then takes the re-key
 /// up ([`crate::rekey`]), changing its own copy of the vault to the new
 /// keyfile.
 pub struct RekeyedVaultInput {
     pub vault_id: FleetVaultId,
     pub keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
     pub members: Vec<FleetDeviceId>,
+    /// The vault's password from here on, if it changes with the re-key.
+    pub new_password: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// What removing a device takes: the device, the account's keys (removal
@@ -351,7 +353,7 @@ pub(crate) fn outranked(waiting: &FleetMove, read: &FleetRead) -> bool {
 /// against the account as named before anything is made, and a call that
 /// finishes a move writes the records its first call planned, so the
 /// secrets it was asked with again (the new account keys, the vault key,
-/// the vaults' tickets and keyfile keys) aren't used.
+/// the vaults' tickets, keyfile keys and new passwords) aren't used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MoveKey {
     kind: MoveKind,
@@ -459,6 +461,12 @@ pub enum RemoveDeviceError {
     /// document.
     #[error(transparent)]
     Refused(#[from] RemovalRefused),
+    /// This vault would be re-keyed with the password it opens with here,
+    /// which isn't known to be the account's current one: open it if it is
+    /// shut, then ask [`crate::SyncService::current_password`] and settle
+    /// what it says, or give the vault a new password. Nothing was written. Lost or Stolen never waits for this.
+    #[error("a vault's password here isn't known to be the account's current one")]
+    PasswordDiffers(FleetVaultId),
     /// The verb failed; ask again. Once the new document is written, asking
     /// again to remove the same device writes the same old document's
     /// records again, unless newer records have overtaken the removal.
@@ -782,7 +790,7 @@ async fn plan<T: Transport>(
                 doc_id: doc.0,
                 ticket,
                 factors,
-                password: &from.factors.password,
+                password: (vault.new_password.as_ref()).unwrap_or(&from.factors.password),
                 members: vault.members.clone(),
                 from: MovedFrom {
                     access: &from.access,

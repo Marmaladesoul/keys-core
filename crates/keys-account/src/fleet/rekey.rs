@@ -70,8 +70,8 @@ pub enum VaultRekeyRefused {
     /// committed to for the vault's current epoch.
     #[error("the vault's keyfile key isn't the one the account committed to")]
     KeyfileDiffers,
-    /// The master password given isn't the vault's current one in the
-    /// account.
+    /// The master password the vault opens with here isn't its current one in
+    /// the account.
     #[error("the vault's password isn't the account's current one")]
     PasswordDiffers,
     /// This device isn't among the members chosen: whoever re-keys a vault
@@ -106,6 +106,10 @@ pub enum VaultRekeyRefused {
 /// password there; and last the epoch, signed by `account`, which is what
 /// moves the vault.
 ///
+/// `held_password` is what the vault opens with here, which must be the
+/// account's current password, and `vault.password` its password from here on:
+/// the same one, or a new one the user chose with the re-key.
+///
 /// `vault.factors` must be newly minted for each call
 /// ([`keys_pairing::vault_seal::VaultFactors::mint`]), a call repeated after a
 /// failure included. One used before may be held by a device this re-key
@@ -137,6 +141,7 @@ pub fn plan_vault_rekey(
     me: &DeviceEnrolment,
     vault_key: &DeviceVaultKey,
     vault: &RekeyedVault<'_>,
+    held_password: &[u8],
     write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<Vec<FleetRecord>, VaultRekeyRefused> {
     check_account(view, account, me)?;
@@ -154,7 +159,7 @@ pub fn plan_vault_rekey(
         .factors_by_sealer(&view.devices, me_id, vault_key, vault.from.access)
         .next()
         .and_then(|(_, factors)| current.open_password(&factors.password_key))
-        .is_some_and(|password| *password.password != *vault.password)
+        .is_some_and(|current| *current.password != *held_password)
     {
         return Err(VaultRekeyRefused::PasswordDiffers);
     }
