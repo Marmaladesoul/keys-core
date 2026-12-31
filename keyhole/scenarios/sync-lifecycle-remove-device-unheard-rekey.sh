@@ -10,7 +10,8 @@
 # account's removal, and its own re-key is no longer the vault's: it is
 # refused B's, for want of a proof, and offers it. With B's code A takes it
 # up, publishes nothing until B's copy has merged, and both hold both edits,
-# across fresh processes. C, back, is told it was removed.
+# across fresh processes. C, back, is told it was removed, takes up neither
+# re-key, and holds neither edit.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
@@ -23,6 +24,8 @@ three_members
 
 as a; serve a "$A" "$VA" --rekey-vault
 await a "^serve: re-keyed the vault members=3$"
+await a "^serve: took up re-key doc "
+await a "^serve: took part$"
 await a "^fleet: indexed epoch=2 "
 stop a
 "$KEYHOLE" create-entry "$VA" "$A_EDIT" $(keyfile) >/dev/null
@@ -32,6 +35,8 @@ as b; serve b "$B" "$VB" --remove-device "$C" --rekey --remove-once "$WORK/remov
 await b "^serve: ready to remove a device$"
 touch "$WORK/remove"
 await b "^serve: removed device epoch=1$"
+await b "^serve: took up re-key doc "
+await b "^serve: took part$"
 await b "^fleet: indexed epoch=2 "
 stop b
 "$KEYHOLE" create-entry "$VB" "$B_EDIT" $(keyfile) >/dev/null
@@ -65,7 +70,14 @@ echo "ok: with B's code, A takes B's re-key up, and merges before it publishes"
 as a; serve a "$A" "$VA"; as c; serve c "$C" "$VC"
 await c "^serve: removed from the account "
 stop c; stop a
-echo "ok: C, back, is told it was removed"
+never c "^serve: took up re-key doc "
+as c; rm -rf "${VC:?}.mirror"
+listed="$("$KEYHOLE" list "$VC" $(keyfile))"
+for title in "$A_EDIT" "$B_EDIT"; do
+    ! grep -qF -- "$title" <<<"$listed" \
+        || { echo "FAIL: C, removed, holds '$title'"; dump; exit 1; }
+done
+echo "ok: C, back, is told it was removed, and holds neither edit"
 
 for who in a b; do
     as "$who"
