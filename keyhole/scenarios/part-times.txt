@@ -1,4 +1,5 @@
 account-add-device.sh 4
+account-check-device.sh 6
 account-enrolment.sh 2
 account-fleet.sh 66
 account-friend-reverify.sh 413

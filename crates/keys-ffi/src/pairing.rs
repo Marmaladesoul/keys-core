@@ -52,8 +52,8 @@ pub enum PairingFfiError {
     /// The call doesn't apply to the sheet's current state.
     #[error("the pairing sheet is not in a state that allows this")]
     WrongState,
-    /// An endpoint id or public key wasn't its type's length (32 bytes, or
-    /// 1,216 for an X-Wing key).
+    /// An endpoint id or public key wasn't its type's length (32 bytes,
+    /// 1,216 for an X-Wing key, or 1,984 for an account's identity key).
     #[error("an endpoint id or public key isn't its type's length")]
     InvalidKeyLength,
     /// A session frame was out of sequence or didn't authenticate; the
@@ -95,17 +95,23 @@ pub enum PairingFfiError {
     /// The new device's keys can't be enrolled.
     #[error("the new device's keys can't be enrolled")]
     AddDeviceUnusableKeys,
-    /// The bundle's enrolment isn't signed by the bundle's account.
-    #[error("the bundle's enrolment isn't signed by its account")]
+    /// An enrolment isn't signed by the account it should be: the bundle's
+    /// own, or this device's, for a device already in an account.
+    #[error("the enrolment isn't signed by the account")]
     AddDeviceNotSignedByAccount,
     /// The new device's keys aren't signed by it over this pairing's
     /// endpoint, or the bundle's enrolment carries no request of the device
     /// it names.
     #[error("the device's keys aren't signed by that device over this pairing")]
     AddDeviceNotSignedByDevice,
-    /// The bundle's enrolment is of some other device.
-    #[error("the bundle's enrolment is not of this device")]
+    /// The enrolment isn't of this device: the bundle's, or the one given as
+    /// this device's own (or that one isn't its account's).
+    #[error("the enrolment is not of this device")]
     AddDeviceNotThisDevice,
+    /// The enrolment the other device sent as its own is of a device at
+    /// another endpoint.
+    #[error("the enrolment is not of the device at the other end")]
+    AddDeviceNotTheOtherDevice,
     /// The fleet ticket is empty, too long or not printable ASCII. Nothing
     /// was sent.
     #[error("the fleet ticket can't go in a bundle")]

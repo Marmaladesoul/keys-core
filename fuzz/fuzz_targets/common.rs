@@ -12,9 +12,10 @@ use keys_pairing::{
     Outcome, PairingCode, TypeSheet,
 };
 
-pub const DISPLAY_ENDPOINT: EndpointId = [0xd1; 32];
-/// The Ed25519 base point: an endpoint id a device can be enrolled under,
-/// as Add Device enrols the typing side's.
+/// An endpoint id a device can be enrolled under (a usable Ed25519 key), as
+/// Add Device needs of both sides'.
+pub const DISPLAY_ENDPOINT: EndpointId = [0xd6; 32];
+/// The Ed25519 base point: another.
 pub const TYPE_ENDPOINT: EndpointId = [
     0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,

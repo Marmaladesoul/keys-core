@@ -3,8 +3,8 @@
 //! public keys, a friendship's bootstrap) in both directions.
 //!
 //! **Every frame is typed.** Its plaintext starts with a [`FrameKind`], and
-//! a receiver names the kind it expects next: a frame that opens but carries
-//! another kind spoils the session ([`SessionError::UnexpectedFrame`]). Each
+//! a receiver names the kinds it can take next: a frame that opens but carries
+//! any other kind spoils the session ([`SessionError::UnexpectedFrame`]). Each
 //! kind belongs to one pairing kind, and a session seals and opens only its
 //! own pairing kind's frames. The exchange doesn't say which side of a
 //! device pairing is the device already in the account, so two such devices
@@ -91,7 +91,7 @@ pub(crate) struct SessionKeys {
 #[repr(u8)]
 pub enum FrameKind {
     /// Device pairing: what the device already in the account sends first
-    /// when it is the typing side, so that the new device, displaying, may
+    /// when it is the typing side, so that the other, displaying, may
     /// speak. Empty.
     Opening = 1,
     /// Device pairing: the new device's public keys.
@@ -103,6 +103,9 @@ pub enum FrameKind {
     Friendship = 5,
     /// Person pairing: the invitee's answer to it.
     Profile = 6,
+    /// Device pairing: the sender's own enrolment in the account, when both
+    /// devices turn out to be in it.
+    ThisDevice = 7,
 }
 
 /// The wire byte of a Person pairing's signed key set, each side's first
@@ -114,7 +117,9 @@ impl FrameKind {
     #[must_use]
     pub fn pairing_kind(self) -> PairingKind {
         match self {
-            Self::Opening | Self::DeviceKeys | Self::Bundle => PairingKind::Device,
+            Self::Opening | Self::DeviceKeys | Self::Bundle | Self::ThisDevice => {
+                PairingKind::Device
+            }
             Self::Friendship | Self::Profile => PairingKind::Person,
         }
     }
@@ -241,6 +246,12 @@ impl VerifiedSession {
         self.role
     }
 
+    /// Whether this side typed the code, and so speaks first.
+    #[must_use]
+    pub fn typed_the_code(&self) -> bool {
+        self.role == SessionRole::Typing
+    }
+
     /// The endpoint the exchange ran with: the only one this session listens
     /// to, as the transport authenticated it and the exchange bound it into
     /// the transcript.
@@ -324,8 +335,28 @@ impl VerifiedSession {
         expected: FrameKind,
         frame: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, SessionError> {
-        self.check_pairing_kind(expected)?;
-        self.open_wire(sender, expected as u8, frame)
+        let (_, payload) = self.open_one_of(sender, &[expected], frame)?;
+        Ok(payload)
+    }
+
+    /// [`Self::open`], where the other side may send any one of `expected`:
+    /// returns which it sent, with its payload.
+    ///
+    /// # Errors
+    /// As [`Self::open`]; [`SessionError::UnexpectedFrame`] for a frame of a
+    /// kind that isn't in `expected`.
+    pub fn open_one_of(
+        &mut self,
+        sender: EndpointId,
+        expected: &[FrameKind],
+        frame: &[u8],
+    ) -> Result<(FrameKind, Zeroizing<Vec<u8>>), SessionError> {
+        for &kind in expected {
+            self.check_pairing_kind(kind)?;
+        }
+        self.open_as(sender, frame, |wire| {
+            expected.iter().copied().find(|&kind| kind as u8 == wire)
+        })
     }
 
     fn check_pairing_kind(&self, kind: FrameKind) -> Result<(), SessionError> {
@@ -378,6 +409,18 @@ impl VerifiedSession {
         expected: u8,
         frame: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, SessionError> {
+        let (_, payload) =
+            self.open_as(sender, frame, |wire| (wire == expected).then_some(wire))?;
+        Ok(payload)
+    }
+
+    /// Opens the next frame, whose kind byte `accept` must take.
+    fn open_as<K>(
+        &mut self,
+        sender: EndpointId,
+        frame: &[u8],
+        accept: impl Fn(u8) -> Option<K>,
+    ) -> Result<(K, Zeroizing<Vec<u8>>), SessionError> {
         if sender != self.peer {
             return Err(SessionError::WrongSender);
         }
@@ -387,14 +430,18 @@ impl VerifiedSession {
         if type_byte != MessageType::Frame as u8 {
             return Err(SessionError::NotAFrame);
         }
-        let opened = self.try_open(body, expected);
+        let opened = self.try_open(body, accept);
         if opened.is_err() {
             self.spoilt = true;
         }
         opened
     }
 
-    fn try_open(&mut self, body: &[u8], expected: u8) -> Result<Zeroizing<Vec<u8>>, SessionError> {
+    fn try_open<K>(
+        &mut self,
+        body: &[u8],
+        accept: impl Fn(u8) -> Option<K>,
+    ) -> Result<(K, Zeroizing<Vec<u8>>), SessionError> {
         if self.spoilt || body.len() < SEQUENCE_BYTES {
             return Err(SessionError::FrameRejected);
         }
@@ -418,10 +465,10 @@ impl VerifiedSession {
         // The frame is the peer's, intact and in order: whatever it carries,
         // it shows the peer holds this session.
         self.peer_confirmed.store(true, Ordering::Release);
-        match plaintext.split_first() {
-            Some((&kind, payload)) if kind == expected => Ok(Zeroizing::new(payload.to_vec())),
-            _ => Err(SessionError::UnexpectedFrame),
-        }
+        plaintext
+            .split_first()
+            .and_then(|(&wire, payload)| Some((accept(wire)?, Zeroizing::new(payload.to_vec()))))
+            .ok_or(SessionError::UnexpectedFrame)
     }
 }
 

@@ -21,8 +21,8 @@
 //! shows (`--dials`); the other advertises and waits. The roles follow,
 //! once the code has verified, from which device is set up: the one in an
 //! account hands over; if neither is, the dialler makes the account first.
-//! Two set-up devices, or a device that doesn't say, never get as far as a
-//! code.
+//! Two set-up devices check each other; a device that doesn't say whether it
+//! is set up never gets as far as a code.
 //!
 //! Over the public network (`sync-serve --public-network`) the advertising
 //! side also leaves its link in the rendezvous, and the dialler dials that,
@@ -53,9 +53,9 @@ use crate::account::{
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{
-    DEVICE, FLEET_DOC_FILE, FLEET_KEY_FILE, NEW, NEW_PLATFORM, PAIRED_FLEET_DEVICES, PairingNode,
-    Reach, TRUSTED, TRUSTED_PLATFORM, Verified, await_dial, device_keys, dial, enrolment_record,
-    find, hand_over, info_record, name_record, pair_in, receive_bundle,
+    DEVICE, FLEET_DOC_FILE, FLEET_KEY_FILE, Met, NEW, NEW_PLATFORM, PAIRED_FLEET_DEVICES,
+    PairingNode, Reach, TRUSTED, TRUSTED_PLATFORM, Verified, await_dial, device_keys, dial,
+    dial_found, enrolment_record, find, hand_over, info_record, meet, name_record, receive_bundle,
 };
 use crate::pairing::hex;
 
@@ -324,8 +324,6 @@ async fn add_device(
     reach: Reach,
     flipped: bool,
 ) -> Result<Option<Verified>> {
-    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
     // A client offers Add Device once the account's document is open: on a
     // stored account the service may still be opening it.
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
@@ -335,51 +333,39 @@ async fn add_device(
         }
         tokio::time::sleep(SYNC_POLL).await;
     }
-    let Some(ticket) = fleet_ticket(service).await? else {
+    // Full accounts are refused before anything is paired.
+    if fleet_ticket(service).await?.is_none() {
         return Ok(None);
-    };
+    }
     let node = service.account_node().await?;
-    let (enrolment, verified) = pair_in(
-        node.as_ref(),
-        rendezvous,
-        reach,
-        flipped,
-        account,
-        fleet_key,
-        ticket,
-        crate::backup::stored(dir)?,
-    )
-    .await?;
-    write_enrolment(service, enrolment).await?;
-    Ok(Some(verified))
+    let verified = dial_found(node.as_ref(), rendezvous, reach, flipped).await?;
+    let met = meet_from_service(service, dir, &verified, !flipped).await?;
+    Ok(met.then_some(verified))
 }
 
-/// Adds the other device over a verified pairing: sends the bundle with a
-/// ticket for the fleet document, read only now the code has verified as a
-/// client reads it, and writes the new device's enrolment. `shows_code`:
-/// this side showed the code.
-async fn hand_over_into_fleet(
+/// A device already in the account, over a verified pairing: adds the other
+/// device if it is new, with a ticket for the fleet document read only now
+/// the code has verified, as a client reads it, and writes its enrolment; or
+/// checks it, if it is in the account too. Whether the other device is one
+/// of the account's afterwards. `shows_code`: this side showed the code.
+async fn meet_from_service(
     service: &SyncService,
     dir: &Path,
     verified: &Verified,
     shows_code: bool,
-) -> Result<()> {
-    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
-    let Some(ticket) = fleet_ticket(service).await? else {
-        return Ok(());
+) -> Result<bool> {
+    let new_device = match meet(verified, TRUSTED, shows_code, dir).await? {
+        Met::New(new_device) => new_device,
+        Met::Checked => return Ok(true),
+        Met::Stranger => return Ok(false),
     };
-    let enrolment = hand_over(
-        verified,
-        TRUSTED,
-        shows_code,
-        account,
-        fleet_key,
-        ticket,
-        crate::backup::stored(dir)?,
-    )
-    .await?;
-    write_enrolment(service, enrolment).await
+    let Some(ticket) = fleet_ticket(service).await? else {
+        return Ok(false);
+    };
+    let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
+    let enrolment = hand_over(verified, TRUSTED, dir, fleet_key, ticket, new_device).await?;
+    write_enrolment(service, enrolment).await?;
+    Ok(true)
 }
 
 /// Writes the enrolment a pairing produced for the other device.
@@ -404,7 +390,8 @@ pub fn read_in_full(service: &SyncService) -> bool {
 
 /// The Add Device sheet on this device, `fresh` (named so) or in the
 /// account. Returns the verified pairing, or nothing when the sheet refused
-/// before any code: two devices both set up, or one that doesn't say.
+/// before any code (a device that doesn't say whether it is set up), or the
+/// other device turned out to be of another account.
 async fn pair_sheet(
     service: &SyncService,
     dir: &Path,
@@ -426,11 +413,14 @@ async fn pair_sheet(
             fresh.is_none(),
         )
         .await?;
-        match fresh {
-            None => hand_over_into_fleet(service, dir, &verified, true).await?,
-            Some(name) => join_from(service, dir, name, &verified, true).await?,
-        }
-        return Ok(Some(verified));
+        let met = match fresh {
+            None => meet_from_service(service, dir, &verified, true).await?,
+            Some(name) => {
+                join_from(service, dir, name, &verified, true).await?;
+                true
+            }
+        };
+        return Ok(met.then_some(verified));
     }
     let (claims, target) = find(rendezvous, "sheet", reach).await?;
     let Some(other_set_up) = claims.set_up else {
@@ -438,14 +428,11 @@ async fn pair_sheet(
         return Ok(None);
     };
     match (fresh, other_set_up) {
-        (None, true) => {
-            println!("sheet: refused both-set-up");
-            Ok(None)
-        }
-        (None, false) => {
+        // A new device to add, or, both being set up, one to check.
+        (None, _) => {
             let verified = dial(node.as_ref(), rendezvous, reach, TRUSTED, target, false).await?;
-            hand_over_into_fleet(service, dir, &verified, false).await?;
-            Ok(Some(verified))
+            let met = meet_from_service(service, dir, &verified, false).await?;
+            Ok(met.then_some(verified))
         }
         (Some(name), true) => {
             let verified = dial(node.as_ref(), rendezvous, reach, NEW, target, false).await?;
@@ -457,8 +444,8 @@ async fn pair_sheet(
             // verified, while the other device waits for the opening.
             let verified = dial(node.as_ref(), rendezvous, reach, TRUSTED, target, false).await?;
             create(service, dir, name).await?;
-            hand_over_into_fleet(service, dir, &verified, false).await?;
-            Ok(Some(verified))
+            let met = meet_from_service(service, dir, &verified, false).await?;
+            Ok(met.then_some(verified))
         }
     }
 }

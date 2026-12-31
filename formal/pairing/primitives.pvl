@@ -239,15 +239,20 @@ fun deviceKeys(pkey, pkey, pkey, bitstring): bitstring [data].
    ticket and the fleet key. *)
 fun bundle(skey, xsk, pkey, bitstring, aeadkey): bitstring [data].
 (* What a trusted device holds: the account identity key to sign an
-   enrolment with, and what the bundle carries of the account. *)
-fun trustedSide(skey, bitstring): bitstring [data].
+   enrolment with, what the bundle carries of the account, and its own
+   enrolment as it sends it. *)
+fun trustedSide(skey, bitstring, bitstring): bitstring [data].
 (* What an enrolment certifies: a new device's keys and the endpoint id the
    pairing ran with, which the trusted device takes from the session, not
    from the frame. Signed by the account identity key. *)
 fun enrolment(bitstring, ep): bitstring [data].
-(* The bundle's frame: the account's part and the new device's signed
-   enrolment. *)
-fun bundleFrame(bitstring, bitstring): bitstring [data].
+(* A device's own enrolment as it sends it, its "this device": its public
+   keys and the account's signature over them and its endpoint. The endpoint
+   travels too, but a receiver takes only the session's peer for it. *)
+fun thisDevice(bitstring, bitstring): bitstring [data].
+(* The bundle's frame: the account's part, the new device's signed
+   enrolment and the trusted device's own. *)
+fun bundleFrame(bitstring, bitstring, bitstring): bitstring [data].
 (* The frame a typing trusted device opens with when the new device
    displays. *)
 const opening: bitstring.
@@ -278,6 +283,11 @@ const deviceTrustedDisplays: flow.
 (* Device pairing, direction flipped: the new device displays, the trusted
    one types. *)
 const deviceNewDisplays: flow.
+(* Two trusted devices of one account that meet over a code: each tells the
+   other which device it is. Not a flow a side starts: a trusted device
+   finds itself in it by the frame it is answered with. Named only in
+   `Completed`. *)
+const deviceCheck: flow.
 (* Person pairing: the invitee displays, the inviter types. *)
 const personFlow: flow.
 
@@ -316,6 +326,11 @@ event KeysSent(code, bitstring, bitstring, ep).
 event Enrolled(code, bitstring, bitstring, ep).
 event BundleSent(code, bitstring, bitstring).
 event Installed(code, bitstring, bitstring).
+(* code, params, a trusted device's keys, its endpoint: it sent its own
+   enrolment into the session (ThisDeviceSent); a side took that device as
+   the one it paired with (Remembered). *)
+event ThisDeviceSent(code, bitstring, bitstring, ep).
+event Remembered(code, bitstring, bitstring, ep).
 event FriendshipSent(code, bitstring, bitstring).
 event FriendshipInstalled(code, bitstring, bitstring).
 event FriendshipSecrets(code, bitstring, aeadkey).

@@ -12,7 +12,7 @@ formal/run.sh
 
 `run.sh` takes ProVerif from `$PROVERIF`, or `proverif` on `PATH`. It runs every model of every suite in every configuration listed in that suite's `expected.txt` and compares each query's result with the one the file declares. It exits non-zero if any query differs: one expected to hold that doesn't, an attack witness expected to fail that doesn't, a query ProVerif can't decide, a missing or extra query, or a ProVerif error. It also refuses a manifest that is missing or empty, that repeats a run, that lists a run with no expected results, or that leaves out any model of a suite under any of the suite's transports, and a model that doesn't name exactly one of its suite's worlds.
 
-The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 36 runs and the heaviest: with the KEM folded in, its largest models take a minute or two each where version 1's took seconds. On a four-core CI runner the pairing, vault secrets, removal and backup suites take five to six minutes together, and no model needs more than 4 GB. The vault secrets suite is 11 runs and the removal suite 28; each of those takes under a second and about 30 MB, in every world. The backup suite is 15 runs. The sharing suite is 29 runs of a few seconds each at most.
+The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 38 runs and the heaviest: with the KEM folded in, its largest models take a minute or two each where version 1's took seconds. On a four-core CI runner the pairing, vault secrets, removal and backup suites take five to six minutes together, and no model needs more than 4 GB. The vault secrets suite is 11 runs and the removal suite 28; each of those takes under a second and about 30 MB, in every world. The backup suite is 15 runs. The sharing suite is 29 runs of a few seconds each at most.
 
 To run one model by hand, from `formal/pairing/`:
 
@@ -39,13 +39,14 @@ Reply   { Y_T, tag_T }                     -->
 
 Three payload flows run over the session:
 
-- **Device pairing, trusted device displays.** The new device (T) sends its public keys and author id; the trusted device (D) enrols them under the endpoint id it ran the exchange with (the session's peer, never anything in the frame), signing the enrolment with the account identity key and publishing it, as writing it into the fleet document does, and sends the bundle: the account identity and encryption private keys, the recovery public key, the fleet ticket, the fleet key and the enrolment. The new device installs the bundle only if the enrolment, checked against the bundle's account, certifies its own keys at its own endpoint. The implementation's bundle also carries the account's backup key record (the backup public key with the recovery key's signature over it, and the account replacements since), which the new device takes only if it checks out under the bundle's recovery key; the model leaves it out, since it holds no secret and its authenticity rests on the recovery key's signature, not on the pairing.
+- **Device pairing, trusted device displays.** The new device (T) sends its public keys and author id; the trusted device (D) enrols them under the endpoint id it ran the exchange with (the session's peer, never anything in the frame), signing the enrolment with the account identity key and publishing it, as writing it into the fleet document does, and sends the bundle: the account identity and encryption private keys, the recovery public key, the fleet ticket, the fleet key, the enrolment and the trusted device's own enrolment. The new device installs the bundle only if the enrolment, checked against the bundle's account, certifies its own keys at its own endpoint, and the trusted device's certifies that device at the endpoint the session ran with; that is how it learns which device added it. The implementation's bundle also carries the account's backup key record (the backup public key with the recovery key's signature over it, and the account replacements since), which the new device takes only if it checks out under the bundle's recovery key; the model leaves it out, since it holds no secret and its authenticity rests on the recovery key's signature, not on the pairing.
 - **Device pairing, new device displays.** The trusted device (T) must speak first, so it sends a fixed opening frame; the new device (D) sends its public keys; the trusted device enrols them and sends the bundle, with the same checks.
+- **Two trusted devices of one account.** The typing one sends the same opening frame, since it doesn't know what it will meet. The displaying one, being opened to where it expected a new device's keys, answers with its own enrolment, and the typing one answers that with its own. Each takes the other as the device its enrolment names only if this account signed it and it is of the endpoint the session ran with. Nothing else is sent, and nothing is enrolled. The enrolment is also signed by the device it names, which the models leave out: a side in them accepts more than a real one.
 - **Person pairing.** The invitee displays, the inviter types. Each side's first frame is its account's signed key set: identity, recovery and encryption public keys and an identity-key signature over a label, the signer's role, CI, sid, both CPace shares, `ek_T`, `ct_D` and the three keys. The typing side's goes first, then the displaying side's. A side records the other account only after opening that frame and verifying the signature. Only after both key sets does the inviter send the friendship's ticket and pairwise key, and the invitee answer with its profile.
 
 `keys-pairing` gives every frame a kind, sealed with its payload, and a side opens a frame only as the kind its part of the flow expects: a frame of another kind spoils the session. The payloads themselves and the order of a device pairing's frames are fixed by `keys-account`'s Add Device (`add_device.rs`); a Person pairing's key sets by `keys-pairing`. The models' payload constructors are those kinds: a frame of one never matches another.
 
-**Frames are typed, and that is a contract on the payload layer.** Nothing in the exchange says which side of a device pairing is the trusted device: two trusted devices, of the same account or of different ones, can complete an exchange with each other on one code, as can two new devices. What keeps that harmless is that a trusted device enrols only a frame that parses as device keys and a new device installs only a frame that parses as a bundle. Without the check, two trusted devices paired in opposite directions would each take the other's frame for the wrong kind of payload, and one account's bundle could end up inside an enrolment the other publishes. The models make the check, and `device-roles.pv` proves it is enough. Whatever carries payloads over the session must make it too.
+**Frames are typed, and that is a contract on the payload layer.** Nothing in the exchange says which side of a device pairing is the trusted device: two trusted devices, of the same account or of different ones, can complete an exchange with each other on one code, as can two new devices. What keeps that harmless is that a trusted device enrols only a frame that parses as device keys, a new device installs only a frame that parses as a bundle, and what two trusted devices send each other instead is only their own enrolments, which each checks against its own account. Without the check on the kind of frame, two trusted devices paired in opposite directions would each take the other's frame for the wrong kind of payload, and one account's bundle could end up inside an enrolment the other publishes. The models make the check, and `device-roles.pv` proves it is enough. Whatever carries payloads over the session must make it too.
 
 ## The attacker
 
@@ -74,7 +75,7 @@ That argument rests on two conditions, which are the implementation's and its cl
 
 Every query is run under both transports. The two right-hand columns give the result under each.
 
-"Holds" means ProVerif proves it for an unbounded number of accounts, devices, codes and runs. Except in `device-roles.pv`, `cross-kind.pv` and `offline-guess.pv`, which have worlds of their own, device pairings in both directions and Person pairings all run at once among the same parties.
+"Holds" means ProVerif proves it for an unbounded number of accounts, devices, codes and runs. Except in `device-roles.pv`, `device-check.pv`, `cross-kind.pv` and `offline-guess.pv`, which have worlds of their own, device pairings in both directions and Person pairings all run at once among the same parties.
 
 | File | Query | Property | Claimed transport | Authenticated transport |
 | --- | --- | --- | --- | --- |
@@ -84,6 +85,7 @@ Every query is run under both transports. The two right-hand columns give the re
 | | P2 | A new device installs only a bundle, enrolment included, the trusted device sent in that run; injectively; unless `Lucky` | holds | holds |
 | | P3 | An invitee installs only the friendship the inviter sent in that run; injectively; unless `Lucky` or `AdversaryPeer` | holds | holds |
 | | P4 | An inviter installs only the profile the invitee sent in that run; injectively; same exceptions | holds | holds |
+| | P5 | A new device takes a trusted device as the one that added it only if that device sent its own enrolment in that run, over the endpoint the new device ran it with; injectively; unless `Lucky` | holds | holds |
 | `secrecy.pv` | S1–S4 | Account identity private key, account encryption private key, fleet key and fleet ticket stay secret unless the attacker guessed the code of a device pairing of that same account, or compromised a device of that account | holds | holds |
 | | S5–S6 | A friendship's ticket and pairwise key stay secret unless `Lucky` or `AdversaryPeer` for that run's code | holds | holds |
 | | S7–S10 | Both session keys, as each side holds them, stay secret under the same condition | holds | holds |
@@ -92,6 +94,9 @@ Every query is run under both transports. The two right-hand columns give the re
 | | Q3 | A displaying side seals its key set only in a run the typing side replied to; same exceptions | holds | holds |
 | `device-roles.pv` | X1–X4 | S1–S4 in a world where any trusted device of any account, or any new device, displays a code and any others type it | holds | holds |
 | | X5–X6 | P1 and P2 in that world | holds | holds |
+| | X9 | P5 in that world, and the same for each of two trusted devices that meet | holds | holds |
+| `device-check.pv` | V1 | X9 where trusted devices only meet each other and every account's long-term secrets are the attacker's: a device takes another as the one it checked only if that device said so, in that run | holds | holds |
+| | V2 | Nothing is enrolled when two trusted devices meet, unless `Lucky` | holds | holds |
 | `separation.pv` | K1 | A displaying and a typing side holding the same key ran with the same code and agree on everything, kind and roles included | holds | holds |
 | | K2–K3 | Two runs in the same role never hold the same key | holds | holds |
 | | K4–K6 | A display-to-type key is never anyone's type-to-display key | holds | holds |
@@ -110,7 +115,7 @@ Every query is run under both transports. The two right-hand columns give the re
 
 How to read these:
 
-- **Long-term compromise and leaked codes earn no exception.** `agreement.pv`, `payload.pv` and `separation.pv` run with long-term compromise open, and `secrecy.pv` with long-term compromise and the after-use leak both open. None of A1, A2, P1–P4, S5–S10 or K1–K6 has an exception for either. Pairing rests on the code alone: a compromised device of the same account, or of another account, reaches no session it was not in, and a code that leaks after its run gives up nothing from that run (forward secrecy).
+- **Long-term compromise and leaked codes earn no exception.** `agreement.pv`, `payload.pv`, `separation.pv` and `device-check.pv` run with long-term compromise open, and `secrecy.pv` with long-term compromise and the after-use leak both open. None of A1, A2, P1–P5, V1, V2, S5–S10 or K1–K6 has an exception for either. Pairing rests on the code alone: a compromised device of the same account, or of another account, reaches no session it was not in, and a code that leaks after its run gives up nothing from that run (forward secrecy).
 - **The S1–S4 exception is exact.** A guess at some other account's code, or at a Person pairing's code, does not expose an account's bundle.
 - **What Q1–Q3 do and don't hide.** An account's three public keys are public values in these models, as they are to anyone the account has ever paired with. What the Person flow withholds from a party that has not proved the code is a fresh signature by the account over a run of that party's choosing, and with it any sign that the account is the one behind the sheet. `release.pv` runs with long-term compromise shut, because an attacker that holds an identity key signs for itself.
 - **Without a lucky guess, everything holds outright.** There is no separate model with the oracle shut, because none is needed: shutting a lever only removes behaviours, so a property proven with the lever open and an "unless `Lucky`" exception holds with no exception once `Lucky` can't happen.
@@ -135,14 +140,16 @@ A model in which nothing can happen proves everything. These queries are declare
 | `witness-levers.pv` | L1 | The attacker can be the counterparty a Person code was shown to |
 | | L2 | Long-term compromise does hand over an account's identity private key |
 | | L3 | The after-use leak does hand over the code of a finished run |
-| `device-roles.pv` | X7–X8 | Both device flows can run to completion in that file's own world |
+| `device-roles.pv` | X7–X8, X10 | Both device flows, and two trusted devices' check of each other, can run to completion in that file's own world |
+| `device-check.pv` | V3 | The check can run to completion in that file's own world |
+| | V4 | Taking the other device's identity from the account's list instead, by the endpoint the pairing ran with, can give a device that isn't the one at that endpoint |
 | `offline-guess.pv` | O2 | A typing side does accept a run in that file's own world |
 | `cross-kind.pv` | C2 | A typing side does accept a run in that file's own world |
 | `harvest-witness.pv` | HW1–HW2 | With both breaks after the fact (the classical one and the KEM's), a recorded run's session key and the fleet key its bundle carried fall |
 | `broken-guess.pv` | B1 | With the classical break from the start, the code is open to an offline test (shows the break is wired in; it does not witness the residual's shape, see below) |
 | | B2 | A typing side does accept a run in that file's own world |
 
-W1–W5 show the oracle is wired and that the `Lucky` exception is needed: a man in the middle who guesses right wins. L1–L3 do the same for the other three levers, and R1–R3, X7–X8, O2 and C2 show that every world used here has complete runs in it.
+W1–W5 show the oracle is wired and that the `Lucky` exception is needed: a man in the middle who guesses right wins. L1–L3 do the same for the other three levers, and R1–R3, X7–X8, X10, V3, O2 and C2 show that every world used here has complete runs in it.
 
 ### Post-quantum: three worlds
 
@@ -180,9 +187,14 @@ An earlier shape of the Person flow put each side's signed key set in the exchan
 
 See "Frames are typed" above: this is a contract on the payload layer, proven sufficient in `device-roles.pv`.
 
+### The exchange does not say which of the account's devices the other is
+
+It proves the endpoint at the other end, and that is all. V4 shows the shortcut that doesn't work: looking that endpoint up in the account's own list, which any holder of the account's keys can write to. So the device says which it is itself, inside the session, by sending its enrolment, and V1 shows that this holds even against an attacker with the account's keys.
+
 ## What is assumed or argued, not proven
 
 - **One displaying run per code.** Every world here gives each code exactly one displaying run, by construction. That is an assumption the sheet must enforce (a code is spent the moment a run starts with it), not a result.
+- **A dishonest device naming another.** V1, X9 and P5 are about a pairing whose two ends are honest: there the session alone already says who sent what. A party that did complete the pairing (a guessed code, or a lost device someone paired with) still can't pass itself off as another of the account's devices, because the enrolment must be signed by the account and by the device it names, over the endpoint the exchange ran with. That rests on those signatures and on `keys-account`'s tests (`a_device_is_taken_only_for_the_one_at_the_other_end`), not on these models, which would give the same results without the check. The models also hand each device its own enrolment to send; `keys-ffi` sends one only if it is of the device whose keys it is given.
 - **The number of guesses.** ProVerif does not count. The models show that an attack needs a correct guess and that a transcript gives no offline test of a guess (O1). That a wrong guess costs the attacker the code, that a sheet allows three runs, and that codes expire and runs time out are properties of the sheet's state machine, for the implementation's sheet state machine to enforce and its tests to exercise, and are not modelled. Nor is the probability of a guess: one in a million per run.
 - **Guesses against the typing side.** A typing run answers a Share with its tag, which gives whoever sent the Share one test of one guess. The models let a typing side start any number of runs with the same code, which is more than the sheet allows, and every property holds regardless; but each such run is one more guess. Those guesses are counted on the typing sheet and never show on the displaying side, whose code stays live. So the run budget is per sheet, not per pairing: an attacker working both sides gets both budgets.
 - **Who the person meant.** Nothing in a code-based pairing tells a device which human its person believes is on the other end. If someone is talked into typing a code, or into showing theirs, the devices pair correctly with whoever that turns out to be.

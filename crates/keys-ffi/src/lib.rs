@@ -50,7 +50,9 @@ pub use account::{
     next_statement_sequence, open_device_enrolment, read_recovery_code, vault_copy_entry_key,
     vault_head_entry_key,
 };
-pub use add_device::{PairingBundleReceived, PairingBundleSent, PairingNewDevice};
+pub use add_device::{
+    PairingBundleReceived, PairingBundleSent, PairingNewDevice, PairingOtherDevice,
+};
 pub use backup::{
     AccountKeysReplacement, BackupAccountSection, BackupChoice, BackupFfiError, BackupKey,
     BackupStanding, BackupVault, BackupVaultInput, BackupVaultKind, BackupVaultOrigin,

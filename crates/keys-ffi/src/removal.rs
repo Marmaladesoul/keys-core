@@ -133,7 +133,7 @@ impl From<SuccessorRefused> for AccountFfiError {
 
 /// This device's enrolment from its own stored bytes, `enrolment`, if they
 /// are this device's (`me`) under the account identity key `identity`.
-fn own_enrolment(
+pub(crate) fn own_enrolment(
     enrolment: &[u8],
     identity: &[u8; kp::keys::SIGNING_PUBLIC_KEY_BYTES],
     me: &DeviceId,

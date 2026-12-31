@@ -13,18 +13,14 @@
 #      and the vault syncs.
 #   2. The device showing the code is set up and a fresh one dials: the
 #      dialler joins, speaking first with its keys, and no opening is sent.
-#   3. Both are set up, or the other device doesn't say: the dialler refuses
-#      before any code.
+#   3. Both are set up, in one account: each checks which device the other
+#      is, and the account doesn't change.
+#   4. Both are set up, in different accounts: neither takes the other's
+#      word, once the code has verified.
+#   5. The other device doesn't say: the dialler refuses before any code.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
-
-# kill_run <name>: end a run left waiting to be dialled.
-kill_run() {
-    kill "$(cat "$WORK/$1.pid")" 2>/dev/null || true
-    wait "$(cat "$WORK/$1.pid")" 2>/dev/null || true
-    rm -f "$WORK/$1.pid"
-}
 
 KEYFILE="$WORK/vault.keyfile"
 
@@ -93,17 +89,41 @@ never d "^new: opened opening$"
 never d "^serve: account created$"
 echo "ok: a fresh dialler joined the set-up device showing the code"
 
-# ── 3. refused before any code ─────────────────────────────────────────────
+# ── 3. two devices of one account check each other ─────────────────────────
 ROOM="$(room room-3)"
+serve a "$WORK/device-a" "$VA" --sheet "$ROOM"
+serve b "$WORK/device-b" "$WORK/b.kdbx" --sheet "$ROOM" --dials
+await a "^trusted: checked device=$("$KEYHOLE" device-id "$WORK/device-b")$"
+await b "^trusted: checked device=$("$KEYHOLE" device-id "$WORK/device-a")$"
+await a "^serve: account paired$"
+await b "^serve: account paired$"
+await a "^serve: roster 2$"
+await b "^serve: roster 2$"
+stop a
+stop b
+never a "wrote enrolment"
+never b "wrote enrolment"
+echo "ok: two set-up devices of one account checked each other"
+
+# ── 4. two devices of different accounts ───────────────────────────────────
+ROOM="$(room room-4)"
 serve e "$WORK/device-e" "$(vault e)" --new-account Device-E --sheet "$ROOM" --create "$WORK/ticket-3"
 await e "^trusted: advertising$"
 serve f "$WORK/device-f" "$(vault f)" --new-account Device-F --sheet "$ROOM" --dials --create "$WORK/ticket-4"
-await f "^sheet: refused both-set-up$"
+await f "^trusted: refused another-account$"
+await e "^trusted: turned away$"
 await f "^serve: ticket written$"
 stop f
-never f "verified"
+stop e
+for who in e f; do
+    never "$who" "checked device"
+    never "$who" "wrote enrolment"
+done
+echo "ok: two set-up devices of different accounts refused each other"
+
+# ── 5. refused before any code ─────────────────────────────────────────────
 # An advertisement from before the set-up claim: E's, without it.
-OLD_ROOM="$(room room-4)"
+OLD_ROOM="$(room room-5)"
 grep -v "^setup " "$ROOM/advert" >"$OLD_ROOM/advert"
 serve g "$WORK/device-g" "$(vault g)" --fresh Device-G --sheet "$OLD_ROOM" --dials --create "$WORK/ticket-5"
 await g "^sheet: found set-up=unstated kind=mac-mini$"
@@ -111,7 +131,6 @@ await g "^sheet: refused needs-newer-keys$"
 await g "^serve: ticket written$"
 stop g
 never g "verified"
-kill_run e
-echo "ok: two set-up devices, and one that doesn't say, refused before a code"
+echo "ok: a device that doesn't say whether it is set up, refused before a code"
 
 echo "PASS: sync-lifecycle-sheet"

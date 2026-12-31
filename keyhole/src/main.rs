@@ -1754,6 +1754,23 @@ enum Command {
         #[arg(long)]
         flipped: bool,
     },
+    /// Two devices already in the account check each other over a code: each
+    /// learns the other's device id, from the other, and prints it
+    /// (`checked device=ID`); a device of another account is refused. The
+    /// device kept in `dir` advertises itself in `--rendezvous` and shows the
+    /// code, unless `--finds` or `--types` says otherwise; run it on both,
+    /// one with each. Needs no vault and no password.
+    AccountPairCheck {
+        dir: PathBuf,
+        #[arg(long)]
+        rendezvous: PathBuf,
+        /// This device finds the other's advertisement and dials it.
+        #[arg(long)]
+        finds: bool,
+        /// This device types the code the other shows.
+        #[arg(long)]
+        types: bool,
+    },
     /// Read the fleet as the device kept in `dir` holds it, in a fresh
     /// process from its own stores. Needs no vault and no password.
     AccountFleetRead {
@@ -2376,6 +2393,12 @@ async fn main() -> Result<()> {
             name,
             flipped,
         } => return account_pair::pair_new(dir, rendezvous, name, *flipped).await,
+        Command::AccountPairCheck {
+            dir,
+            rendezvous,
+            finds,
+            types,
+        } => return account_pair::pair_check(dir, rendezvous, *finds, *types).await,
         Command::AccountFleetRead { dir, forget_kept } => {
             return account_pair::fleet_read(dir, *forget_kept).await;
         }
@@ -3491,6 +3514,7 @@ async fn main() -> Result<()> {
         | Command::AccountFleetKeepReplacing { .. }
         | Command::AccountPairTrusted { .. }
         | Command::AccountPairNew { .. }
+        | Command::AccountPairCheck { .. }
         | Command::AccountFleetRead { .. }
         | Command::AccountRemovalSetup { .. }
         | Command::AccountLostOrStolen { .. }

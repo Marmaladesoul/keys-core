@@ -70,6 +70,14 @@ struct Trusted {
     account: AccountKeys,
     fleet_key: FleetKey,
     backup: BackupKeyRecord,
+    device: New,
+}
+
+impl Trusted {
+    /// This device's own enrolment, pairing from `endpoint_id`.
+    fn own(&self, endpoint_id: EndpointId) -> DeviceEnrolment {
+        self.device.enrolled(&self.account, endpoint_id)
+    }
 }
 
 fn trusted() -> Trusted {
@@ -78,6 +86,7 @@ fn trusted() -> Trusted {
         backup: BackupKeyRecord::set_up(&recovery, &account, None).unwrap(),
         account,
         fleet_key: FleetKey::generate().unwrap(),
+        device: new_device(),
     }
 }
 
@@ -104,9 +113,34 @@ impl New {
             author_id: self.author,
         }
     }
+
+    fn enrolled(&self, account: &AccountKeys, endpoint_id: EndpointId) -> DeviceEnrolment {
+        let request = EnrolmentRequest::sign(&self.device, endpoint_id, self.author);
+        DeviceEnrolment::sign(account, &request).unwrap()
+    }
+
+    fn id(&self) -> DeviceId {
+        self.keys.device_id()
+    }
+}
+
+/// [`open_other_device`] where a new device is what's expected, by a side
+/// that takes no enrolment from the other: the identity it would check one
+/// against is of no account here.
+fn open_device_keys(
+    session: &mut VerifiedSession,
+    sender: EndpointId,
+    frame: &[u8],
+) -> Result<NewDevice, AddDeviceError> {
+    let nobody = [0; SIGNING_PUBLIC_KEY_BYTES];
+    match open_other_device(session, sender, frame, &nobody)? {
+        OtherDevice::New(new_device) => Ok(*new_device),
+        other => panic!("not a new device: {other:?}"),
+    }
 }
 
 fn assert_bundle_is(bundle: &PairingBundle, trusted: &Trusted, this: &ThisDevice) {
+    assert_eq!(bundle.added_by, trusted.device.id());
     assert_eq!(bundle.account.public_keys(), trusted.account.public_keys());
     assert_eq!(*bundle.account.to_stored(), *trusted.account.to_stored());
     assert_eq!(
@@ -143,6 +177,7 @@ fn a_new_device_that_types_is_enrolled_and_installs_the_bundle() {
         &trusted.fleet_key,
         TICKET,
         Some(&trusted.backup),
+        &trusted.own(trusted_endpoint),
         opened,
     )
     .unwrap();
@@ -189,6 +224,7 @@ fn with_the_direction_flipped_the_trusted_device_opens_and_the_flow_is_the_same(
         &trusted.fleet_key,
         TICKET,
         Some(&trusted.backup),
+        &trusted.own(trusted_endpoint),
         opened,
     )
     .unwrap();
@@ -198,33 +234,7 @@ fn with_the_direction_flipped_the_trusted_device_opens_and_the_flow_is_the_same(
 }
 
 #[test]
-fn two_devices_playing_the_same_part_get_a_frame_of_the_wrong_kind() {
-    // Two trusted devices, the typing one opening as a trusted device does:
-    // the displaying one expects device keys.
-    let mut p = paired();
-    let opening = send_opening(&mut p.typing).unwrap();
-    assert_eq!(
-        open_device_keys(&mut p.display, p.typing_endpoint, &opening).err(),
-        Some(AddDeviceError::Session(SessionError::UnexpectedFrame))
-    );
-    // And its session is spoilt: no bundle goes anywhere.
-    let other = trusted();
-    let stranger = NewDevice {
-        request: EnrolmentRequest::sign(&new_device().device, p.typing_endpoint, usable_ed25519()),
-    };
-    assert_eq!(
-        send_bundle(
-            &mut p.display,
-            &other.account,
-            &other.fleet_key,
-            TICKET,
-            None,
-            stranger
-        )
-        .err(),
-        Some(AddDeviceError::Session(SessionError::FrameRejected))
-    );
-
+fn a_device_playing_another_part_gets_a_frame_of_the_wrong_kind() {
     // Two new devices: the displaying one waits for an opening and gets
     // device keys.
     let mut p = paired();
@@ -244,6 +254,129 @@ fn two_devices_playing_the_same_part_get_a_frame_of_the_wrong_kind() {
         open_device_keys(&mut p.display, p.typing_endpoint, &bundle_from_typing).err(),
         Some(AddDeviceError::Session(SessionError::UnexpectedFrame))
     );
+    // And its session is spoilt: no bundle goes anywhere.
+    let other = trusted();
+    let stranger = NewDevice {
+        request: EnrolmentRequest::sign(&new_device().device, p.typing_endpoint, usable_ed25519()),
+    };
+    assert_eq!(
+        send_bundle(
+            &mut p.display,
+            &other.account,
+            &other.fleet_key,
+            TICKET,
+            None,
+            &other.own(p.display_endpoint),
+            stranger
+        )
+        .err(),
+        Some(AddDeviceError::Session(SessionError::FrameRejected))
+    );
+
+    // A trusted device tells the two parts of a check apart too: having
+    // displayed the code it isn't told which device the other is before it
+    // has answered, and having typed it, it isn't sent an opening.
+    let own = other.own(p.typing_endpoint);
+    let identity = other.account.identity_public_key();
+    let mut p = paired();
+    let early = send_this_device(&mut p.typing, &own).unwrap();
+    assert_eq!(
+        open_other_device(&mut p.display, p.typing_endpoint, &early, &identity).err(),
+        Some(AddDeviceError::Session(SessionError::UnexpectedFrame))
+    );
+    let mut p = paired();
+    let opening = send_opening(&mut p.typing).unwrap();
+    open_opening(&mut p.display, p.typing_endpoint, &opening).unwrap();
+    let opening = send_opening(&mut p.display).unwrap();
+    assert_eq!(
+        open_other_device(&mut p.typing, p.display_endpoint, &opening, &identity).err(),
+        Some(AddDeviceError::Session(SessionError::UnexpectedFrame))
+    );
+}
+
+/// Two devices of one account that pair each learn which device the other
+/// is, from that device.
+#[test]
+fn two_devices_of_one_account_learn_which_device_the_other_is() {
+    let account = trusted();
+    let identity = account.account.identity_public_key();
+    let (displaying, typing) = (new_device(), new_device());
+    let mut p = paired();
+
+    let opening = send_opening(&mut p.typing).unwrap();
+    assert_eq!(
+        open_other_device(&mut p.display, p.typing_endpoint, &opening, &identity).unwrap(),
+        OtherDevice::AlreadyIn
+    );
+    let own = displaying.enrolled(&account.account, p.display_endpoint);
+    let frame = send_this_device(&mut p.display, &own).unwrap();
+    assert_eq!(
+        open_other_device(&mut p.typing, p.display_endpoint, &frame, &identity).unwrap(),
+        OtherDevice::Checked(displaying.id())
+    );
+    let own = typing.enrolled(&account.account, p.typing_endpoint);
+    let frame = send_this_device(&mut p.typing, &own).unwrap();
+    assert_eq!(
+        open_this_device(&mut p.display, p.typing_endpoint, &frame, &identity).unwrap(),
+        typing.id()
+    );
+}
+
+/// What a device says it is, is taken only if the account signed it, the
+/// device it names signed it, and it is of the endpoint at the other end:
+/// in a check and in a bundle alike.
+#[test]
+fn a_device_is_taken_only_for_the_one_at_the_other_end() {
+    let trusted = trusted();
+    let new = new_device();
+    let peer = usable_ed25519();
+    let this = new.this_device(usable_ed25519());
+    let identity = trusted.account.identity_public_key();
+    let enrolment = new.enrolled(&trusted.account, this.endpoint_id);
+
+    let genuine = trusted.own(peer);
+    let another = new_device();
+    // Another device of the account, at its own endpoint.
+    let elsewhere = another.enrolled(&trusted.account, usable_ed25519());
+    // That device, put at this endpoint by whoever holds the account's keys:
+    // it never signed this endpoint.
+    let put_here = DeviceEnrolment::sign(
+        &trusted.account,
+        &EnrolmentRequest::signed_by(
+            new_device().device.sync_keys(),
+            another.keys.clone(),
+            peer,
+            another.author,
+        ),
+    )
+    .unwrap();
+    // The device at the other end, but of another account.
+    let stranger = AccountKeys::generate().unwrap().0;
+    let of_another_account = trusted.device.enrolled(&stranger, peer);
+
+    for (own, expected) in [
+        (genuine, Ok(trusted.device.id())),
+        (elsewhere, Err(AddDeviceError::NotTheOtherDevice)),
+        (put_here, Err(AddDeviceError::NotSignedByDevice)),
+        (of_another_account, Err(AddDeviceError::NotSignedByAccount)),
+    ] {
+        let mut payload = vec![PAYLOAD_VERSION];
+        payload.extend_from_slice(&own.to_bytes());
+        assert_eq!(read_this_device(&payload, peer, &identity), expected);
+        payload[0] += 1;
+        let other_version = read_this_device(&payload, peer, &identity);
+        assert_eq!(other_version, Err(AddDeviceError::Malformed));
+
+        let payload = bundle_payload(
+            &trusted.account,
+            &trusted.fleet_key,
+            &enrolment,
+            &own,
+            &backup_key_section(None),
+        );
+        let bundle = read_bundle(&payload, peer, &this);
+        assert_eq!(bundle.map(|bundle| bundle.added_by), expected);
+    }
 }
 
 #[test]
@@ -313,6 +446,7 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
             &trusted.fleet_key,
             TICKET,
             Some(&trusted.backup),
+            &trusted.own(p.display_endpoint),
             opened
         )
         .err(),
@@ -337,6 +471,7 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
             .unwrap(),
         account,
         fleet_key: FleetKey::generate().unwrap(),
+        device: new_device(),
     };
     let twin =
         DeviceSyncKeys::from_stored(&stored(b'S', &[[0x10; 32], [0x11; 32], [0x55; 32]])).unwrap();
@@ -357,6 +492,7 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
             &trusted.fleet_key,
             TICKET,
             Some(&trusted.backup),
+            &trusted.own(p.display_endpoint),
             opened
         )
         .err(),
@@ -487,6 +623,7 @@ fn a_bundle_goes_only_down_the_session_the_keys_came_from() {
             &trusted.fleet_key,
             TICKET,
             Some(&trusted.backup),
+            &trusted.own(second.display_endpoint),
             opened
         )
         .err(),
@@ -517,6 +654,7 @@ fn a_ticket_a_bundle_cant_carry_is_refused_before_anything_is_signed() {
             &trusted.fleet_key,
             ticket,
             Some(&trusted.backup),
+            &trusted.own(p.display_endpoint),
             opened,
         );
         if accepted {
@@ -535,14 +673,16 @@ fn bundle_payload(
     account: &AccountKeys,
     fleet_key: &FleetKey,
     enrolment: &DeviceEnrolment,
-    ticket: &[u8],
+    own: &DeviceEnrolment,
+    backup_section: &[u8],
 ) -> Vec<u8> {
     let mut payload = vec![PAYLOAD_VERSION];
     payload.extend_from_slice(&account.to_stored());
     payload.extend_from_slice(&fleet_key.to_stored());
     payload.extend_from_slice(&enrolment.to_bytes());
-    payload.extend_from_slice(&backup_key_section(None));
-    payload.extend_from_slice(ticket);
+    payload.extend_from_slice(&own.to_bytes());
+    payload.extend_from_slice(backup_section);
+    payload.extend_from_slice(TICKET);
     payload
 }
 
@@ -559,8 +699,20 @@ fn a_new_device_installs_only_its_own_enrolment() {
         .unwrap()
     };
     let genuine = enrol(&new.device, this.endpoint_id, this.author_id);
-    let payload = bundle_payload(&trusted.account, &trusted.fleet_key, &genuine, TICKET);
-    let bundle = read_bundle(&payload, &this).unwrap();
+    let peer = usable_ed25519();
+    let own = trusted.own(peer);
+    let payload_with = |enrolment: &DeviceEnrolment| {
+        let (account, fleet_key) = (&trusted.account, &trusted.fleet_key);
+        bundle_payload(
+            account,
+            fleet_key,
+            enrolment,
+            &own,
+            &backup_key_section(None),
+        )
+    };
+    let payload = payload_with(&genuine);
+    let bundle = read_bundle(&payload, peer, &this).unwrap();
     assert_bundle_is(&bundle, &trusted, &this);
 
     // Another device's keys, another endpoint, another author.
@@ -570,9 +722,9 @@ fn a_new_device_installs_only_its_own_enrolment() {
         enrol(&new.device, usable_ed25519(), this.author_id),
         enrol(&new.device, this.endpoint_id, usable_ed25519()),
     ] {
-        let payload = bundle_payload(&trusted.account, &trusted.fleet_key, &wrong, TICKET);
+        let payload = payload_with(&wrong);
         assert_eq!(
-            read_bundle(&payload, &this).err(),
+            read_bundle(&payload, peer, &this).err(),
             Some(AddDeviceError::NotThisDevice)
         );
     }
@@ -589,9 +741,9 @@ fn a_new_device_installs_only_its_own_enrolment() {
         ),
     )
     .unwrap();
-    let payload = bundle_payload(&trusted.account, &trusted.fleet_key, &unasked, TICKET);
+    let payload = payload_with(&unasked);
     assert_eq!(
-        read_bundle(&payload, &this).err(),
+        read_bundle(&payload, peer, &this).err(),
         Some(AddDeviceError::NotSignedByDevice)
     );
 
@@ -602,9 +754,9 @@ fn a_new_device_installs_only_its_own_enrolment() {
         &EnrolmentRequest::sign(&new.device, this.endpoint_id, this.author_id),
     )
     .unwrap();
-    let payload = bundle_payload(&trusted.account, &trusted.fleet_key, &theirs, TICKET);
+    let payload = payload_with(&theirs);
     assert_eq!(
-        read_bundle(&payload, &this).err(),
+        read_bundle(&payload, peer, &this).err(),
         Some(AddDeviceError::NotSignedByAccount)
     );
 }
@@ -619,15 +771,22 @@ fn anything_but_a_bundle_in_its_exact_form_is_refused() {
         &EnrolmentRequest::sign(&new.device, this.endpoint_id, this.author_id),
     )
     .unwrap();
-    let genuine = bundle_payload(&trusted.account, &trusted.fleet_key, &enrolment, TICKET);
-    assert!(read_bundle(&genuine, &this).is_ok());
+    let peer = usable_ed25519();
+    let genuine = bundle_payload(
+        &trusted.account,
+        &trusted.fleet_key,
+        &enrolment,
+        &trusted.own(peer),
+        &backup_key_section(None),
+    );
+    assert!(read_bundle(&genuine, peer, &this).is_ok());
 
     let fixed = BUNDLE_FIXED_BYTES;
     let mut cases: Vec<Vec<u8>> = vec![
         Vec::new(),
         // No ticket at all.
         genuine[..fixed].to_vec(),
-        // Cut inside the enrolment.
+        // Cut inside the sender's enrolment.
         genuine[..fixed - 1].to_vec(),
     ];
     // Another version.
@@ -648,20 +807,22 @@ fn anything_but_a_bundle_in_its_exact_form_is_refused() {
     cases.push(control);
     for payload in cases {
         assert_eq!(
-            read_bundle(&payload, &this).err(),
+            read_bundle(&payload, peer, &this).err(),
             Some(AddDeviceError::Malformed),
             "{} bytes",
             payload.len()
         );
     }
 
-    // A flipped bit in the enrolment's signature.
-    let mut forged = genuine.clone();
-    forged[fixed - 1] ^= 1;
-    assert_eq!(
-        read_bundle(&forged, &this).err(),
-        Some(AddDeviceError::NotSignedByAccount)
-    );
+    // A flipped bit in either enrolment's signature.
+    for last_byte in [fixed - 1, fixed - ENROLMENT_BYTES - 1] {
+        let mut forged = genuine.clone();
+        forged[last_byte] ^= 1;
+        assert_eq!(
+            read_bundle(&forged, peer, &this).err(),
+            Some(AddDeviceError::NotSignedByAccount)
+        );
+    }
 }
 
 #[test]
@@ -684,13 +845,15 @@ fn a_bundle_carries_a_maximal_backup_key_record() {
         &EnrolmentRequest::sign(&new.device, this.endpoint_id, this.author_id),
     )
     .unwrap();
-    let mut payload = vec![PAYLOAD_VERSION];
-    payload.extend_from_slice(&account.to_stored());
-    payload.extend_from_slice(&trusted.fleet_key.to_stored());
-    payload.extend_from_slice(&enrolment.to_bytes());
-    payload.extend_from_slice(&backup_key_section(Some(&record)));
-    payload.extend_from_slice(TICKET);
-    let bundle = read_bundle(&payload, &this).unwrap();
+    let peer = usable_ed25519();
+    let payload = bundle_payload(
+        &account,
+        &trusted.fleet_key,
+        &enrolment,
+        &trusted.device.enrolled(&account, peer),
+        &backup_key_section(Some(&record)),
+    );
+    let bundle = read_bundle(&payload, peer, &this).unwrap();
     assert_eq!(bundle.backup_key, Some(record));
 }
 
@@ -704,27 +867,34 @@ fn a_bundle_carries_the_backup_key_only_as_its_account_vouches_for_it() {
         &EnrolmentRequest::sign(&new.device, this.endpoint_id, this.author_id),
     )
     .unwrap();
+    let peer = usable_ed25519();
+    let own = trusted.own(peer);
     let with = |section: Vec<u8>| {
-        let mut payload = vec![PAYLOAD_VERSION];
-        payload.extend_from_slice(&trusted.account.to_stored());
-        payload.extend_from_slice(&trusted.fleet_key.to_stored());
-        payload.extend_from_slice(&enrolment.to_bytes());
-        payload.extend_from_slice(&section);
-        payload.extend_from_slice(TICKET);
-        payload
+        let (account, fleet_key) = (&trusted.account, &trusted.fleet_key);
+        bundle_payload(account, fleet_key, &enrolment, &own, &section)
     };
 
     // The account's own: taken.
-    let bundle = read_bundle(&with(backup_key_section(Some(&trusted.backup))), &this).unwrap();
+    let bundle = read_bundle(
+        &with(backup_key_section(Some(&trusted.backup))),
+        peer,
+        &this,
+    )
+    .unwrap();
     assert_eq!(bundle.backup_key, Some(trusted.backup.clone()));
     // None: an account without one set up yet.
-    let bundle = read_bundle(&with(backup_key_section(None)), &this).unwrap();
+    let bundle = read_bundle(&with(backup_key_section(None)), peer, &this).unwrap();
     assert_eq!(bundle.backup_key, None);
 
     // Another account's record, whose recovery key isn't this account's.
     let stranger = self::trusted();
     assert_eq!(
-        read_bundle(&with(backup_key_section(Some(&stranger.backup))), &this).err(),
+        read_bundle(
+            &with(backup_key_section(Some(&stranger.backup))),
+            peer,
+            &this
+        )
+        .err(),
         Some(AddDeviceError::BackupKeyNotVouched)
     );
     // A presence byte that is neither, a cut record, a damaged one.
@@ -735,7 +905,7 @@ fn a_bundle_carries_the_backup_key_only_as_its_account_vouches_for_it() {
     damaged[1 + crate::fleet::record::LONG_LENGTH_BYTES] ^= 1;
     for section in [unknown, genuine[..genuine.len() - 1].to_vec(), damaged] {
         assert_eq!(
-            read_bundle(&with(section), &this).err(),
+            read_bundle(&with(section), peer, &this).err(),
             Some(AddDeviceError::Malformed)
         );
     }
@@ -752,6 +922,7 @@ fn a_bundle_carries_the_backup_key_only_as_its_account_vouches_for_it() {
             &trusted.fleet_key,
             TICKET,
             Some(&stranger.backup),
+            &trusted.own(p.display_endpoint),
             opened,
         )
         .err(),

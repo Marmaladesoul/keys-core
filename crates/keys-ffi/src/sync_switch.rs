@@ -9,12 +9,14 @@
 //! vault is one the list syncs by its id in the account on the document the
 //! account indexes it on, and this device has taken its part
 //! ([`SyncService::take_part`]). Name the device by its device id as this
-//! client knows it from outside the fleet: an id it recorded itself when it
-//! paired with that device, or one the user checked in full against what
-//! that device shows on its own screen. Never pick it from anything the
-//! fleet says (its members, their states, a device's name or details): the
-//! rule, "Whom to seal to", is in KNOWN-SECURITY-LIMITATIONS.md §5. A device
-//! may be shown by name beside an id the client already knows.
+//! client knows it from outside the fleet: an id that device sent this one
+//! over a pairing's session (Add Device or a check between two devices, see
+//! [`PairingOtherDevice`](crate::PairingOtherDevice)), or one the user
+//! checked in full against what that device shows on its own screen. Never
+//! pick it from anything the fleet says (its members, their states, a
+//! device's name or details): the rule, "Whom to seal to", is in
+//! KNOWN-SECURITY-LIMITATIONS.md §5. A device may be shown by name beside
+//! an id the client already knows.
 //!
 //! **Taking it up**, on the device it was switched on for, once the app is
 //! unlocked (at each unlock, as for taking part):
