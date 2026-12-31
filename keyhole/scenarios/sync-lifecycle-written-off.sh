@@ -128,8 +128,7 @@ serve b "$B" "$VB"
 serve c "$C" "$VC"
 # The two meet on the old document, and each reads its fleet: B's read
 # doesn't index the vault; C's still shows its own move past any re-key.
-await b "^activity: PeerUp$"
-await c "^activity: PeerUp$"
+await_met b c
 await b "publish=NotIndexed"
 await c "publish=MovedOn"
 stop b
