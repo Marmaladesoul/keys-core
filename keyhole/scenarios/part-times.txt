@@ -212,7 +212,7 @@ sync-lifecycle-release-just-indexed.sh 93
 sync-lifecycle-release-locked.sh 70
 sync-lifecycle-release.sh 173
 sync-lifecycle-remove-device-overtaken.sh 200
-sync-lifecycle-remove-device-unheard-rekey.sh 200
+sync-lifecycle-remove-device-unheard-rekey.sh 175
 sync-lifecycle-remove-device.sh 74
 sync-lifecycle-removed-device-told.sh 57
 sync-lifecycle-replaced-while-locked.sh 93
