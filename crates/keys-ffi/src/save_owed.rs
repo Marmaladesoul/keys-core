@@ -756,6 +756,7 @@ pub(crate) mod written_not_recorded_tests {
             notes: String::new(),
             password: String::new(),
             icon: IconRef::Builtin { index: 0 },
+            expires_at: None,
             custom_fields: Vec::new(),
             tags: Vec::new(),
         }

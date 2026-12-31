@@ -336,6 +336,9 @@ pub struct EntryFull {
     pub password_entropy: Option<f64>,
     /// Icon reference.
     pub icon: IconRef,
+    /// The built-in icon's number, also when a custom icon covers it: what
+    /// the entry goes back to without the custom one.
+    pub builtin_icon: u32,
     /// `true` when the entry carries a TOTP secret. Same engine-computed
     /// bit as [`EntrySummary::has_totp`] — read straight from
     /// `entry.has_totp`, so a client holding only the full row need not
@@ -599,6 +602,8 @@ pub struct NewEntryFields {
     pub password: SecretString,
     /// Icon reference.
     pub icon: IconRef,
+    /// Expiry timestamp, ms since Unix epoch; `None` = no expiry.
+    pub expires_at: Option<i64>,
     /// Custom fields. Protected entries land in `entry_protected`;
     /// non-protected in `entry_custom_field`.
     pub custom_fields: Vec<NewCustomField>,

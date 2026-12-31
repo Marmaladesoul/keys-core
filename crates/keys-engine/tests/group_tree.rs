@@ -260,6 +260,7 @@ fn group_tree_counts_are_by_location_not_flag_warm() {
         notes: String::new(),
         password: secrecy::SecretString::from("pw"),
         icon: keys_engine::IconRef::Builtin(0),
+        expires_at: None,
         custom_fields: Vec::new(),
         tags: Vec::new(),
     };

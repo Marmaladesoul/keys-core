@@ -759,6 +759,7 @@ fn search_bin_filter_is_by_subtree_membership_not_flag() {
                 notes: String::new(),
                 password: SecretString::from("pw"),
                 icon: keys_engine::IconRef::Builtin(0),
+                expires_at: None,
                 custom_fields: Vec::new(),
                 tags: Vec::new(),
             },

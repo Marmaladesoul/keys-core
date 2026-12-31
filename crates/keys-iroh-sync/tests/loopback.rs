@@ -1130,6 +1130,7 @@ impl Replica {
                     notes: String::new(),
                     password: String::new(),
                     icon: IconRef::Builtin { index: 0 },
+                    expires_at: None,
                     custom_fields: vec![],
                     tags: vec![],
                 },
