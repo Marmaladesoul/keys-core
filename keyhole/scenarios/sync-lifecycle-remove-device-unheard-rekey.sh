@@ -71,13 +71,16 @@ as a; serve a "$A" "$VA"; as c; serve c "$C" "$VC"
 await c "^serve: removed from the account "
 stop c; stop a
 never c "^serve: took up re-key doc "
+never c "^serve: vault changed to the re-key's keyfile$"
+cmp -s "$WORK/c.keyfile" "$WORK/old.keyfile" \
+    || { echo "FAIL: C, removed, changed its keyfile"; dump; exit 1; }
 as c; rm -rf "${VC:?}.mirror"
 listed="$("$KEYHOLE" list "$VC" $(keyfile))"
 for title in "$A_EDIT" "$B_EDIT"; do
     ! grep -qF -- "$title" <<<"$listed" \
         || { echo "FAIL: C, removed, holds '$title'"; dump; exit 1; }
 done
-echo "ok: C, back, is told it was removed, and holds neither edit"
+echo "ok: C, back, is told it was removed, keeps its keyfile, and holds neither edit"
 
 for who in a b; do
     as "$who"
