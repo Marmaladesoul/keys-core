@@ -89,6 +89,8 @@
 //! With `--add-back`, as a client does when the user adds back a vault a
 //! switch-off let go here, it first writes this device's own switch-on
 //! (the core's `write_switch`) over the switch-off that stands for it.
+//! With `--drop-records`, before that or before `--create`, it first lets go
+//! of the records the vault has here, which the account must not list.
 //! A device with no copy (no file at `--vault`) keeps the keyfile at
 //! `--keyfile` and takes the password instead, whatever `$KEYHOLE_PASSWORD`
 //! holds, and before it can open the vault takes a first copy (the core's `take_first_copy`), asked again each time the
@@ -345,6 +347,8 @@ pub struct Serve {
     /// device over a switch-off that stands for it, as a client does when
     /// the user adds the vault back.
     pub add_back: bool,
+    /// Let go of the vault's records here before giving it others.
+    pub drop_records: bool,
     /// What the run does with a document a verb put the vault on.
     pub recording: Recording,
     /// Devices of other accounts that write the vault, whose copies the run
@@ -521,12 +525,8 @@ async fn create_and_share(
 /// the vault goes on unsynced, its file untouched.
 async fn create_doc(service: &SyncService) -> Result<Option<Vec<u8>>> {
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
-    let named = service.account_status().phase != SyncAccountPhase::NoAccount;
-    while named && !read_in_full(service) {
-        if tokio::time::Instant::now() >= deadline {
-            bail!("the account was never read in full");
-        }
-        tokio::time::sleep(SYNC_POLL).await;
+    if service.account_status().phase != SyncAccountPhase::NoAccount {
+        await_read_in_full(service, deadline).await?;
     }
     loop {
         let said_full = match service.room_for_vault() {
@@ -551,11 +551,47 @@ async fn create_doc(service: &SyncService) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Waits until the account is read in full, or fails at `deadline`.
+async fn await_read_in_full(service: &SyncService, deadline: tokio::time::Instant) -> Result<()> {
+    while !read_in_full(service) {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the account was never read in full");
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
+    Ok(())
+}
+
+/// Lets go of the vault's records on `doc`, as a client does with records
+/// the account, once read in full, doesn't list, of a vault it was never
+/// given an id for: the core deletes the
+/// document, then what the client kept of it goes. The vault file and its
+/// keyfile are left as they are.
+async fn drop_records(device: &Path, service: &SyncService, doc: Vec<u8>) -> Result<()> {
+    service
+        .set_desired(vec![wanted(Some(doc.clone()), None)])
+        .await?;
+    await_read_in_full(service, tokio::time::Instant::now() + SYNC_WAIT).await?;
+    let listed = (service.account_status().read)
+        .is_some_and(|read| read.vaults.iter().any(|vault| vault.doc_id == doc));
+    if listed {
+        bail!("the account lists the vault's document: its records are kept");
+    }
+    if named(device)?.is_some() {
+        bail!("the vault has an id in the account: its records are kept");
+    }
+    let removal = service.remove(VAULT_ID.to_owned()).await?;
+    fs::remove_file(device.join(DOC_FILE))?;
+    println!("serve: records dropped ({removal:?})");
+    Ok(())
+}
+
 /// The vault's document as `doc_file` keeps it, or as the core's `doc_of`
 /// names it where that differs, kept now: asked before any list, as a
 /// client asks at launch, so a run that ended before keeping what a verb
 /// returned keeps it, and lets the keyfile kept aside for the document
-/// before it go.
+/// before it go. With `--drop-records` it is let go and there is none
+/// ([`drop_records`]).
 async fn stored_doc(
     serve: &Serve,
     service: &SyncService,
@@ -566,7 +602,7 @@ async fn stored_doc(
     } else {
         None
     };
-    Ok(match service.doc_of(VAULT_ID.to_owned()).await? {
+    let stored = match service.doc_of(VAULT_ID.to_owned()).await? {
         Some(doc) if kept.as_ref() != Some(&doc) => {
             write_whole(doc_file, hex(&doc).as_bytes())?;
             drop_left_keyfiles(serve)?;
@@ -574,7 +610,17 @@ async fn stored_doc(
             Some(doc)
         }
         _ => kept,
-    })
+    };
+    if serve.drop_records {
+        drop_records(
+            &serve.device,
+            service,
+            stored.context("no records to drop")?,
+        )
+        .await?;
+        return Ok(None);
+    }
+    Ok(stored)
 }
 
 fn dirs(device: &Path) -> Result<SyncDirs> {
