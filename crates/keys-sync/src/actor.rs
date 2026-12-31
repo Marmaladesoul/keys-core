@@ -33,6 +33,7 @@ use keys_account::friendship::FriendshipPlace;
 use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders, WriteAccess};
 use keys_pairing::hybrid::KeyId;
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
+use keys_pairing::verified_once::VerifiedOnce;
 use keys_pairing::{AccountKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -963,6 +964,9 @@ struct AccountSlot {
     /// device: until then reads bound each writer as a known one
     /// ([`ReadInput::knows_roster`]). In memory only.
     knows_roster: bool,
+    /// The signatures the account's reads have found good
+    /// ([`ReadInput::verified`]). In memory only, dropped with the slot.
+    verified: Arc<Mutex<VerifiedOnce>>,
 }
 
 /// Whether the account's reads list this device's fleet writes.
@@ -1016,6 +1020,7 @@ impl AccountSlot {
             waited_for: BTreeSet::new(),
             over_allowance: BTreeSet::new(),
             knows_roster: false,
+            verified: Arc::default(),
         }
     }
 
@@ -3350,6 +3355,7 @@ impl<B: TransportBinder> Actor<B> {
                 writer: tunables.fleet_writer_allowance,
                 others: tunables.fleet_others_allowance,
             },
+            verified: Arc::clone(&account.verified),
         };
         let key = Arc::clone(&input.config.fleet_key);
         let me = self.me.clone();

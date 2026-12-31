@@ -296,6 +296,13 @@ impl DeviceStatement {
     }
 }
 
+/// The bytes `statement` signs over `fields`, for tests that check a
+/// signature by hand.
+#[cfg(test)]
+pub(crate) fn device_statement_message(statement: DeviceStatement, fields: &[&[u8]]) -> Vec<u8> {
+    labelled_message(statement.label(), fields).to_vec()
+}
+
 /// `lv_cat(label, fields...)`: the bytes a statement's signature covers,
 /// wiped after, as a friendship link's hold a key.
 fn labelled_message(label: &[u8], fields: &[&[u8]]) -> Zeroizing<Vec<u8>> {
@@ -659,14 +666,18 @@ impl AccountKeys {
 
 /// Verifies a composite signature by `public_key` over `message`: both
 /// halves, each strictly (no small-order Ed25519 key, no malleable
-/// signatures).
+/// signatures). Inside a [`crate::verified_once::VerifiedOnce::scope`], one
+/// already found good over these exact bytes under this key is taken from
+/// its memory.
 #[must_use]
 pub fn verify_signature(
     public_key: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     message: &[u8],
     signature: &[u8; SIGNATURE_BYTES],
 ) -> bool {
-    SigPublic::from_bytes(public_key).is_ok_and(|key| key.verify(message, signature))
+    crate::verified_once::verify_in_scope(public_key, message, signature).unwrap_or_else(|| {
+        SigPublic::from_bytes(public_key).is_ok_and(|key| key.verify(message, signature))
+    })
 }
 
 /// A device's public key set: what goes into its roster entry. The relay

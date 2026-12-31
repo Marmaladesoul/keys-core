@@ -10,6 +10,7 @@ use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::vault_seal::{
     HOLDER_PROOF_BYTES, KEYFILE_KEY_BYTES, MOVE_PROOF_BYTES, MoveKey, PasswordKey, VaultFactors,
 };
+use keys_pairing::verified_once::VerifiedOnce;
 use keys_pairing::{
     AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey, FriendshipKey, Invite, PairingAddress,
     RecoverySecret,
@@ -516,6 +517,69 @@ fn a_tombstone_outranks_every_enrolment_and_word_of_its_device() {
     // The account's epoch record still counts, whoever copied it.
     assert_eq!(read.view.vaults.len(), 1);
     assert_eq!(reasons(&read), [FleetRefused::Removed; 3]);
+}
+
+/// Reads `entries` under `anchor` with `memory`, which earlier reads filled,
+/// and asserts the read is what one without it makes.
+fn read_with_memory(
+    fleet: &Fleet,
+    anchor: &AccountAnchor,
+    memory: &mut VerifiedOnce,
+    entries: &[FleetEntry],
+) -> FleetRead {
+    let remembered =
+        memory.scope(|| read_fleet(anchor, &fleet.key, &DOC, Vec::new(), entries.to_vec()));
+    let fresh = read_fleet(anchor, &fleet.key, &DOC, Vec::new(), entries.to_vec());
+    assert_eq!(remembered.kept, fresh.kept);
+    assert_eq!(reasons(&remembered), reasons(&fresh));
+    assert_eq!(device_ids(&remembered), device_ids(&fresh));
+    assert_eq!(remembered.view.removed, fresh.view.removed);
+    remembered
+}
+
+/// A device's records, found good while it was enrolled, don't count once
+/// it is removed: which key a record is checked under, and whether its
+/// signer counts, is decided again on every read.
+#[test]
+fn records_remembered_from_before_a_removal_dont_count_after_it() {
+    let fleet = Fleet::new();
+    let bob = fleet.bob.enrolment.device_id();
+    let mut entries = fleet.enrolled();
+    entries.push(fleet.own(&fleet.bob, 2, &name(&fleet.bob, "Bob's phone")));
+    let mut memory = VerifiedOnce::default();
+    let before = read_with_memory(&fleet, &fleet.anchor(), &mut memory, &entries);
+    assert!(device_ids(&before).contains(&bob));
+    assert!(!memory.is_empty());
+    entries.push(fleet.own(
+        &fleet.alice,
+        3,
+        &FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &bob)),
+    ));
+    let after = read_with_memory(&fleet, &fleet.anchor(), &mut memory, &entries);
+    assert_eq!(device_ids(&after), [fleet.alice.enrolment.device_id()]);
+    assert_eq!(after.view.removed, [bob]);
+    assert_eq!(reasons(&after), [FleetRefused::Removed; 2]);
+}
+
+/// Records found good under one account identity key count for nothing
+/// under another, as after the account's keys are replaced: the identity
+/// key is part of what was remembered.
+#[test]
+fn records_remembered_under_one_identity_dont_count_under_another() {
+    let fleet = Fleet::new();
+    let mut entries = fleet.enrolled();
+    entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+    let mut memory = VerifiedOnce::default();
+    let ours = read_with_memory(&fleet, &fleet.anchor(), &mut memory, &entries);
+    assert_eq!(ours.view.vaults.len(), 1);
+    let replaced = AccountAnchor {
+        identity: Fleet::new().identity(),
+        recovery: fleet.account.recovery_public_key(),
+    };
+    let theirs = read_with_memory(&fleet, &replaced, &mut memory, &entries);
+    assert_eq!(device_ids(&theirs).len(), 0);
+    assert_eq!(theirs.view.vaults.len(), 0);
+    assert_eq!(theirs.refused.len(), entries.len());
 }
 
 /// The old account identity key alone can't name a device's id with keys
