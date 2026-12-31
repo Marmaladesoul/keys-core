@@ -60,8 +60,7 @@
 //! device takes that up as any member does; with the vault locked it doesn't
 //! yet, as a client killed right after the re-key. `--put-back` does the same
 //! for a vault the account doesn't index (the core's `put_back_vault`), as a
-//! client's "Sync it again?" does, where the recovery code signed the
-//! account's last replacement. `--unjoined` acts as a
+//! client's "Sync it again?" does. `--unjoined` acts as a
 //! client killed after a re-key changed its copy to the new keyfile and
 //! before it joined the new document: the run ends there. A re-key the core
 //! refuses for want of a proof is offered (`rekey_offer`: `serve: re-key

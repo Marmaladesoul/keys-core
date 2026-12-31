@@ -1,7 +1,9 @@
 # Sourced after sync-common.inc: A, B and C sync one throwaway keyfile vault,
 # as members of it in one account. C is then lost, and A runs Lost or Stolen
-# with the recovery code, keeping B, without re-keying the vault, as a device
-# does that can't open it then. The vault is left out of the account: A and B
+# with the recovery code (without it, given WITHOUT_CODE), keeping B, without
+# re-keying the vault, as a device does that can't open it then. A scenario
+# that defines leave_out has that run instead, to have C out of the account and
+# the vault left out its own way. The vault is left out of the account: A and B
 # each keep their copy, and nothing is published. Every run is stopped.
 
 EDITED="Edited on both"
@@ -48,18 +50,24 @@ for who in b c; do await "$who" "^activity: Merged( |$)"; await "$who" "^serve: 
 for who in a b c; do await "$who" "^serve: took part$"; await_status "$who" "$SETTLED"; done
 for who in a b c; do stop "$who"; done
 
-start b
-start a --lost-or-stolen --keep "$B" --recovery-code "$A/recovery-code"
-await a "^serve: would leave out $(cat "$A/sync.fleet-vault") held-by=2$"
-await a "^serve: lost or stolen epoch=1 with-code=true$"
-await b "^serve: named move epoch=1 doc="
-for who in a b; do
-    await "$who" "publish=NotIndexed"
-    await "$who" "^account: open devices=2 roster=2 problems=\[\]$"
-done
-stop a
-stop b
-echo "ok: C is out of the account, and so is the vault, which A and B still hold"
+if declare -F leave_out >/dev/null; then
+    leave_out
+else
+    start b
+    with_code=true code_given=(--recovery-code "$A/recovery-code")
+    if [ -n "${WITHOUT_CODE:-}" ]; then with_code=false code_given=(); fi
+    start a --lost-or-stolen --keep "$B" ${code_given[@]+"${code_given[@]}"}
+    await a "^serve: would leave out $(cat "$A/sync.fleet-vault") held-by=2$"
+    await a "^serve: lost or stolen epoch=1 with-code=$with_code$"
+    await b "^serve: named move epoch=1 doc="
+    for who in a b; do
+        await "$who" "publish=NotIndexed"
+        await "$who" "^account: open devices=2 roster=2 problems=\[\]$"
+    done
+    stop a
+    stop b
+    echo "ok: C is out of the account, and so is the vault, which A and B still hold"
+fi
 
 # edit_apart: A and B each change the same entry, delete one the other leaves
 # alone, and add one.

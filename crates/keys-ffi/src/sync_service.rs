@@ -344,13 +344,10 @@ pub enum SyncPublishStatus {
     /// to it, no ticket for it is given (`share_ticket` refuses
     /// `NotInFleet`), and indexing it again under that id is refused
     /// (`SyncIndexRefused::NotHandedOut`). Merging goes on. Tell the user
-    /// the vault left the account, and where the recovery code signed the
-    /// account's last replacement (`BackupKey::replaced_by_code`) offer to
-    /// sync it again (`SyncService::put_back_vault`: a new document and
-    /// keyfile, which the other devices that hold it on this document take
-    /// up by themselves).
-    /// Never clear the vault's id to keep syncing it as
-    /// it is: a vault the list names by no id is outside the account's
+    /// the vault left the account, and offer to sync it again
+    /// (`SyncService::put_back_vault`: a new document and keyfile, which the
+    /// other devices that hold it on this document take up by themselves).
+    /// Never clear the vault's id to keep syncing it as it is: a vault the list names by no id is outside the account's
     /// checks, so it would publish to this document again. Derived from
     /// each read, the list and the id this device handed out (kept in the
     /// core's state file until a read shows it indexed), never stored

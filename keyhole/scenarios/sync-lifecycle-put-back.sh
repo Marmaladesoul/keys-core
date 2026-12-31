@@ -9,9 +9,11 @@
 # document. B, away until then, finds it moved on, takes it up with no word
 # from its user, and both hold both sides' changes, across fresh processes.
 # C gets none of them, and what it wrote after it was lost reaches neither.
+# The replacement that left the vault out was made without the recovery code.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
+WITHOUT_CODE=1
 source "$(dirname "$0")/sync-put-back.inc"
 
 old_doc="$(cat "$A/sync.doc")"

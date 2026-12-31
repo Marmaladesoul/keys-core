@@ -97,7 +97,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use keys_account::DeviceCode;
-use keys_account::backup::BackupKeyRecord;
 use keys_account::fleet::{DeviceId as FleetDeviceId, EpochChecks, FleetVault, VaultRekeyRefused};
 use keys_pairing::{AccountKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
@@ -126,10 +125,8 @@ pub struct RekeyVault {
 pub enum RekeyedVaultIs {
     /// Indexed, on the document this device syncs it on.
     Indexed,
-    /// In no index. It is put back only where the account's backup key, as
-    /// this device keeps it, shows that the recovery code signed the last
-    /// replacement of the account's keys.
-    LeftOut { backup_key: Box<BackupKeyRecord> },
+    /// In no index: it is put back.
+    LeftOut,
 }
 
 impl fmt::Debug for RekeyVault {
