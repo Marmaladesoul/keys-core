@@ -202,7 +202,7 @@ pub struct IrohTransport {
     /// The task forwarding each open doc's events; dropping one stops it.
     pumps: Mutex<HashMap<NamespaceId, AbortOnDropHandle<()>>>,
     #[cfg(feature = "test-hooks")]
-    _peers: Option<AbortOnDropHandle<()>>,
+    _peers: Option<loopback_peers::Shared>,
     #[cfg(feature = "test-hooks")]
     unfetchable: BTreeSet<[u8; 32]>,
 }
@@ -658,10 +658,26 @@ mod loopback_peers {
     /// How often a node reads the others' addresses.
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+    /// A node's part in the shared directory: its addresses there, and the
+    /// task reading the others'. Dropped, it takes its addresses away, as a
+    /// stopped node's port is no longer its own: another node dialling it
+    /// would wait out a connection that can't come, and turn away the node
+    /// itself, back on a new port, as one it is already syncing with.
+    pub(super) struct Shared {
+        file: PathBuf,
+        _poll: AbortOnDropHandle<()>,
+    }
+
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
+
     /// Leaves `node`'s addresses in `dir` and reads the others' from it
-    /// until the returned task is dropped: once before it returns, so the
-    /// core's first dials find every node already there.
-    pub(super) fn share(node: &IrohNode, dir: PathBuf) -> std::io::Result<AbortOnDropHandle<()>> {
+    /// until the returned [`Shared`] is dropped: once before it returns, so
+    /// the core's first dials find every node already there.
+    pub(super) fn share(node: &IrohNode, dir: PathBuf) -> std::io::Result<Shared> {
         std::fs::create_dir_all(&dir)?;
         let id = PublicKey::from_bytes(&node.endpoint_id_bytes())
             .map_err(std::io::Error::other)?
@@ -674,14 +690,16 @@ mod loopback_peers {
         // Written whole, then renamed into place, so no reader sees half.
         let staged = dir.join(format!(".{id}.staged"));
         std::fs::write(&staged, addrs.join("\n"))?;
-        std::fs::rename(&staged, dir.join(&id))?;
+        let file = dir.join(&id);
+        std::fs::rename(&staged, &file)?;
         read_peers(&dir);
-        Ok(AbortOnDropHandle::new(tokio::spawn(async move {
+        let poll = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(POLL_INTERVAL).await;
                 read_peers(&dir);
             }
-        })))
+        }));
+        Ok(Shared { file, _poll: poll })
     }
 
     /// Adds every address left in `dir` to the loopback lookup. A file
@@ -785,6 +803,27 @@ mod tests {
                 .get_endpoint_info(there)
                 .is_some()
         );
+    }
+
+    /// A loopback node that stops takes its addresses out of the peers
+    /// directory: its port is no longer its own.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_stopped_loopback_node_leaves_no_address_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peers = dir.path().join("peers");
+        let binder = IrohBinder::loopback(
+            dir.path().join("blobs"),
+            dir.path().join("docs"),
+            peers.clone(),
+        );
+        let secret = binder.new_node_secret().expect("secret");
+        let (sink, _events) = EventSink::new();
+        let bound = binder.bind(secret, sink).await.expect("bind");
+        let left = || std::fs::read_dir(&peers).expect("peers directory").count();
+        assert_eq!(left(), 1);
+        drop(bound);
+        assert_eq!(left(), 0);
     }
 
     /// `a` creates a doc and `b` joins it.
