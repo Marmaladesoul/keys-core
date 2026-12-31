@@ -8,6 +8,9 @@
    and side dictate. Trusted meets trusted, new meets new, and accounts
    cross.
 
+   Two trusted devices of one account that meet tell each other which
+   device they are; of two accounts, neither takes the other's word.
+
    What keeps this safe is the payload layer: a trusted device enrols only
    a frame shaped as device keys, and a new device installs only a frame
    shaped as a bundle. The lucky guess is open. *)
@@ -41,10 +44,17 @@ query c: code, p: bitstring, dk: bitstring, e: ep;
 query c: code, p: bitstring, b: bitstring;
   inj-event(Installed(c, p, b)) ==> inj-event(BundleSent(c, p, b)) || event(Lucky(c)).
 
-(* X7-X8. EXPECTED FALSE: both device flows can run to completion in this
-   world, so X1-X6 are not about runs that can never happen. *)
+(* X9. P5 of payload.pv, and the same for two trusted devices that meet:
+   each takes the other only as the device it said it was in that run. *)
+query c: code, p: bitstring, dk: bitstring, e: ep;
+  inj-event(Remembered(c, p, dk, e)) ==> inj-event(ThisDeviceSent(c, p, dk, e)) || event(Lucky(c)).
+
+(* X7-X8 and X10. EXPECTED FALSE: both device flows, and two trusted
+   devices' check of each other, can run to completion in this world, so
+   the queries above are not about runs that can never happen. *)
 query event(Completed(deviceTrustedDisplays));
-      event(Completed(deviceNewDisplays)).
+      event(Completed(deviceNewDisplays));
+      event(Completed(deviceCheck)).
 
 process
   KemBroken |
@@ -52,9 +62,12 @@ process
        new fleetKey: aeadkey; new fleetTicket: bitstring;
        event AccountSecrets(spk(idsk), idsk, encsk, fleetKey, fleetTicket);
        out(net, spk(idsk));
-       ! new e: esk; out(net, epk(e));
+       ! new e: esk; new tsk: skey; new trsk: xsk; new tvsk: xsk; new tauthor: bitstring;
+         let trustedKeys = deviceKeys(spk(tsk), xpk(trsk), xpk(tvsk), tauthor) in
+         let this = thisDevice(trustedKeys, sign(idsk, enrolment(trustedKeys, epk(e)))) in
+         out(net, (epk(e), this));
          insert trustedDevices(spk(idsk),
-           trustedSide(idsk, bundle(idsk, encsk, spk(recsk), fleetTicket, fleetKey)), e))
+           trustedSide(idsk, bundle(idsk, encsk, spk(recsk), fleetTicket, fleetKey), this), e))
   | (! new e: esk; new dsk: skey; new rsk: xsk; new vsk: xsk; new author: bitstring;
        out(net, (epk(e), deviceKeys(spk(dsk), xpk(rsk), xpk(vsk), author)));
        insert newDevices(deviceKeys(spk(dsk), xpk(rsk), xpk(vsk), author), e))

@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use keys_ffi::{
-    FleetKey, PairingAccountKeys, PairingDeviceKeys, PairingFfiError, PairingKindFfi,
-    PairingNewDevice, PairingPayloadKind, PairingSession, generate_pairing_account,
+    DeviceSyncKeys, FleetKey, PairingAccountKeys, PairingDeviceKeys, PairingFfiError,
+    PairingKindFfi, PairingNewDevice, PairingOtherDevice, PairingPayloadKind, PairingSession,
+    generate_pairing_account,
 };
 
 /// What [`sends`] seals into a Person session's probe frame: any profile
@@ -37,6 +38,9 @@ struct DeviceParts {
     new_device: Arc<PairingDeviceKeys>,
     author: Vec<u8>,
     account: Arc<PairingAccountKeys>,
+    /// The device already in the account: its keys and its enrolment.
+    trusted: Arc<DeviceSyncKeys>,
+    enrolment: Vec<u8>,
     fleet_key: Arc<FleetKey>,
     /// The new device's keys, once the trusted device has opened them.
     opened: RefCell<Option<Arc<PairingNewDevice>>>,
@@ -47,26 +51,32 @@ struct DeviceParts {
 /// the account and the typing side the new device.
 pub(crate) struct Frames(Option<DeviceParts>);
 
+/// An author id for a device made here. It is an Ed25519 key: a fresh signing
+/// key's Ed25519 half is one that is no device's.
+fn fresh_author() -> Result<Vec<u8>> {
+    let signing = PairingDeviceKeys::generate()?.public_keys().signing;
+    let signing = signing.try_into().expect("a signing key's length");
+    Ok(keys_pairing::keys::ed25519_half(&signing).to_vec())
+}
+
 impl Frames {
-    pub(crate) fn of(kind: PairingKindFfi) -> Result<Self> {
+    /// `display_endpoint` is the endpoint the displaying side pairs from.
+    pub(crate) fn of(kind: PairingKindFfi, display_endpoint: Vec<u8>) -> Result<Self> {
         Ok(Self(match kind {
             PairingKindFfi::Person => None,
-            PairingKindFfi::Device => Some(DeviceParts {
-                new_device: PairingDeviceKeys::generate()?,
-                // An author id is an Ed25519 key: a fresh signing key's
-                // Ed25519 half is one that is no device's.
-                author: keys_pairing::keys::ed25519_half(
-                    &PairingDeviceKeys::generate()?
-                        .public_keys()
-                        .signing
-                        .try_into()
-                        .expect("a signing key's length"),
-                )
-                .to_vec(),
-                account: generate_pairing_account()?.keys,
-                fleet_key: FleetKey::generate()?,
-                opened: RefCell::new(None),
-            }),
+            PairingKindFfi::Device => {
+                let account = generate_pairing_account()?.keys;
+                let trusted = PairingDeviceKeys::generate()?;
+                Some(DeviceParts {
+                    new_device: PairingDeviceKeys::generate()?,
+                    author: fresh_author()?,
+                    trusted: DeviceSyncKeys::from_stored(trusted.sync_stored_form())?,
+                    enrolment: account.enrol_device(trusted, display_endpoint, fresh_author()?)?,
+                    account,
+                    fleet_key: FleetKey::generate()?,
+                    opened: RefCell::new(None),
+                })
+            }
         }))
     }
 
@@ -99,7 +109,12 @@ impl Frames {
     ) -> Result<bool, PairingFfiError> {
         match &self.0 {
             Some(parts) => {
-                let opened = display.open_device_keys(sender, frame)?;
+                let identity = parts.account.public_keys().identity;
+                let PairingOtherDevice::New { device: opened } =
+                    display.open_other_device(sender, frame, identity)?
+                else {
+                    return Ok(false);
+                };
                 let matches = opened.public_keys() == parts.new_device.public_keys()
                     && opened.author_id() == parts.author;
                 parts.opened.replace(Some(opened));
@@ -132,6 +147,8 @@ impl Frames {
                         parts.fleet_key.clone(),
                         payload.to_owned(),
                         None,
+                        parts.trusted.clone(),
+                        parts.enrolment.clone(),
                         opened,
                     )?
                     .frame)

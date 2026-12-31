@@ -52,6 +52,16 @@ letfun checkKeySet(r: role, ci: bitstring, sessionId: bitstring, yD: G, yT: G,
   if checksign(idpk, keySetMsg(keySetBinding(r, ci, sessionId, yD, yT, ek, ct), idpk, recpk, encpk), sig) = true then
   peerAccount(idpk, recpk, encpk).
 
+(* Which device the other side says it is, over a session with `peerEp`.
+   Fails (and so ends the flow) on a frame of another shape, or on an
+   enrolment that isn't this account's, over that endpoint. The device's own
+   signature, which the enrolment also carries, is left out: a side here
+   accepts more than a real one. *)
+letfun checkThisDevice(idpk: pkey, peerEp: ep, frame: bitstring) =
+  let thisDevice(peerKeys, sig) = frame in
+  if checksign(idpk, enrolment(peerKeys, peerEp), sig) = true then
+  peerKeys.
+
 (* ─── the displaying side ─────────────────────────────────────────────── *)
 
 (* One run, with one code. `own` is what this side brings to the payload
@@ -96,17 +106,29 @@ let Display(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
   in(net, frame0: bitstring);
   let first = adec(kRecv, seq0, frame0) in
   if f = deviceTrustedDisplays then (
+    let trustedSide(idsk, b, this) = own in
+    let thisDevice(ownKeys, ownSig) = this in
+    if first = opening then (
+      (* The typing side is a trusted device too: each says which device it
+         is, and nothing is enrolled. *)
+      event ThisDeviceSent(c, p, ownKeys, ownEp);
+      out(net, aead(kSend, seq0, this));
+      in(net, frame1: bitstring);
+      let peerKeys = checkThisDevice(spk(idsk), typeEp, adec(kRecv, seq1, frame1)) in
+      event Remembered(c, p, peerKeys, typeEp);
+      event Completed(deviceCheck)
+    ) else
     (* A trusted device enrols only what is shaped as a new device's public
        keys. *)
-    let trustedSide(idsk, b) = own in
     let deviceKeys(signing, relay, vault, author) = first in
     (* It enrols them under the endpoint it ran the exchange with, and
        publishes the enrolment, as writing it into the fleet document does. *)
     event Enrolled(c, p, first, typeEp);
     let enr = sign(idsk, enrolment(first, typeEp)) in
     out(net, enr);
-    event BundleSent(c, p, bundleFrame(b, enr));
-    out(net, aead(kSend, seq0, bundleFrame(b, enr)))
+    event BundleSent(c, p, bundleFrame(b, enr, this));
+    event ThisDeviceSent(c, p, ownKeys, ownEp);
+    out(net, aead(kSend, seq0, bundleFrame(b, enr, this)))
   ) else if f = deviceNewDisplays then (
     if first = opening then
     event KeysSent(c, p, own, ownEp);
@@ -116,9 +138,11 @@ let Display(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
     (* A new device installs only what is shaped as a bundle, and only with
        an enrolment of its own: its keys at its endpoint, signed by the
        bundle's account. *)
-    let bundleFrame(bundle(idsk, encsk, recpk, fleetTicket, fleetKey), enr) = bf in
+    let bundleFrame(bundle(idsk, encsk, recpk, fleetTicket, fleetKey), enr, peerThis) = bf in
     if checksign(spk(idsk), enrolment(own, ownEp), enr) = true then
+    let peerKeys = checkThisDevice(spk(idsk), typeEp, peerThis) in
     event Installed(c, p, bf);
+    event Remembered(c, p, peerKeys, typeEp);
     event Completed(f)
   ) else (
     (* Person pairing. The typing side's key set came first; record the
@@ -183,23 +207,36 @@ let Type(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
     out(net, aead(kSend, seq0, own));
     in(net, frame0: bitstring);
     let bf = adec(kRecv, seq0, frame0) in
-    let bundleFrame(bundle(idsk, encsk, recpk, fleetTicket, fleetKey), enr) = bf in
+    let bundleFrame(bundle(idsk, encsk, recpk, fleetTicket, fleetKey), enr, peerThis) = bf in
     if checksign(spk(idsk), enrolment(own, ownEp), enr) = true then
+    let peerKeys = checkThisDevice(spk(idsk), displayEp, peerThis) in
     event Installed(c, p, bf);
+    event Remembered(c, p, peerKeys, displayEp);
     event Completed(f)
   ) else if f = deviceNewDisplays then (
-    (* T is the trusted device. It must speak first, so it opens with a
-       fixed frame, then enrols what comes back and sends the bundle. *)
-    let trustedSide(idsk, b) = own in
+    (* T is a trusted device. It must speak first, so it opens with a
+       fixed frame. From a new device it gets keys back, which it enrols
+       and answers with the bundle; from another trusted device, that
+       device's own enrolment, which it answers with its own. *)
+    let trustedSide(idsk, b, this) = own in
+    let thisDevice(ownKeys, ownSig) = this in
     out(net, aead(kSend, seq0, opening));
     in(net, frame0: bitstring);
     let dk = adec(kRecv, seq0, frame0) in
+    (
+    let peerKeys = checkThisDevice(spk(idsk), displayEp, dk) in
+    event Remembered(c, p, peerKeys, displayEp);
+    event ThisDeviceSent(c, p, ownKeys, ownEp);
+    out(net, aead(kSend, seq1, this))
+    ) | (
     let deviceKeys(signing, relay, vault, author) = dk in
     event Enrolled(c, p, dk, displayEp);
     let enr = sign(idsk, enrolment(dk, displayEp)) in
     out(net, enr);
-    event BundleSent(c, p, bundleFrame(b, enr));
-    out(net, aead(kSend, seq1, bundleFrame(b, enr)))
+    event BundleSent(c, p, bundleFrame(b, enr, this));
+    event ThisDeviceSent(c, p, ownKeys, ownEp);
+    out(net, aead(kSend, seq1, bundleFrame(b, enr, this)))
+    )
   ) else (
     (* Person pairing. Both confirmations have verified, so this side's key
        set goes first; the displaying side's comes back, and the account is
@@ -300,14 +337,18 @@ let Account(luckyGate: channel, leakGate: channel, ltGate: channel) =
   new fleetKey: aeadkey;
   new fleetTicket: bitstring;
   let idpk = spk(idsk) in
-  let trusted = trustedSide(idsk, bundle(idsk, encsk, spk(recsk), fleetTicket, fleetKey)) in
+  let shared = bundle(idsk, encsk, spk(recsk), fleetTicket, fleetKey) in
   event HonestAccount(idpk);
   event AccountSecrets(idpk, idsk, encsk, fleetKey, fleetTicket);
   out(net, (idpk, spk(recsk), xpk(encsk)));
   ( (in(ltGate, =go); event LongTermLeaked(idpk);
      out(net, (idsk, encsk, fleetKey, fleetTicket)))
   | (! new trustedEsk: esk;
-       out(net, epk(trustedEsk));
+       new tsk: skey; new trsk: xsk; new tvsk: xsk; new tauthor: bitstring;
+       let trustedKeys = deviceKeys(spk(tsk), xpk(trsk), xpk(tvsk), tauthor) in
+       let this = thisDevice(trustedKeys, sign(idsk, enrolment(trustedKeys, epk(trustedEsk)))) in
+       let trusted = trustedSide(idsk, shared, this) in
+       out(net, (epk(trustedEsk), this));
        insert personDevices(idsk, spk(recsk), xpk(encsk), trustedEsk);
        ! new newEsk: esk;
          new dsk: skey; new rsk: xsk; new vsk: xsk; new author: bitstring;

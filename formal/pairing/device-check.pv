@@ -1,0 +1,54 @@
+(* Two trusted devices of one account checking each other over a code, with
+   the account's keys in the attacker's hands.
+
+   A trusted device shows a code and any others of any account type it. The
+   account's long-term secrets are open to the attacker, as a compromised
+   device of the account gives them up: it can sign enrolments of devices
+   of its own, under any endpoint. The lucky guess is open too. *)
+
+table trustedDevices(bitstring, esk).
+
+(* A device's enrolment, read from the account's own list and picked by the
+   endpoint a pairing ran with, as a side must NOT learn who it paired
+   with. *)
+event Listed(bitstring, ep).
+event LookedUp(bitstring, ep).
+
+(* V1. A device takes another as the one it checked only if that device said
+   it was, in that run, over the endpoint it ran with; once each. *)
+query c: code, p: bitstring, dk: bitstring, e: ep;
+  inj-event(Remembered(c, p, dk, e)) ==> inj-event(ThisDeviceSent(c, p, dk, e)) || event(Lucky(c)).
+
+(* V2. Nothing is enrolled: no trusted device answers another with keys. *)
+query c: code, p: bitstring, dk: bitstring, e: ep;
+  event(Enrolled(c, p, dk, e)) ==> event(Lucky(c)).
+
+(* V3-V4. EXPECTED FALSE. V3: the check can run to completion in this world.
+   V4: looking the endpoint up in the account's list instead gives a device
+   that isn't the one at that endpoint. *)
+query event(Completed(deviceCheck)).
+query dk: bitstring, e: ep;
+  event(LookedUp(dk, e)) ==> event(Listed(dk, e)).
+
+process
+  KemBroken |
+    (! new idsk: skey; new encsk: xsk; new recsk: skey;
+       new fleetKey: aeadkey; new fleetTicket: bitstring;
+       out(net, (spk(idsk), idsk, encsk, fleetKey, fleetTicket));
+       ! new e: esk; new tsk: skey; new trsk: xsk; new tvsk: xsk; new tauthor: bitstring;
+         let trustedKeys = deviceKeys(spk(tsk), xpk(trsk), xpk(tvsk), tauthor) in
+         let this = thisDevice(trustedKeys, sign(idsk, enrolment(trustedKeys, epk(e)))) in
+         event Listed(trustedKeys, epk(e));
+         out(net, (epk(e), this));
+         insert trustedDevices(
+           trustedSide(idsk, bundle(idsk, encsk, spk(recsk), fleetTicket, fleetKey), this), e);
+         (* The lookup: whatever the list has for this device's endpoint. *)
+         in(net, entry: bitstring);
+         let peerKeys = checkThisDevice(spk(idsk), epk(e), entry) in
+         event LookedUp(peerKeys, epk(e)))
+  | (! get trustedDevices(trusted, e) in
+       new c: code;
+       ( Display(deviceTrustedDisplays, c, e, deviceCred, trusted)
+       | (! get trustedDevices(other, otherEsk) in
+            Type(deviceNewDisplays, c, otherEsk, deviceCred, other))
+       | LuckyGuess(net, c) ))

@@ -29,23 +29,25 @@ broken-guess       authenticated  current  -        false false
 broken-guess       claimed        current  -        false false
 misbinding-guess   claimed        noshares precise  false false false false
 misbinding         claimed        noshares precise  false false false false
-device-roles       authenticated  current  -        true true true true true true false false
+device-roles       authenticated  current  -        true true true true true true true false false false
+device-check       authenticated  current  -        true true false false
+device-check       claimed        current  -        true true false false
 misbinding         authenticated  noshares -        true true true true
 misbinding         authenticated  current  -        true true true true
 offline-guess      authenticated  current  -        true false
 agreement          authenticated  current  -        true true
-payload            authenticated  current  -        true true true true
+payload            authenticated  current  -        true true true true true
 witness-runs       authenticated  current  precise  false false false
 misbinding         claimed        current  -        true true true true
 agreement          claimed        current  -        true true
-payload            claimed        current  -        true true true true
+payload            claimed        current  -        true true true true true
 secrecy            authenticated  current  -        true true true true true true true true true true
 release            authenticated  current  -        true true true
 witness-runs       claimed        current  precise  false false false
 misbinding-guess   authenticated  noshares -        true true true true
 witness-guess      authenticated  current  -        false false false false false
 misbinding-guess   authenticated  current  -        true true true true
-device-roles       claimed        current  -        true true true true true true false false
+device-roles       claimed        current  -        true true true true true true true false false false
 offline-guess      claimed        current  -        true false
 separation         authenticated  current  -        true true true true true true
 secrecy            claimed        current  -        true true true true true true true true true true

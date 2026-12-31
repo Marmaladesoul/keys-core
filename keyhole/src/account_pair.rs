@@ -16,6 +16,10 @@
 //! side leaves a `<side>-done` file once it has read the fleet, and stays up
 //! until the other has, so each can fetch what the other wrote.
 //!
+//! Two devices already in the account that meet this way check each other
+//! instead: each learns the other's device id, from the other, and nothing
+//! is enrolled.
+//!
 //! The order is a client's: pair; then over the verified session the new
 //! device's keys go to the trusted device and the bundle comes back; the
 //! trusted device writes the new device's enrolment into the fleet document;
@@ -41,9 +45,10 @@ use keys_ffi::keys_iroh_sync::{
     pairing_target_from_advertisement,
 };
 use keys_ffi::{
-    BackupKey, DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
-    PairingAccountKeys, PairingCredentials, PairingDeviceKeys, PairingDisplaySheet, PairingSession,
-    PairingTypeSheet, fleet_entry_max_bytes, fleet_entry_to_fetch, generate_pairing_account,
+    DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
+    PairingAccountKeys, PairingCredentials, PairingDeviceKeys, PairingDisplaySheet,
+    PairingFfiError, PairingNewDevice, PairingOtherDevice, PairingSession, PairingTypeSheet,
+    fleet_entry_max_bytes, fleet_entry_to_fetch, generate_pairing_account, open_device_enrolment,
     pairing_policy, read_fleet,
 };
 
@@ -605,23 +610,17 @@ pub async fn fleet_keep_replacing(
 /// finds the new device's advertisement in `rendezvous` and adds it.
 /// `flipped`: the new device shows the code and this one types it.
 pub async fn pair_trusted(dir: &Path, rendezvous: &Path, flipped: bool) -> Result<()> {
-    let device = Device::open(dir, "trusted").await?;
-    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let device = Device::open(dir, TRUSTED).await?;
     let mut fleet = Fleet::open(dir)?;
     fleet.open_doc(&device).await?;
 
+    let verified = dial_found(device.node.as_ref(), rendezvous, Reach::Loopback, flipped).await?;
+    let Met::New(new_device) = meet(&verified, TRUSTED, !flipped, dir).await? else {
+        bail!("not a new device");
+    };
     let ticket = device.node.share_doc(fleet.doc.clone(), true).await?;
-    let (enrolment, _link) = pair_in(
-        device.node.as_ref(),
-        rendezvous,
-        Reach::Loopback,
-        flipped,
-        account,
-        fleet.key.clone(),
-        ticket,
-        crate::backup::stored(dir)?,
-    )
-    .await?;
+    let key = fleet.key.clone();
+    let enrolment = hand_over(&verified, TRUSTED, dir, key, ticket, new_device).await?;
     fleet.write(&device, enrolment_record(enrolment)).await?;
     println!("trusted: wrote enrolment");
 
@@ -680,6 +679,31 @@ pub async fn pair_new(dir: &Path, rendezvous: &Path, name: &str, flipped: bool) 
     fleet.store_progress(dir)?;
     print_view(&device, &read);
     finish(&device, rendezvous, NEW_DONE_FILE, TRUSTED_DONE_FILE).await
+}
+
+/// `account-pair-check`: the device in `dir`, already in an account, meets
+/// another that is over a code, and learns which device it is. It finds the
+/// other's advertisement in `rendezvous` (`finds`) or advertises itself, and
+/// types the other's code (`types`) or shows its own.
+pub async fn pair_check(dir: &Path, rendezvous: &Path, finds: bool, types: bool) -> Result<()> {
+    let (who, mine, theirs) = if finds {
+        ("finder", TRUSTED_DONE_FILE, NEW_DONE_FILE)
+    } else {
+        ("found", NEW_DONE_FILE, TRUSTED_DONE_FILE)
+    };
+    let device = Device::open(dir, who).await?;
+    let (node, reach) = (device.node.as_ref(), Reach::Loopback);
+    let verified = if finds {
+        let (_, target) = find(rendezvous, who, reach).await?;
+        dial(node, rendezvous, reach, who, target, !types).await?
+    } else {
+        await_dial(node, rendezvous, reach, who, !types, true).await?
+    };
+    let met = meet(&verified, who, !types, dir).await?;
+    // Turning a device away is closing on it.
+    drop(verified);
+    ensure!(!matches!(met, Met::New(_)), "the other device is new");
+    finish(&device, rendezvous, mine, theirs).await
 }
 
 // ─── pairing, on whichever node runs it ─────────────────────────────────────
@@ -842,23 +866,40 @@ pub(crate) async fn await_dial(
     })
 }
 
-/// Add Device's session on the side in the account: takes the new device's
-/// keys and sends it the bundle (the account and fleet keys and the fleet
-/// document's `ticket`), returning the new device's enrolment for this side
-/// to write into the fleet document. The side that typed the code speaks
-/// first, so typing it (`!shows_code`) this side opens with the opening.
-pub(crate) async fn hand_over(
+/// What a device in the account met at the other end of a pairing.
+pub(crate) enum Met {
+    /// A new device, waiting for the bundle.
+    New(Arc<PairingNewDevice>),
+    /// Another device of the account, which now knows this one too.
+    Checked,
+    /// A device of another account, or one that turned this device away as
+    /// such: neither takes the other's word.
+    Stranger,
+}
+
+/// A device pairing's session on a side already in the account, whose
+/// account and own enrolment `dir` keeps: finds out what the other device
+/// is. The side that typed the code speaks first, so typing it
+/// (`!shows_code`) this side opens with the opening.
+pub(crate) async fn meet(
     verified: &Verified,
     who: &str,
     shows_code: bool,
-    account: Arc<PairingAccountKeys>,
-    fleet_key: Arc<FleetKey>,
-    ticket: String,
-    backup_key: Option<Arc<BackupKey>>,
-) -> Result<Vec<u8>> {
+    dir: &Path,
+) -> Result<Met> {
     let Verified {
         session, stream, ..
     } = verified;
+    let identity = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?
+        .public_keys()
+        .identity;
+    let this_device = || -> Result<Vec<u8>> {
+        Ok(session.send_this_device(
+            DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?,
+            read(dir, ENROLMENT_FILE)?,
+            identity.clone(),
+        )?)
+    };
     stream.allow_session_frames();
     let peer = stream.peer_endpoint_id();
     if !shows_code {
@@ -869,14 +910,76 @@ pub(crate) async fn hand_over(
     // (and stores them) before it sends them, which a slow device may not
     // manage within the loopback WAIT_MS.
     let wait = pairing_policy().run_timeout_ms;
-    let new_device = session.open_device_keys(peer, stream.receive(wait).await?)?;
-    println!("{who}: opened device-keys");
-    let sent = session.send_bundle(account, fleet_key, ticket, backup_key, new_device)?;
+    let first = stream.receive(wait).await?;
+    let checked = match session.open_other_device(peer.clone(), first, identity.clone()) {
+        Ok(PairingOtherDevice::New { device }) => {
+            println!("{who}: opened device-keys");
+            return Ok(Met::New(device));
+        }
+        Ok(PairingOtherDevice::Checked { device_id }) => {
+            stream.send(this_device()?).await?;
+            // The session's last frame: finished, so it arrives whatever is
+            // closed next.
+            stream.finish(wait).await?;
+            Ok(device_id)
+        }
+        Ok(PairingOtherDevice::AlreadyIn) => {
+            stream.send(this_device()?).await?;
+            // The other device goes without a word if it isn't of this
+            // account.
+            let Ok(second) = stream.receive(wait).await else {
+                println!("{who}: turned away");
+                return Ok(Met::Stranger);
+            };
+            session.open_this_device(peer, second, identity.clone())
+        }
+        Err(error) => Err(error),
+    };
+    match checked {
+        Ok(device_id) => {
+            println!("{who}: checked device={}", hex(&device_id));
+            Ok(Met::Checked)
+        }
+        Err(PairingFfiError::AddDeviceNotSignedByAccount) => {
+            println!("{who}: refused another-account");
+            Ok(Met::Stranger)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Add Device's session on the side in the account, once it has [`meet`] a
+/// new device: sends it the bundle (the account and fleet keys and the fleet
+/// document's `ticket`), returning the new device's enrolment for this side
+/// to write into the fleet document.
+pub(crate) async fn hand_over(
+    verified: &Verified,
+    who: &str,
+    dir: &Path,
+    fleet_key: Arc<FleetKey>,
+    ticket: String,
+    new_device: Arc<PairingNewDevice>,
+) -> Result<Vec<u8>> {
+    let Verified {
+        session, stream, ..
+    } = verified;
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let sent = session.send_bundle(
+        account.clone(),
+        fleet_key,
+        ticket,
+        crate::backup::stored(dir)?,
+        DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?,
+        read(dir, ENROLMENT_FILE)?,
+        new_device,
+    )?;
+    let added = open_device_enrolment(sent.enrolment.clone(), account.public_keys().identity)?;
     stream.send(sent.frame).await?;
     // The session's last frame from this side: finished, so it arrives
     // whatever is closed next.
-    stream.finish(wait).await?;
+    stream.finish(pairing_policy().run_timeout_ms).await?;
     println!("{who}: sent bundle");
+    println!("{who}: added device={}", hex(&added.device_id));
     Ok(sent.enrolment)
 }
 
@@ -919,33 +1022,22 @@ pub(crate) async fn receive_bundle(
         author,
     )?;
     println!("{who}: opened bundle");
+    println!("{who}: added by device={}", hex(&bundle.added_by));
     stream.finish(wait).await?;
     Ok(bundle)
 }
 
-/// Add Device on the side already in the account, which finds the new
-/// device: dials it and hands over. Returns the new device's enrolment and
-/// the pairing, for the caller to hold. `flipped`: the new device shows the
-/// code and this one types it.
-#[allow(clippy::too_many_arguments)] // the hand-over's four parts, as `hand_over` takes them
-pub(crate) async fn pair_in(
+/// Finds the device advertising itself in `rendezvous`, dials it and runs
+/// the code, from a device already in the account. `flipped`: the other
+/// device shows the code and this one types it.
+pub(crate) async fn dial_found(
     node: &impl PairingNode,
     rendezvous: &Path,
     reach: Reach,
     flipped: bool,
-    account: Arc<PairingAccountKeys>,
-    fleet_key: Arc<FleetKey>,
-    ticket: String,
-    backup_key: Option<Arc<BackupKey>>,
-) -> Result<(Vec<u8>, Verified)> {
-    let shows_code = !flipped;
+) -> Result<Verified> {
     let (_, target) = find(rendezvous, TRUSTED, reach).await?;
-    let verified = dial(node, rendezvous, reach, TRUSTED, target, shows_code).await?;
-    let enrolment = hand_over(
-        &verified, TRUSTED, shows_code, account, fleet_key, ticket, backup_key,
-    )
-    .await?;
-    Ok((enrolment, verified))
+    dial(node, rendezvous, reach, TRUSTED, target, !flipped).await
 }
 
 /// Add Device on the new device, which advertises itself: waits to be

@@ -25,10 +25,10 @@ use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEM_SECRET_BYTES, KemSecret, X25519
 use crate::pairing_frames::{Frames, sends};
 
 /// Endpoint ids for the simulated parties. Arbitrary, distinct 32-byte
-/// values, except that the typing side's is a usable Ed25519 key (the
-/// encoding of the group's base point), as a transport's endpoint ids are:
-/// in a device pairing it is the new device, whose endpoint is enrolled.
-const DISPLAY_ENDPOINT: [u8; 32] = [0xd1; 32];
+/// values, except that the two sides' are usable Ed25519 keys (the typing
+/// side's is the encoding of the group's base point), as a transport's
+/// endpoint ids are: in a device pairing both sides' are enrolled.
+const DISPLAY_ENDPOINT: [u8; 32] = [0xd6; 32];
 const TYPING_ENDPOINT: [u8; 32] = {
     let mut base_point = [0x66; 32];
     base_point[0] = 0x58;
@@ -928,7 +928,7 @@ fn exchange_payload(
     typing: &PairingSession,
     payload: &str,
 ) -> Result<()> {
-    let frames = Frames::of(display.kind())?;
+    let frames = Frames::of(display.kind(), DISPLAY_ENDPOINT.to_vec())?;
     println!(
         "session: display-sends-first {}",
         if sends(display) { "ALLOWED" } else { "refused" }
