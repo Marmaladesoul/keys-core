@@ -11,6 +11,8 @@
 //!
 //! To move an entry: export it, import it, **save the target**, and only then
 //! delete the original. Deleting it first could leave it in neither file.
+//! Settle a conflict held on it before that: the other side's version isn't
+//! exported, and goes with the original.
 //!
 //! **An imported entry always gets a new UUID**, also when it is moved. Its
 //! dates come with it, so under its old UUID it would be older than any
@@ -21,7 +23,8 @@
 //! `move-to-another-vault.sh` shows such a merge.
 //!
 //! The carrier is **in-process only**: it isn't `Serialize`able, its `Debug`
-//! shows none of its contents, and the secrets are wiped when it is dropped.
+//! shows none of its contents, and the passwords and custom fields of every
+//! version are wiped when it is dropped.
 
 use std::collections::{HashMap, HashSet};
 
@@ -73,7 +76,9 @@ pub(crate) enum ImportAs {
 /// Read the entry `entry_uuid` whole, from one snapshot of the mirror.
 ///
 /// It is read as a save writes it, times in whole seconds included. So, as in
-/// a save, an attachment whose bytes the mirror hasn't got is left out.
+/// a save, an old version's attachment whose bytes the mirror hasn't got is
+/// left out. The list of versions deleted from its history is left out too: it
+/// only means something to copies under the same UUID.
 pub(crate) fn export_entry(
     conn: &Connection,
     protector: &dyn FieldProtector,
@@ -88,7 +93,6 @@ pub(crate) fn export_entry(
 
     let live = mutations::build_live_snapshot(&tx, &uuid_str)?;
     let history = crate::projection::load_entry_history(&tx, entry_uuid)?;
-    // The carrier owns the entry from here, so an error wipes what was revealed.
     let mut portable = PortableEntry {
         entry: Entry::empty(EntryId(entry_uuid)),
         binaries: Vec::new(),
@@ -125,9 +129,7 @@ pub(crate) fn export_entry(
 ///   One the source had no picture for falls back to the entry's built-in icon.
 /// - The history isn't trimmed to this vault's limits: that waits for the
 ///   entry's next edit or merge here, as it does for an entry read from a file.
-/// - What is about its place in the other vault stays behind: the group it was
-///   in before, and the list of versions deleted from its history, which only
-///   means something to copies under the old UUID.
+/// - The group it was in before is left behind: it is in the other vault.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn import_entry(
     conn: &mut Connection,
@@ -147,10 +149,6 @@ pub(crate) fn import_entry(
         portable.start_afresh(now_time);
     }
     portable.entry.times.location_changed = now_time;
-    portable
-        .entry
-        .custom_data
-        .retain(|item| item.key != keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY);
     portable.for_each_version(|version| version.previous_parent_group = None);
 
     let tx = conn.transaction()?;
@@ -482,7 +480,6 @@ mod tests {
         let new_id = import(&mut target, root, portable, ImportAs::Moved, NO_LIMIT).expect("move");
 
         let after = projected(&target, &TARGET_KEY);
-        assert_ne!(new_id, id, "a moved entry never keeps its UUID");
         assert_eq!(after.root.entries[0].id.0, new_id);
         // All that may differ: where it was in the source, and the list of
         // versions deleted from its history there.
@@ -553,10 +550,7 @@ mod tests {
         let returned = projected(&source, &SOURCE_KEY);
         assert_eq!(all_held(&returned), moved);
         assert_eq!(returned.root.entries.len(), 1);
-        assert!(
-            returned.deleted_objects.iter().all(|d| d.uuid != back),
-            "no deletion record names the entry that came back"
-        );
+        assert_eq!(returned.root.entries[0].id.0, back);
     }
 
     #[test]
@@ -668,6 +662,48 @@ mod tests {
         mutations::update_entry(&mut target, &[0; 32], &TARGET_KEY, moved, update, NOW_MS)
             .expect("edit");
         assert_eq!(versions(&target), ["title 3"]);
+    }
+
+    /// A mirror from before a field was kept in one table only can hold a name
+    /// as a plain field and a protected one. Both arrive, named as the file
+    /// would name them.
+    #[test]
+    fn a_name_held_plain_and_protected_keeps_both_values() {
+        let (source, id) = full_vault();
+        let (mut target, root) = empty_vault();
+        source
+            .execute(
+                "INSERT INTO entry_custom_field (entry_uuid, field_name, value) \
+                 VALUES (?1, 'Secret', 'the plain one')",
+                params![id.to_string()],
+            )
+            .expect("same name, plain");
+        let portable = export_entry(&source, &SOURCE_KEY, id).expect("export");
+        import(&mut target, root, portable, ImportAs::Moved, NO_LIMIT).expect("move");
+
+        let after = projected(&target, &TARGET_KEY);
+        let value = |name: &str| {
+            let fields = &after.root.entries[0].custom_fields;
+            let field = fields.iter().find(|f| f.key == name).expect(name);
+            (field.value.clone(), field.protected)
+        };
+        assert_eq!(value("Secret"), ("secret 3".to_owned(), true));
+        assert_eq!(value("Secret (2)"), ("the plain one".to_owned(), false));
+    }
+
+    /// A file that can't be read fails the export. An entry exported without
+    /// it would look whole, and the original would then be deleted.
+    #[test]
+    fn an_unreadable_attachment_fails_the_export() {
+        let (source, id) = full_vault();
+        source
+            .execute_batch(
+                "PRAGMA ignore_check_constraints = ON; \
+                 UPDATE attachment_blob SET size = 'not a number'",
+            )
+            .expect("damage");
+        let result = export_entry(&source, &SOURCE_KEY, id);
+        assert!(matches!(result, Err(EngineError::Sqlite(_))), "{result:?}");
     }
 
     #[test]

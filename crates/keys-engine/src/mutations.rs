@@ -2831,7 +2831,10 @@ pub(crate) fn build_live_snapshot(
         }
     }
 
-    // Non-protected custom fields → plaintext.
+    // Non-protected custom fields → plaintext. A mirror from before a field
+    // was kept in one table only can hold a name in both. A save writes both,
+    // and the file then reads as `Pin` (protected) and `Pin (2)`, so name them
+    // that way here too: neither value is lost.
     {
         let mut stmt =
             tx.prepare("SELECT field_name, value FROM entry_custom_field WHERE entry_uuid = ?1")?;
@@ -2839,8 +2842,14 @@ pub(crate) fn build_live_snapshot(
         while let Some(r) = rows.next()? {
             let name: String = r.get(0)?;
             let value: String = r.get(1)?;
+            let mut free_name = name.clone();
+            let mut occurrence = 1;
+            while custom_fields.contains_key(&free_name) {
+                occurrence += 1;
+                free_name = format!("{name} ({occurrence})");
+            }
             custom_fields.insert(
-                name,
+                free_name,
                 HistoryCustomFieldIo {
                     value,
                     protected: false,
@@ -2878,13 +2887,16 @@ pub(crate) fn build_live_snapshot(
             let size: i64 = r.get(2)?;
             Ok((name, sha, size))
         })?;
-        rows.filter_map(Result::ok)
-            .map(|(name, sha, size)| HistoryAttachmentIo {
+        // A read that fails part-way fails the snapshot: one without the rest
+        // of the files would pass for the entry.
+        rows.map(|row| {
+            row.map(|(name, sha, size)| HistoryAttachmentIo {
                 name,
                 size: u64::try_from(size).unwrap_or(0),
                 sha256_hex: bytes_to_hex(&sha),
             })
-            .collect()
+        })
+        .collect::<Result<_, _>>()?
     };
 
     // Per-entry CustomData rows (migration 0006), so they round-trip

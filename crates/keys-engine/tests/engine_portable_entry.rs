@@ -138,8 +138,9 @@ fn a_moved_entry_brings_its_history_and_dates() {
         .iter()
         .zip(&versions(&target, moved))
     {
-        assert_eq!(new.title, old.title);
-        assert_eq!(new.attachments.len(), old.attachments.len());
+        assert_eq!(new.tags, old.tags);
+        assert_eq!(new.attachments, old.attachments);
+        assert_eq!(seconds(new.modified_at), seconds(old.modified_at));
     }
 }
 

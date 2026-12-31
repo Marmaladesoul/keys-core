@@ -84,7 +84,11 @@ else:
   "$KEYHOLE" dump-xml "$1" --pool
 }
 titled() { rm -rf "$1.mirror"; "$KEYHOLE" list "$1" | awk '/Card/ {print $1}'; }
-count() { titled "$1" | grep -c . || true; }
+count() {
+  local uuids
+  uuids="$(titled "$1")" || return 1
+  grep -c . <<<"$uuids" || true
+}
 whole() { # <label> <vault> <uuid>
   entry "$2" "$3" > "$TMP/got" || fail "$1" "the entry isn't in the file"
   diff "$TMP/want" "$TMP/got" > "$TMP/diff" || fail "$1" "it differs (< before the move, > now):
@@ -177,6 +181,7 @@ $(cat "$TMP/diff")"
 cp "$TMP/home-start.kdbx" "$TMP/old.kdbx"
 [ "$(count "$TMP/old.kdbx")" = 1 ] || fail "old UUID" "the entry isn't there to begin with"
 "$KEYHOLE" ingest-peer "$TMP/old.kdbx" "$TMP/home-2.kdbx" --owner device-2 >/dev/null
-titled "$TMP/old.kdbx" | grep "$uuid" >/dev/null && fail "old UUID" "a merge kept it, so a move could keep the UUID"
+uuids="$(titled "$TMP/old.kdbx")" || fail "old UUID" "the vault can't be read"
+grep "$uuid" <<<"$uuids" >/dev/null && fail "old UUID" "a merge kept it, so a move could keep the UUID"
 
 echo "PASS: a moved entry arrives whole, and no merge on another device loses it"
