@@ -12,8 +12,8 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    ChangeEvent, DataChangeObserver, DbKey, Engine, IconRef, KeyProvider, KeyProviderError,
-    NewEntryFields,
+    ChangeEvent, DataChangeObserver, DbKey, Engine, EntrySave, EntryUpdate, IconRef, KeyProvider,
+    KeyProviderError, NewEntryFields,
 };
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -262,6 +262,57 @@ fn link_entry_custom_icon_sets_icon_without_history_or_mtime_bump() {
         after.modified_at, before.modified_at,
         "a favicon link must NOT bump modified_at",
     );
+}
+
+/// The built-in icon under a custom one is the entry's still: other apps show
+/// it, and it's back when the custom icon goes. An edit of something else, or
+/// of the custom icon, is no change to it, so none is recorded for others.
+#[test]
+fn an_edit_keeps_the_built_in_icon_under_a_custom_one() {
+    const BUILT_IN: u32 = 5;
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    let fields = new_entry_with_icon("bank", IconRef::Builtin(BUILT_IN));
+    let entry_uuid = engine.create_entry(root, fields).expect("create");
+    let icon_uuid = Uuid::parse_str(&engine.add_custom_icon(ICON_A).expect("add icon")).unwrap();
+    engine
+        .link_entry_custom_icon(entry_uuid, icon_uuid)
+        .expect("link");
+    let stored = |engine: &Engine| {
+        let vault = engine.project_to_vault().expect("project");
+        let entry = vault.root.entries[0].clone();
+        let records = entry.custom_data.into_iter().map(|item| item.value);
+        (entry.icon_id, records.collect::<Vec<_>>())
+    };
+    let before = stored(&engine);
+    assert_eq!(before.0, BUILT_IN);
+
+    let base_revision = engine.entry_revision(entry_uuid).expect("revision");
+    let save = EntrySave {
+        title: "bank, renamed".into(),
+        username: String::new(),
+        url: String::new(),
+        notes: String::new(),
+        password: SecretString::from("pw"),
+        icon: IconRef::Custom(icon_uuid),
+        expires_at: None,
+        custom_fields: Vec::new(),
+        tags: Vec::new(),
+        base_revision,
+    };
+    engine.save_entry(entry_uuid, save).expect("save");
+    assert_eq!(stored(&engine), before, "saving a new title");
+
+    let other_icon = Uuid::parse_str(&engine.add_custom_icon(ICON_B).expect("add icon")).unwrap();
+    let update = EntryUpdate {
+        icon: Some(IconRef::Custom(other_icon)),
+        ..EntryUpdate::default()
+    };
+    engine.update_entry(entry_uuid, update).expect("update");
+    assert_eq!(stored(&engine), before, "choosing another custom icon");
+
+    engine.clear_entry_custom_icon(entry_uuid).expect("clear");
+    let entry = engine.entry(entry_uuid).expect("entry").expect("some");
+    assert!(matches!(entry.icon, IconRef::Builtin(BUILT_IN)));
 }
 
 #[test]

@@ -116,6 +116,8 @@ fn wrap(session: &SessionKey, plaintext: &[u8]) -> Result<Vec<u8>, EngineError> 
     seal_with_key(session, plaintext).map_err(|e| EngineError::Wrap(e.to_string()))
 }
 
+/// The built-in icon's number and the custom icon's uuid. A custom icon says
+/// nothing of the built-in one under it, which an update of an entry keeps.
 fn icon_parts(icon: &IconRef) -> (Option<i64>, Option<String>) {
     match icon {
         IconRef::Builtin(idx) => (Some(i64::from(*idx)), None),
@@ -1022,7 +1024,8 @@ pub(crate) fn update_entry(
     if let Some(icon) = update.icon {
         let (idx, custom) = icon_parts(&icon);
         tx.execute(
-            "UPDATE entry SET icon_index = ?1, icon_custom_uuid = ?2 WHERE uuid = ?3",
+            "UPDATE entry SET icon_index = COALESCE(?1, icon_index), icon_custom_uuid = ?2 \
+             WHERE uuid = ?3",
             params![idx, custom, uuid_str],
         )?;
     }
@@ -1154,7 +1157,7 @@ fn write_entry_save_fields(
     tx.execute(
         "UPDATE entry SET \
             title = ?1, username = ?2, url = ?3, url_host = ?4, notes = ?5, \
-            icon_index = ?6, icon_custom_uuid = ?7, expires_at = ?8, \
+            icon_index = COALESCE(?6, icon_index), icon_custom_uuid = ?7, expires_at = ?8, \
             password_strength_bucket = ?9, password_entropy = ?10, \
             password_fingerprint = ?11 \
          WHERE uuid = ?12",
