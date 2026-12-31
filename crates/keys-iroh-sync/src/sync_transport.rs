@@ -659,7 +659,8 @@ mod loopback_peers {
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
     /// Leaves `node`'s addresses in `dir` and reads the others' from it
-    /// until the returned task is dropped.
+    /// until the returned task is dropped: once before it returns, so the
+    /// core's first dials find every node already there.
     pub(super) fn share(node: &IrohNode, dir: PathBuf) -> std::io::Result<AbortOnDropHandle<()>> {
         std::fs::create_dir_all(&dir)?;
         let id = PublicKey::from_bytes(&node.endpoint_id_bytes())
@@ -674,10 +675,11 @@ mod loopback_peers {
         let staged = dir.join(format!(".{id}.staged"));
         std::fs::write(&staged, addrs.join("\n"))?;
         std::fs::rename(&staged, dir.join(&id))?;
+        read_peers(&dir);
         Ok(AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
-                read_peers(&dir);
                 tokio::time::sleep(POLL_INTERVAL).await;
+                read_peers(&dir);
             }
         })))
     }
@@ -760,6 +762,29 @@ mod tests {
             transport,
             events,
         }
+    }
+
+    /// A loopback node knows every address already left in its peers
+    /// directory once it is bound, before the core's first dial: a dial
+    /// that finds no address fails at once, and the peer then waits for
+    /// whichever of them dials next.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_loopback_node_knows_the_peers_already_there_once_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peers = dir.path().join("peers");
+        std::fs::create_dir_all(&peers).expect("peers directory");
+        let there = SecretKey::generate().public();
+        std::fs::write(peers.join(there.to_string()), "127.0.0.1:9").expect("an address");
+        let binder = IrohBinder::loopback(dir.path().join("blobs"), dir.path().join("docs"), peers);
+        let secret = binder.new_node_secret().expect("secret");
+        let (sink, _events) = EventSink::new();
+        let _bound = binder.bind(secret, sink).await.expect("bind");
+        assert!(
+            crate::node::loopback_lookup()
+                .get_endpoint_info(there)
+                .is_some()
+        );
     }
 
     /// `a` creates a doc and `b` joins it.
