@@ -656,7 +656,7 @@ mod loopback_peers {
     use crate::node::{IrohNode, loopback_lookup};
 
     /// How often a node reads the others' addresses.
-    const POLL_INTERVAL: Duration = Duration::from_millis(250);
+    pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
     /// A node's part in the shared directory: its addresses there, and the
     /// task reading the others'. Dropped, it takes its addresses away, as a
@@ -669,6 +669,8 @@ mod loopback_peers {
     }
 
     impl Drop for Shared {
+        // A node's runs share its file name; a run is dropped before the
+        // next one binds, so this never takes a newer run's file.
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.file);
         }
@@ -702,8 +704,11 @@ mod loopback_peers {
         Ok(Shared { file, _poll: poll })
     }
 
-    /// Adds every address left in `dir` to the loopback lookup. A file
-    /// that isn't one node's addresses is skipped.
+    /// Puts every node's addresses left in `dir` in the loopback lookup, in
+    /// place of any it had for that node: a node back on a new port isn't
+    /// dialled at the one it left. A node whose file has gone keeps the
+    /// addresses last read. A file that isn't one node's addresses is
+    /// skipped.
     fn read_peers(dir: &Path) {
         let Ok(files) = std::fs::read_dir(dir) else {
             return;
@@ -723,7 +728,7 @@ mod loopback_peers {
                 .lines()
                 .filter_map(|line| line.parse::<SocketAddr>().ok())
                 .map(TransportAddr::Ip);
-            loopback_lookup().add_endpoint_info(EndpointAddr::from_parts(id, addrs));
+            loopback_lookup().set_endpoint_info(EndpointAddr::from_parts(id, addrs));
         }
     }
 }
@@ -802,6 +807,38 @@ mod tests {
             crate::node::loopback_lookup()
                 .get_endpoint_info(there)
                 .is_some()
+        );
+    }
+
+    /// A loopback node that reads a peer's new addresses forgets the old:
+    /// a peer back on a new port isn't dialled at the one it left.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_loopback_node_replaces_a_peers_old_address() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peers = dir.path().join("peers");
+        std::fs::create_dir_all(&peers).expect("peers directory");
+        let there = SecretKey::generate().public();
+        std::fs::write(peers.join(there.to_string()), "127.0.0.1:9").expect("an address");
+        let binder = IrohBinder::loopback(
+            dir.path().join("blobs"),
+            dir.path().join("docs"),
+            peers.clone(),
+        );
+        let secret = binder.new_node_secret().expect("secret");
+        let (sink, _events) = EventSink::new();
+        let _bound = binder.bind(secret, sink).await.expect("bind");
+        std::fs::write(peers.join(there.to_string()), "127.0.0.1:10").expect("a new address");
+        tokio::time::sleep(loopback_peers::POLL_INTERVAL * 3).await;
+        let info = crate::node::loopback_lookup()
+            .get_endpoint_info(there)
+            .expect("known");
+        let addrs: Vec<_> = info.ip_addrs().copied().collect();
+        assert_eq!(
+            addrs,
+            ["127.0.0.1:10"
+                .parse::<std::net::SocketAddr>()
+                .expect("addr")]
         );
     }
 
