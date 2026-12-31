@@ -646,6 +646,7 @@ fn doc_event(event: LiveEvent) -> DocEvent {
 /// the others' into the lookup loopback nodes share.
 #[cfg(feature = "test-hooks")]
 mod loopback_peers {
+    use std::collections::HashSet;
     use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -669,8 +670,10 @@ mod loopback_peers {
     }
 
     impl Drop for Shared {
-        // A node's runs share its file name; a run is dropped before the
-        // next one binds, so this never takes a newer run's file.
+        // A node's runs share its file name, so a run dropped after the
+        // next one has bound takes the newer run's file. keyhole stops one
+        // process before the next starts; a node bound again within one
+        // process would need this to move to its shutdown.
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.file);
         }
@@ -694,25 +697,27 @@ mod loopback_peers {
         std::fs::write(&staged, addrs.join("\n"))?;
         let file = dir.join(&id);
         std::fs::rename(&staged, &file)?;
-        read_peers(&dir);
+        let mut known = HashSet::new();
+        read_peers(&dir, &mut known);
         let poll = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(POLL_INTERVAL).await;
-                read_peers(&dir);
+                read_peers(&dir, &mut known);
             }
         }));
         Ok(Shared { file, _poll: poll })
     }
 
     /// Puts every node's addresses left in `dir` in the loopback lookup, in
-    /// place of any it had for that node: a node back on a new port isn't
-    /// dialled at the one it left. A node whose file has gone keeps the
-    /// addresses last read. A file that isn't one node's addresses is
-    /// skipped.
-    fn read_peers(dir: &Path) {
+    /// place of any it had for that node, and takes out those of each node in
+    /// `known`, the ones the last read found, whose file has gone: a node
+    /// that stopped, or came back on a new port, isn't dialled at the one it
+    /// left. A file that isn't one node's addresses is skipped.
+    fn read_peers(dir: &Path, known: &mut HashSet<PublicKey>) {
         let Ok(files) = std::fs::read_dir(dir) else {
             return;
         };
+        let mut found = HashSet::new();
         for file in files.flatten() {
             let Some(id) = file
                 .file_name()
@@ -729,7 +734,12 @@ mod loopback_peers {
                 .filter_map(|line| line.parse::<SocketAddr>().ok())
                 .map(TransportAddr::Ip);
             loopback_lookup().set_endpoint_info(EndpointAddr::from_parts(id, addrs));
+            found.insert(id);
         }
+        for gone in known.difference(&found) {
+            loopback_lookup().remove_endpoint_info(*gone);
+        }
+        *known = found;
     }
 }
 
@@ -810,11 +820,12 @@ mod tests {
         );
     }
 
-    /// A loopback node that reads a peer's new addresses forgets the old:
-    /// a peer back on a new port isn't dialled at the one it left.
+    /// A loopback node that reads a peer's new addresses forgets the old,
+    /// and forgets them all once the peer's file has gone: a peer back on a
+    /// new port, or stopped, isn't dialled at the port it left.
     #[cfg(feature = "test-hooks")]
     #[tokio::test]
-    async fn a_loopback_node_replaces_a_peers_old_address() {
+    async fn a_loopback_node_keeps_only_a_peers_current_address() {
         let dir = tempfile::tempdir().expect("tempdir");
         let peers = dir.path().join("peers");
         std::fs::create_dir_all(&peers).expect("peers directory");
@@ -829,17 +840,27 @@ mod tests {
         let (sink, _events) = EventSink::new();
         let _bound = binder.bind(secret, sink).await.expect("bind");
         std::fs::write(peers.join(there.to_string()), "127.0.0.1:10").expect("a new address");
-        tokio::time::sleep(loopback_peers::POLL_INTERVAL * 3).await;
-        let info = crate::node::loopback_lookup()
-            .get_endpoint_info(there)
-            .expect("known");
-        let addrs: Vec<_> = info.ip_addrs().copied().collect();
-        assert_eq!(
-            addrs,
-            ["127.0.0.1:10"
-                .parse::<std::net::SocketAddr>()
-                .expect("addr")]
-        );
+        let new: std::net::SocketAddr = "127.0.0.1:10".parse().expect("addr");
+        let addrs = || {
+            crate::node::loopback_lookup()
+                .get_endpoint_info(there)
+                .map(|info| info.ip_addrs().copied().collect::<Vec<_>>())
+        };
+        until_polled(|| addrs() != Some(vec!["127.0.0.1:9".parse().expect("addr")])).await;
+        assert_eq!(addrs(), Some(vec![new]));
+        std::fs::remove_file(peers.join(there.to_string())).expect("the peer stops");
+        until_polled(|| addrs() != Some(vec![new])).await;
+        assert_eq!(addrs(), None);
+    }
+
+    /// Waits until `changed` says the loopback node's poll has read the
+    /// peers directory again, or [`ARRIVAL`] is up.
+    #[cfg(feature = "test-hooks")]
+    async fn until_polled(changed: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + ARRIVAL;
+        while !changed() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(loopback_peers::POLL_INTERVAL / 5).await;
+        }
     }
 
     /// A loopback node that stops takes its addresses out of the peers
