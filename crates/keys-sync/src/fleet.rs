@@ -1444,8 +1444,7 @@ async fn read_off_thread(
     verified: Arc<Mutex<VerifiedOnce>>,
 ) -> Result<FleetRead, ReadFailure> {
     tokio::task::spawn_blocking(move || {
-        let mut verified = verified.lock().unwrap_or_else(PoisonError::into_inner);
-        verified.scope(|| {
+        with_verified(&verified, || {
             read_fleet(
                 &config.anchor(),
                 &config.fleet_key,
@@ -1457,6 +1456,15 @@ async fn read_off_thread(
     })
     .await
     .map_err(|_| ReadFailure::Transport(TransportError::Failed))
+}
+
+/// Runs `read`, on this thread, checking each signature `verified` hasn't
+/// found good already ([`VerifiedOnce::scope`]).
+pub(crate) fn with_verified<R>(verified: &Mutex<VerifiedOnce>, read: impl FnOnce() -> R) -> R {
+    verified
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .scope(read)
 }
 
 /// Whether every kept entry still opens under `config`. Each opened once,

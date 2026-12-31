@@ -1,4 +1,5 @@
 use keys_pairing::DeviceKeys;
+use keys_pairing::verified_once::VerifiedOnce;
 
 use super::*;
 use crate::EnrolmentRequest;
@@ -218,6 +219,65 @@ fn each_account_reads_what_the_other_says_of_itself() {
     );
     assert_eq!((bobs.ours, bobs.theirs), (read.theirs, read.ours));
     assert_eq!((bobs.kept, bobs.wanted), (read.kept, read.wanted));
+}
+
+/// Bob's devices and name, and Alice's device, as Alice's reads see them.
+fn both_sides(friends: &Friends) -> Vec<FriendEntry> {
+    let (mac, own) = (device(&friends.bob), device(&friends.alice));
+    vec![
+        friends.write(&friends.bob, &list(0, &[&mac])),
+        friends.write(&friends.bob, &FriendRecord::Enrolment(Box::new(mac))),
+        friends.write(&friends.bob, &profile(0, "Bob")),
+        friends.write(&friends.alice, &list(0, &[&own])),
+        friends.write(&friends.alice, &FriendRecord::Enrolment(Box::new(own))),
+    ]
+}
+
+/// A read whose signatures were found good by earlier reads is the read
+/// made without them, every time.
+#[test]
+fn a_read_with_remembered_signatures_is_the_read_without() {
+    let friends = Friends::new();
+    let entries = both_sides(&friends);
+    let fresh = friends.read(entries.clone());
+    assert_eq!(reasons(&fresh), []);
+    let mut memory = VerifiedOnce::default();
+    for _ in 0..2 {
+        assert_eq!(memory.scope(|| friends.read(entries.clone())), fresh);
+    }
+    assert!(!memory.is_empty());
+}
+
+/// Records found good in Alice's friendship with Bob count for nothing in
+/// her friendship with Carol, under the same memory: the other account's
+/// identity key is what each is checked under.
+#[test]
+fn records_remembered_in_one_friendship_dont_count_in_another() {
+    let friends = Friends::new();
+    let entries = both_sides(&friends);
+    let (carol, _) = AccountKeys::generate().expect("rng");
+    let with_carol = || {
+        read_friendship(
+            &Friendship::new(
+                &friends.alice.identity_public_key(),
+                &carol.identity_public_key(),
+            ),
+            &friends.place,
+            &BTreeSet::new(),
+            [],
+            entries.clone(),
+        )
+    };
+    let fresh = with_carol();
+    let refused = reasons(&fresh);
+    assert_eq!(
+        refused,
+        vec![FriendRefused::NotSigned; refused.len().max(1)]
+    );
+    assert_eq!(fresh.theirs, FriendSide::default());
+    let mut memory = VerifiedOnce::default();
+    memory.scope(|| friends.read(entries.clone()));
+    assert_eq!(memory.scope(with_carol), fresh);
 }
 
 #[test]

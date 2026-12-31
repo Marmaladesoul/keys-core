@@ -97,7 +97,7 @@
 //! devices, taken over by a replacement, still have them as verified.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keys_account::fleet::{DeviceId, PersonId};
@@ -674,11 +674,7 @@ async fn read_off_thread(
     let reader = Arc::clone(reader);
     tokio::task::spawn_blocking(move || {
         let FriendDoc { friendship, place } = &reader.friend;
-        let mut verified = reader
-            .verified
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        verified.scope(|| {
+        crate::fleet::with_verified(&reader.verified, || {
             read_friendship(
                 friendship,
                 place,
