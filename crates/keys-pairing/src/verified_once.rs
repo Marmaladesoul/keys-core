@@ -19,6 +19,10 @@
 //! bounded: past [`MAX_VERIFIED`] signatures or [`MAX_PARSED_KEYS`] keys it
 //! starts again empty. Between reads it holds only the signatures' digests,
 //! 32 bytes each.
+//!
+//! A digest outlives the message it was taken over, so this is for messages
+//! that are public: what the workspace signs is keys, ids and records, not
+//! secrets.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -32,7 +36,8 @@ use crate::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 /// at its limits (16 devices, 50 vaults, each vault held by every device)
 /// has about 900 records carrying about 1,000 distinct signatures (an
 /// enrolment carries several). This holds eight times that, room for the
-/// records replaced over a long session, before it starts again; 256 KB.
+/// records replaced over a long session, before it starts again: 256 KB of
+/// digests, about twice that as a hash set.
 pub const MAX_VERIFIED: usize = 8_192;
 
 /// How many parsed signing keys one read keeps: two full accounts' devices
