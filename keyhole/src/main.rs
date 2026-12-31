@@ -5035,6 +5035,7 @@ impl Session {
             .engine
             .export_entry(uuid.to_owned())
             .map_err(|e| anyhow::anyhow!("export_entry: {e:?}"))?;
+        let taken_modified_at = portable.modified_at();
         let imported = if copy {
             target.engine.import_entry(portable, group)
         } else {
@@ -5043,9 +5044,11 @@ impl Session {
         .map_err(|e| anyhow::anyhow!("import: {e:?}"))?;
         target.finish().await?;
         if !copy {
-            self.engine
-                .delete_entry(uuid.to_owned())
-                .map_err(|e| anyhow::anyhow!("delete_entry: {e:?}"))?;
+            let deleted = self
+                .engine
+                .delete_moved_entry(uuid.to_owned(), taken_modified_at)
+                .map_err(|e| anyhow::anyhow!("delete_moved_entry: {e:?}"))?;
+            anyhow::ensure!(deleted, "the entry changed during the move, so both stay");
             self.finish().await?;
         }
         println!("{imported}");

@@ -403,7 +403,8 @@ pub(crate) fn hex_decode32(hex: &str) -> Option<[u8; 32]> {
 /// shouldn't already carry a tombstone, but re-deletion mustn't error). Shared
 /// by `delete_entry` and the `delete_group` cascade so *every* removed entry
 /// and group leaves a tombstone. `deleted_at` is the object's
-/// [`ChangeStamps::modified`], read before its row goes.
+/// [`ChangeStamps::modified`], read before its row goes, except for a moved
+/// entry's original ([`delete_moved_entry`]).
 fn record_tombstone(tx: &Connection, uuid: &str, deleted_at: i64) -> Result<(), rusqlite::Error> {
     tx.execute(
         "INSERT OR REPLACE INTO meta_deleted_object (uuid, deleted_at) VALUES (?1, ?2)",
@@ -2169,12 +2170,52 @@ pub(crate) fn delete_entry(
     Ok(outcome)
 }
 
-/// Delete entry `uuid_str` permanently inside the caller's transaction,
-/// recording its tombstone. Child rows cascade.
+/// Delete the original of a moved entry, if it is still the version last
+/// modified at `taken`; `None` if it has another date. Its tombstone is dated
+/// `taken`. See [`Engine::delete_moved_entry`](crate::Engine::delete_moved_entry).
+pub(crate) fn delete_moved_entry(
+    conn: &mut Connection,
+    uuid: Uuid,
+    taken: i64,
+) -> Result<Option<DeleteEntryOutcome>, EngineError> {
+    let uuid_str = uuid.to_string();
+    let tx = conn.transaction()?;
+    let modified: i64 = tx
+        .query_row(
+            "SELECT modified_at FROM entry WHERE uuid = ?1",
+            params![uuid_str],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(EngineError::NotFound { entity: "entry" })?;
+    if modified != taken {
+        return Ok(None);
+    }
+    let outcome = remove_entry_row(&tx, &uuid_str, taken)?;
+    tx.commit()?;
+    Ok(Some(outcome))
+}
+
+/// Delete entry `uuid_str` permanently inside the caller's transaction, as a
+/// change made at `now`.
 fn delete_entry_row(
     tx: &Transaction<'_>,
     uuid_str: &str,
     now: i64,
+) -> Result<DeleteEntryOutcome, EngineError> {
+    if !entry_exists(tx, uuid_str)? {
+        return Err(EngineError::NotFound { entity: "entry" });
+    }
+    let deleted_at = entry_change_stamps(tx, uuid_str, now)?.modified;
+    remove_entry_row(tx, uuid_str, deleted_at)
+}
+
+/// Remove entry `uuid_str`, leaving a tombstone dated `deleted_at`. Child rows
+/// cascade.
+fn remove_entry_row(
+    tx: &Transaction<'_>,
+    uuid_str: &str,
+    deleted_at: i64,
 ) -> Result<DeleteEntryOutcome, EngineError> {
     let previous_group_str: String = match tx
         .query_row(
@@ -2189,7 +2230,6 @@ fn delete_entry_row(
     };
     let previous_group = Uuid::parse_str(&previous_group_str)
         .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
-    let deleted_at = entry_change_stamps(tx, uuid_str, now)?.modified;
     tx.execute("DELETE FROM entry WHERE uuid = ?1", params![uuid_str])?;
     gc_orphan_tags(tx)?;
     record_tombstone(tx, uuid_str, deleted_at)?;

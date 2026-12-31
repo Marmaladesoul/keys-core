@@ -10,13 +10,15 @@
 //! as it is now: a new entry, made now, with no history.
 //!
 //! To move an entry: export it, import it, **save the target**, and only then
-//! delete the original. Deleting it first could leave it in neither file.
+//! delete the original, with
+//! [`Engine::delete_moved_entry`](crate::Engine::delete_moved_entry). Deleting
+//! it first could leave it in neither file.
 //! Settle a conflict held on it before that: the other side's version isn't
 //! exported, and goes with the original.
 //!
 //! **An imported entry always gets a new UUID**, also when it is moved. Its
-//! dates come with it, so under its old UUID it would be older than any
-//! deletion record for that UUID, and a merge deletes an entry that is older
+//! dates come with it, so under its old UUID it could be no newer than a
+//! deletion record for that UUID, and a merge deletes an entry that is no newer
 //! than its deletion record. The vault it goes back to holds such a record,
 //! and another replica of any vault may hold one this replica hasn't seen
 //! yet. No deletion record can name a new UUID. The scenario
@@ -50,6 +52,7 @@ pub struct PortableEntry {
     icons: Vec<CustomIcon>,
     /// When the entry was last used, which a KDBX entry has no field for.
     last_used_at: Option<i64>,
+    modified_at: i64,
 }
 
 impl std::fmt::Debug for PortableEntry {
@@ -98,6 +101,7 @@ pub(crate) fn export_entry(
         binaries: Vec::new(),
         icons: Vec::new(),
         last_used_at: live.last_used_at,
+        modified_at: live.modified_at,
     };
     portable.entry = crate::projection::snapshots_to_entry(
         entry_uuid,
@@ -185,6 +189,14 @@ pub(crate) fn import_entry(
 }
 
 impl PortableEntry {
+    /// When the entry was last modified (epoch milliseconds), as the mirror it
+    /// was read from has it, for
+    /// [`Engine::delete_moved_entry`](crate::Engine::delete_moved_entry).
+    #[must_use]
+    pub fn modified_at(&self) -> i64 {
+        self.modified_at
+    }
+
     /// The entry as it is now, then its old versions.
     fn versions(&self) -> impl Iterator<Item = &Entry> {
         std::iter::once(&self.entry).chain(&self.entry.history)

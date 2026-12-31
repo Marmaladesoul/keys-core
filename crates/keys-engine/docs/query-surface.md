@@ -38,7 +38,8 @@ the migration tracker.
 | `restore_history_version(entry_uuid: Uuid, version: &HistoryVersionId) -> ()` | 6.17-I unblock | Restore the entry to the state captured in `version` (the newest, if several share the id; `HistoryVersionGone` if none does), **preserving** the snapshot in the history list and appending the pre-restore live state as a new snapshot at the tail. Bumps `entry.modified_at = now()`; restores `created_at`/`accessed_at`/`last_used_at`/`expires_at` verbatim from the snapshot; recomputes derived columns (`password_strength_bucket`, `password_entropy`, `password_fingerprint`, `url_host`, `has_totp`). Replaces tags, attachments (via `sha256_hex`), custom fields, and protected fields wholesale, except that a restore never weakens protection: a restored custom field is protected if the snapshot or the live entry protects it (union; keepass-core's own restore takes the snapshot's flags as they are). Inline-trims oldest snapshots to honour `meta.history_max_items`. Emits `EntriesUpdated`. Mirrors legacy `Vault::restore_entry_from_history` under `HistoryPolicy::Snapshot`. |
 | `export_entry(entry_uuid: Uuid) -> PortableEntry` | 6.17-F | Read an entry whole into an in-process carrier for another vault: every field, its history, its dates, what other apps keep on it, and the attachments and custom icons it refers to. Read-only. |
 | `import_entry(portable: PortableEntry, target_group_uuid: Uuid) -> Uuid` | 6.17-F | Add a copy under `target_group_uuid`: a new entry, made now, with everything but the history. Custom icons join this vault's pool, by SHA-256. Emits `EntriesAdded`, and `MetaUpdated` if the pool gained an icon. |
-| `import_moved_entry(portable: PortableEntry, target_group_uuid: Uuid) -> Uuid` | cross-vault move | As `import_entry`, but the same entry, moved: its history and dates come too. It gets a new UUID (see `portable.rs` for why). Save this vault before deleting the original. |
+| `import_moved_entry(portable: PortableEntry, target_group_uuid: Uuid) -> Uuid` | cross-vault move | As `import_entry`, but the same entry, moved: its history and dates come too. It gets a new UUID (see `portable.rs` for why). Save this vault before deleting the original with `delete_moved_entry`. |
+| `delete_moved_entry(uuid: Uuid, taken_modified_at: i64) -> bool` | cross-vault move | Delete the original of a moved entry, if it is still dated `taken_modified_at`, the exported carrier's `modified_at()`; `false`, and nothing deleted, if not. The deletion record has that date too, so a merge keeps another replica's copy only if it is dated later. Emits `EntriesDeleted`. |
 | `database_metadata() -> DatabaseMetadata` | 6.17-I-3c | Read-only Info-tab payload: `generator` (from `meta.generator`), `cipher_display` (from `meta.kdbx_cipher_oid`), `kdf_display` (from `meta.kdbx_kdf_parameters` / `meta.kdbx_transform_rounds`), `attachment_total_count` + `attachment_total_bytes` (from `attachment_blob`). Outer-header facts are written at ingest time; for engines created pre-6.17-I-3c, cipher / KDF render as `"Unknown"` / `"Unknown KDF"` until the next ingest refreshes them. Attachment pool stats match the legacy `Vault::attachmentPoolStats` (one row per distinct content-addressed payload). Backs the Keys-Mac `DatabaseEditorView` properties pane — final retirement of `DatabaseDocument.ffiVault`. |
 | `kdbx_state_signature() -> Option<KdbxStateSignature>` | post-migration | `(mtime_ms, byte_count)` of the KDBX file whose contents the engine's SQLite mirror currently corresponds to. Recorded automatically by `save_to_kdbx`; callers of `ingest_from_kdbx` call `record_ingested_kdbx_signature(signature)` with the signature from the read. Persisted in `setting`, survives close+reopen. Used by Keys-Mac on unlock to skip re-ingest (the 1–4s wall-clock dominator on big vaults) when SQLite is already in sync with the on-disk KDBX. |
 | `record_ingested_kdbx_signature(file: VouchedFile, kdbx: &Kdbx<Unlocked>) -> ()` | nil-root identity | The post-`ingest_from_kdbx` twin: persist `file`, from the same read as the ingested bytes (arming the open-time fast path), and the key factors `kdbx` was opened under, but leave the watermark as the ingest set it — settled, unless the ingest stamped an identity onto a nil-root file and so still owes it a write. |
@@ -201,57 +202,16 @@ struct CustomFieldRef { name: String, is_protected: bool }
 struct AttachmentRef  { name: String, size: u64 }
 ```
 
-### `PortableEntry` / `PortableAttachment`
+### `PortableEntry`
 
-In-process carrier for cross-database entry moves, produced by
-`Engine::export_entry` and consumed by `Engine::import_entry`. The flow
-is `source.export_entry(uuid)` → `target.import_entry(carrier, group)` →
-`source.delete_entry(uuid)`. The carrier is **not** `Serialize` /
-`Deserialize`: it holds revealed protected-field plaintext in
-`SecretString`s that zero on drop, so dropping the carrier wipes
-secrets even if the import path errors out mid-write.
-
-```rust
-struct PortableEntry {
-    title: String,
-    username: String,
-    url: String,
-    notes: String,
-    icon: IconRef,
-    tags: Vec<String>,
-    created_at: Option<i64>,
-    modified_at: Option<i64>,
-    accessed_at: Option<i64>,
-    last_used_at: Option<i64>,
-    expires_at: Option<i64>,
-    password: SecretString,
-    protected_fields: Vec<(String, SecretString)>,
-    custom_fields: Vec<(String, String)>,
-    attachments: Vec<PortableAttachment>,
-    custom_icon_png: Option<Vec<u8>>,
-}
-
-struct PortableAttachment {
-    name: String,
-    bytes: Vec<u8>,
-    mime: Option<String>,
-}
-```
-
-History is **not** ferried — `import_entry` mints a brand new entry and
-the source's history snapshots describe edits that happened in a
-different database. Timestamps on the carrier are retained for future
-preservation paths; today's import stamps `now` for
-`created_at`/`modified_at`/`accessed_at` (matching `create_entry`) and
-preserves `expires_at` only.
-
-Custom-icon ferrying: when the source entry references a custom icon,
-the PNG bytes ride in `custom_icon_png` so the target can
-content-hash-dedup them into its own `meta_custom_icon` pool —
-yielding either an existing UUID (cache hit) or a freshly minted one
-(cache miss). A carrier with `IconRef::Custom` but a `None`
-`custom_icon_png` is rejected with `EngineError::NotFound { entity:
-"custom_icon" }`.
+In-process carrier for taking an entry to another vault, produced by
+`Engine::export_entry`. To move an entry: `source.export_entry(uuid)`, and
+keep the carrier's `modified_at()` → `target.import_moved_entry(carrier,
+group)` → save the target → `source.delete_moved_entry(uuid, modified_at)`.
+To copy one: `source.export_entry(uuid)` → `target.import_entry(carrier,
+group)`. The carrier is opaque and **not** `Serialize` / `Deserialize`: it
+holds passwords and custom fields in plaintext, wiped when it is dropped, also
+if the import fails.
 
 ## Predicate AST
 
