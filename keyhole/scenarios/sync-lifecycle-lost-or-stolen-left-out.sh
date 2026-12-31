@@ -49,8 +49,7 @@ as a
 "$KEYHOLE" create-entry "$VA" "Added on A after the move" $(keyfile) >/dev/null
 serve a "$A" "$VA"
 as c; serve c "$C" "$VC"
-await a "^activity: PeerUp$"
-await c "^activity: PeerUp$"
+await_met a c
 await a "publish=NotIndexed"
 await c "^serve: removed from the account successor_epoch=1$"
 stop a
