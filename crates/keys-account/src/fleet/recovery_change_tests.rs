@@ -61,28 +61,27 @@ impl World {
             .open_move(0, me.keys.sync_keys(), yes, write_access)
     }
 
-    /// The change `new_code` made, signed by Carol with the account's keys:
-    /// it copies `like`'s document, check and remover, and is sent to her
-    /// own account keys.
-    fn thiefs_twin(&self, like: &AccountReplacement) -> (AccountReplacement, RecoverySecret) {
-        let code = RecoverySecret::generate().expect("rng");
-        // Its check is the same, so the new identity decides which is higher.
-        let keys = std::iter::repeat_with(|| AccountKeys::replaced_under(&code).expect("rng"))
-            .find(|keys| keys.identity_public_key() > like.identity())
-            .expect("one that ranks higher");
-        let twin = AccountReplacement::sign(
-            by_account_key(&self.account, &code),
+    /// Carol's change to her own new account `keys` and recovery `code`,
+    /// signed with the account's keys: it copies `like`'s document, check,
+    /// remover and survivors.
+    fn thiefs_twin(
+        &self,
+        like: &AccountReplacement,
+        keys: &AccountKeys,
+        code: &RecoverySecret,
+    ) -> AccountReplacement {
+        AccountReplacement::sign(
+            by_account_key(&self.account, code),
             &self.identity(),
             &self.account.recovery_public_key(),
-            &keys,
+            keys,
             &OLD_DOC,
             &self.new_key,
             &NEW_DOC,
             like.remover(),
             like.survivors().iter().copied(),
         )
-        .expect("signs");
-        (twin, code)
+        .expect("signs")
     }
 }
 
@@ -182,10 +181,13 @@ fn a_change_without_the_old_code_waits_for_a_yes_and_removes_nobody() {
 #[test]
 fn a_yes_by_the_new_code_reaches_only_the_change_that_code_made() {
     let w = World::new();
-    let (keys, code) = new_recovery();
+    // The two have one check, so the higher new identity ranks higher.
+    let mut recoveries = [new_recovery(), new_recovery()];
+    recoveries.sort_by_key(|(keys, _)| keys.identity_public_key());
+    let [(keys, code), (thiefs_keys, thiefs_code)] = recoveries;
     let (mut old, new) = w.changed(&keys, &code, None);
     let alices = w.read_old(&old).view.replacing.expect("replaced");
-    let (twin, thiefs_code) = w.thiefs_twin(&alices);
+    let twin = w.thiefs_twin(&alices, &thiefs_keys, &thiefs_code);
     old.push(w.old(
         &w.carol,
         &FleetRecord::AccountReplacement(Box::new(twin.clone())),
@@ -202,10 +204,10 @@ fn a_yes_by_the_new_code_reaches_only_the_change_that_code_made() {
     assert!(!yes.is_to(&twin));
 }
 
-/// Carol, a device the change keeps, knows its document and key. She makes a
-/// change of her own to them, so her secrets are shown too, and seals Bob the
-/// right key with a ticket of hers, naming Alice as the sealer. Bob takes
-/// only what Alice, the remover of the change he says yes to, sealed.
+/// Carol knows the change's document and key, as a device it keeps does. She
+/// makes a change of her own to them, so her secrets are shown too, and seals
+/// Bob the right key with a ticket of hers, naming Alice as the sealer. Bob
+/// takes only what Alice, the remover of the change he says yes to, sealed.
 #[test]
 fn a_yes_takes_only_what_that_changes_remover_sealed() {
     const CAROLS_TO_NEW_DOC: &[u8] = b"ticket-new-fleet-from-carol";

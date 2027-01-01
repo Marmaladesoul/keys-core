@@ -787,7 +787,8 @@ pub struct FleetReadResult {
     /// they have been: the highest, the recovery key's above the old
     /// identity key's. Under the recovery key a device it names follows it
     /// even if [`Self::removed`] lists it; one it doesn't name was removed,
-    /// and is listed there if it is enrolled. `None` for a change of the
+    /// and is listed there if it is enrolled. One that changes the recovery
+    /// key too isn't followed by [`FleetSuccession::follow`]. `None` for a change of the
     /// recovery key that waits for the user's yes: it has removed nobody,
     /// though [`Self::successor_epoch`] is set and the device holds.
     pub replacement: Option<FleetReplacement>,
