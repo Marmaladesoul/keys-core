@@ -46,10 +46,12 @@ impl Rig {
         b.service.set_desired(Vec::new()).await.expect("desired");
         let v = vault("v");
         b.files.set(&v, OWN);
-        let _first = b.unlock(&v).await;
+        let first = b.unlock(&v).await;
         let doc = b.service.create_doc(v.clone()).await.expect("create");
         b.offers(doc, OWN).await;
         b.service.detach_engine(v.clone());
+        // A round still running with it merges nothing the test publishes.
+        first.closed.store(true, Ordering::SeqCst);
         Self {
             net,
             account,
@@ -67,6 +69,15 @@ impl Rig {
         engine.script(|_| Ok(IngestOutcome::Merged));
         self.b.attach(&self.v, &engine).await;
         engine
+    }
+
+    /// Waits for the core to record a merge nothing has saved yet: one whose
+    /// round hasn't ended by the next unlock is dropped, and made again.
+    async fn merge_awaits_its_save(&self) {
+        until("the merge to wait for its save", || {
+            self.b.status(&self.v).merged_copies.is_none()
+        })
+        .await;
     }
 
     /// Kills the app and starts it again: all that is left is what the core
@@ -110,7 +121,7 @@ async fn a_merge_never_saved_is_made_again() {
     rig.net.publish_as(&rig.others[0], rig.doc, 1, b"one");
     let unsaved = rig.unlock_unsaved().await;
     until("the merge", || unsaved.ingest_count() == 1).await;
-    tokio::time::sleep(SETTLE).await;
+    rig.merge_awaits_its_save().await;
     rig.b.service.detach_engine(rig.v.clone());
 
     let locked = rig.unlock_unsaved().await;
@@ -131,7 +142,7 @@ async fn a_save_after_the_detach_counts() {
     rig.net.publish_as(&rig.others[0], rig.doc, 1, b"one");
     let engine = rig.unlock_unsaved().await;
     until("the merge", || engine.ingest_count() == 1).await;
-    tokio::time::sleep(SETTLE).await;
+    rig.merge_awaits_its_save().await;
     rig.b.service.detach_engine(rig.v.clone());
     engine.save(b"b's own and one");
     tokio::time::sleep(SETTLE).await;
@@ -333,7 +344,7 @@ async fn a_copy_whose_merge_was_lost_is_not_named_as_held() {
     rig.net.publish_as(&rig.others[0], rig.doc, 1, b"one");
     let unsaved = rig.unlock_unsaved().await;
     until("the merge", || unsaved.ingest_count() == 1).await;
-    tokio::time::sleep(SETTLE).await;
+    rig.merge_awaits_its_save().await;
     rig.b.service.detach_engine(rig.v.clone());
 
     let next = FakeEngine::new(&rig.v, &rig.b.files);
@@ -476,7 +487,7 @@ async fn a_file_replaced_while_locked_is_claimed_to_hold_nothing() {
     let engine = rig.unlock_unsaved().await;
     until("the merge", || engine.ingest_count() == 1).await;
     engine.save(b"b's own and one");
-    tokio::time::sleep(SETTLE).await;
+    until("the copy to be held", || rig.held() == 1).await;
     rig.b.service.detach_engine(rig.v.clone());
     rig.b.files.set(&rig.v, b"an old backup");
 
@@ -579,7 +590,9 @@ impl Rig {
         let engine = rig.unlock_unsaved().await;
         until("the merge", || engine.ingest_count() == 1).await;
         engine.save(b"b's own and one");
-        tokio::time::sleep(SETTLE).await;
+        // Unlocked again before the round that merged it ends, it would be new
+        // to the next engine, not read again.
+        until("the copy to be held", || rig.held() == 1).await;
         rig.b.service.detach_engine(rig.v.clone());
         rig.b.files.set(&rig.v, b"the user's weaker settings");
         let engine = rig.unlock_stronger().await;
