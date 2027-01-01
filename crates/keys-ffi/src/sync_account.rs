@@ -111,6 +111,24 @@ pub struct SyncAccountStatus {
     /// devices left behind together, still syncing with each other, keep
     /// each other from being told.
     pub no_longer_served_by: Vec<Vec<u8>>,
+    /// A new recovery code the old one didn't sign waits for this device's
+    /// user: ask for the new code, and answer with
+    /// [`SyncService::follow_new_recovery_code`]. Until it is answered this
+    /// device syncs nothing; for a user who didn't change the code, the
+    /// answer is Lost or Stolen ([`SyncService::lost_or_stolen`]), with the
+    /// recovery code or without. `None` once the code is given, and on the
+    /// device that is making the change.
+    #[uniffi(default = None)]
+    pub new_recovery_code: Option<SyncNewRecoveryCodeAsks>,
+}
+
+/// A new recovery code waiting for this device's user.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncNewRecoveryCodeAsks {
+    /// Whether the change keeps this device. One that doesn't can't be
+    /// followed from here, whatever is typed: add this device again from
+    /// one that changed, or answer with Lost or Stolen.
+    pub keeps_this_device: bool,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -185,6 +203,11 @@ impl SyncService {
                 .into_iter()
                 .map(|node| node.0.to_vec())
                 .collect(),
+            new_recovery_code: status
+                .new_recovery_code
+                .map(|asks| SyncNewRecoveryCodeAsks {
+                    keeps_this_device: asks.keeps_me,
+                }),
         }
     }
 

@@ -77,7 +77,8 @@ use tokio::time::Instant;
 
 use keys_account::fleet::{
     AccountAnchor, AccountFull, FleetEntry, FleetRead, FleetRecord, FleetRefused, FleetView,
-    MAX_SEALED_BYTES, SealedRecord, fleet_entry_to_fetch, read_fleet, seal_record,
+    MAX_SEALED_BYTES, RecoveryChangeAsks, SealedRecord, fleet_entry_to_fetch, read_fleet,
+    seal_record,
 };
 use keys_account::next_sequence;
 use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
@@ -239,6 +240,12 @@ pub struct AccountStatus {
     /// then, once that returns `Ok`, store its key and document in place of
     /// the old.
     pub moved: Option<FleetMove>,
+    /// A new recovery code the old one didn't sign waits for this device's
+    /// user: with a yes ([`crate::SyncService::follow_new_recovery_code`])
+    /// this device follows it, and Lost or Stolen run here answers it
+    /// without one. Until either, this device publishes nothing. `None` once
+    /// the yes is given, or while a move of its own is under way.
+    pub new_recovery_code: Option<RecoveryChangeAsks>,
     /// The account's other current devices that haven't said what they are
     /// in this document, by device id, ascending: as far as this device can
     /// tell, they haven't followed the account's last move here. Another
@@ -340,6 +347,7 @@ impl AccountStatus {
             problems: Vec::new(),
             last_read_ms: None,
             moved: None,
+            new_recovery_code: None,
             yet_to_follow: None,
             no_longer_served_by: Vec::new(),
             friendships: Vec::new(),

@@ -1050,6 +1050,14 @@ impl std::fmt::Debug for FollowedSuccessor {
     }
 }
 
+/// A change of the recovery key asking this device's user for a yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryChangeAsks {
+    /// Whether any change waiting keeps this device. Of several, which one
+    /// the user means isn't known until they answer.
+    pub keeps_me: bool,
+}
+
 impl FleetView {
     /// The current devices that have said nothing of themselves in this
     /// document, ascending. Each says what it is as it follows the account
@@ -1217,6 +1225,30 @@ impl FleetView {
             FleetRecord::BackupKey(binding) => Some(&**binding),
             _ => None,
         })
+    }
+
+    /// The question this document has for the user of the device `me`: a
+    /// change of the recovery key that waits for a yes, and nothing that
+    /// outranks it.
+    #[must_use]
+    pub fn recovery_change_asks(&self, me: &DeviceId) -> Option<RecoveryChangeAsks> {
+        self.replacing
+            .as_ref()
+            .filter(|change| change.needs_yes())?;
+        Some(RecoveryChangeAsks {
+            keeps_me: self.waiting_changes().any(|change| change.names(me)),
+        })
+    }
+
+    /// Whether `yes`, said on the device `me`, answers the question
+    /// ([`Self::recovery_change_asks`]): it is to a change waiting here that
+    /// keeps this device.
+    #[must_use]
+    pub fn is_answered(&self, me: &DeviceId, yes: &RecoveryChangeYes) -> bool {
+        self.recovery_change_asks(me).is_some()
+            && self
+                .waiting_changes()
+                .any(|change| yes.is_to(change) && change.names(me))
     }
 
     /// Whether a replacement of rank `rank`, to the document `doc_id` under

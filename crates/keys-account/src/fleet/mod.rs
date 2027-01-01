@@ -80,8 +80,8 @@ pub use people::{
 pub use read::{
     AccountAnchor, DeviceWord, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused,
     FleetSetting, FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState,
-    NotThatPerson, OpenedPassword, OpenedSecrets, PeopleIndex, PersonState, Refusal, RemovedPerson,
-    SpentInvite, SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
+    NotThatPerson, OpenedPassword, OpenedSecrets, PeopleIndex, PersonState, RecoveryChangeAsks,
+    Refusal, RemovedPerson, SpentInvite, SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, LeftDocument,

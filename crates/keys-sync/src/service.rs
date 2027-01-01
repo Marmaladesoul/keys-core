@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use keys_account::Roster;
 use keys_account::fleet::{
-    AccountFull, CurrentPassword, FleetRecord, HeadHash, PersonId, SwitchIntent,
+    AccountFull, CurrentPassword, FleetRecord, HeadHash, PersonId, RecoveryChangeYes, SwitchIntent,
     SwitchIntentRefused,
 };
 use keys_account::friendship::FriendshipPlace;
@@ -930,6 +930,33 @@ impl<B: TransportBinder> SyncService<B> {
         request: LostOrStolen,
     ) -> Result<FleetMove, RemoveDeviceError> {
         self.run_move(Asked::LostOrStolen(Box::new(request))).await
+    }
+
+    /// The user's `yes` on this device to a new recovery code the old one
+    /// didn't sign ([`crate::AccountStatus::new_recovery_code`]): this device
+    /// then follows it as it does any move, which
+    /// [`crate::AccountStatus::moved`] reports. A user-present act. The yes
+    /// is kept until the process ends, and asked for again after that.
+    ///
+    /// Returning `Ok` is not having followed: that waits for a read that
+    /// missed nothing, and another replacement of the account's keys may
+    /// still outrank the change.
+    ///
+    /// # Errors
+    /// [`RemovalRefused::NotTheRecoveryKey`](keys_account::fleet::RemovalRefused::NotTheRecoveryKey)
+    /// if no change that waits here and keeps this device is the one `yes` is
+    /// to; [`VerbError::FleetUnread`] before the account's first read (ask
+    /// again); [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also
+    /// while the node isn't running) or [`VerbError::ShutDown`].
+    pub async fn follow_new_recovery_code(
+        &self,
+        yes: RecoveryChangeYes,
+    ) -> Result<(), RemoveDeviceError> {
+        let (reply, answer) = oneshot::channel();
+        self.inputs
+            .send(Input::FollowNewRecoveryCode { yes, reply })
+            .map_err(|_| VerbError::ShutDown)?;
+        answer.await.unwrap_or(Err(VerbError::ShutDown.into()))
     }
 
     async fn run_move(&self, request: Asked) -> Result<FleetMove, RemoveDeviceError> {

@@ -27,7 +27,7 @@ use std::time::Duration;
 use keys_account::fleet::{
     CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
     FleetVault, FleetView, HeadHash, Holding, IssuedInvite, LastCopy, PersonId, ReceivedInvite,
-    SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
+    RecoveryChangeYes, SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
 };
 use keys_account::friendship::FriendshipPlace;
 use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders, WriteAccess};
@@ -214,6 +214,11 @@ pub(crate) enum Input<T> {
     Move {
         request: Box<Asked>,
         reply: RemovalReply,
+    },
+    /// The user's yes to a new recovery code waiting for one.
+    FollowNewRecoveryCode {
+        yes: RecoveryChangeYes,
+        reply: oneshot::Sender<Result<(), RemoveDeviceError>>,
     },
     /// Puts a vault into the account's vault index.
     IndexVault {
@@ -936,6 +941,10 @@ struct AccountSlot {
     config: AccountConfig,
     /// The document the move taken up to get here left. In memory only.
     moved_from: Option<DocId>,
+    /// The user's yes to a new recovery code the old one didn't sign, until
+    /// its move is followed. In memory only: after a restart it is asked for
+    /// again.
+    yes: Option<RecoveryChangeYes>,
     phase: FleetPhase,
     /// An open or a read is in flight.
     busy: bool,
@@ -1022,6 +1031,7 @@ impl AccountSlot {
         Self {
             config,
             moved_from: None,
+            yes: None,
             phase: FleetPhase::Closed,
             busy: false,
             dirty: true,
@@ -1571,6 +1581,9 @@ impl<B: TransportBinder> Actor<B> {
             Input::Move { reply, .. } => {
                 let _ = reply.send(Err(unavailable.into()));
             }
+            Input::FollowNewRecoveryCode { reply, .. } => {
+                let _ = reply.send(Err(unavailable.into()));
+            }
             Input::IndexVault { reply, .. } => {
                 let _ = reply.send(Err(unavailable.into()));
             }
@@ -1822,6 +1835,9 @@ impl<B: TransportBinder> Actor<B> {
                 reply,
             } => self.end_friendship(person, &account, reply),
             Input::Move { request, reply } => self.run_move(*request, reply),
+            Input::FollowNewRecoveryCode { yes, reply } => {
+                let _ = reply.send(self.follow_new_recovery_code(yes));
+            }
             Input::IndexVault { request, reply } => self.index_vault(*request, reply),
             Input::IndexTicket {
                 request,
@@ -3795,6 +3811,7 @@ impl<B: TransportBinder> Actor<B> {
             problems: account.problems.iter().copied().collect(),
             last_read_ms: account.last_read_ms,
             moved: account.moving.ready().cloned(),
+            new_recovery_code: self.new_recovery_code_asks(),
             yet_to_follow: self.yet_to_follow(),
             no_longer_served_by: account.no_longer_served_by(self.config.tunables.not_served_after),
             friendships: self.friendship_statuses(),

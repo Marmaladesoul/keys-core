@@ -26,7 +26,10 @@
 //! With `--new-recovery-code` too, it changes the account's recovery code:
 //! it makes the new one, leaves it in that file and types it back from there
 //! before calling, and the new account keys are the ones made with it. A run
-//! asked again reads the code back from the file.
+//! asked again reads the code back from the file. Without the old code, every
+//! other device, and this one if it stopped before naming the move, asks for
+//! the new one (`serve: asks for a new recovery code`): `--type-new-code`
+//! names the file it is typed in.
 //!
 //! Every run takes up a move the service reports, as a client does: a
 //! move run here, or one another device ran that the service followed on
@@ -54,8 +57,8 @@ use std::sync::Arc;
 
 use keys_ffi::{
     CheckedRecoveryCode, DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetVaultHere,
-    PairingAccountKeys, SyncAccount, SyncFleetMove, SyncRekeyedVault, SyncRemovalRefused,
-    SyncService, SyncVerbError,
+    NewRecoveryCodeYes, PairingAccountKeys, SyncAccount, SyncFleetMove, SyncNewRecoveryCodeAsks,
+    SyncRekeyedVault, SyncRemovalRefused, SyncService, SyncVerbError,
 };
 
 use crate::account::{
@@ -65,7 +68,7 @@ use crate::account::{
 use crate::account_net::{SYNC_POLL, SYNC_WAIT};
 use crate::account_pair::{FLEET_DOC_FILE, FLEET_KEY_FILE, device_id_at, device_keys, write_whole};
 use crate::pairing::hex;
-use crate::sync_serve::RemoveDevice;
+use crate::sync_serve::{RemoveDevice, Serve};
 
 /// The account keys Lost or Stolen replaces the account's with, kept from
 /// before the call until the move is named.
@@ -401,10 +404,7 @@ pub async fn lost_or_stolen(
             rekeyed_vaults(&rekeyed, &keyfile, &members),
         );
         let ran = if let Some(new_code) = &new_code {
-            let old_code = recovery_code
-                .clone()
-                .context("a new recovery code without the old one")?;
-            let new_code = Arc::clone(new_code);
+            let (old_code, new_code) = (recovery_code.clone(), Arc::clone(new_code));
             service
                 .change_recovery_code(survivors, account, old_code, new_code, enrolment, rekeyed)
                 .await
@@ -488,6 +488,42 @@ pub fn print_held_move(service: &SyncService, last: &mut Option<Vec<u8>>) {
         );
         *last = waiting;
     }
+}
+
+/// Says what a new recovery code waiting for this device's user asks, when
+/// that isn't `last`, and answers it with what the user has typed since, as
+/// a client does from its own prompt. Returns what it asks.
+pub async fn answer_new_code(
+    serve: &Serve,
+    service: &SyncService,
+    last: Option<SyncNewRecoveryCodeAsks>,
+) -> Result<Option<SyncNewRecoveryCodeAsks>> {
+    let asks = service.account_status().new_recovery_code;
+    if let Some(asks) = asks.as_ref().filter(|asks| Some(*asks) != last.as_ref()) {
+        println!(
+            "serve: asks for a new recovery code keeps-this-device={}",
+            asks.keeps_this_device
+        );
+    }
+    let typed = (serve.type_new_code.as_ref()).filter(|typed| asks.is_some() && typed.exists());
+    let Some(typed) = typed else {
+        return Ok(asks);
+    };
+    let code = crate::backup::read_code(typed)?;
+    fs::remove_file(typed).context("taking the typed code")?;
+    let account = PairingAccountKeys::from_stored(read(&serve.device, ACCOUNT_FILE)?)?;
+    let answered = match NewRecoveryCodeYes::by_new_code(account, code) {
+        Ok(yes) => service.follow_new_recovery_code(yes).await,
+        Err(error) => {
+            println!("serve: new recovery code refused ({error:?})");
+            return Ok(asks);
+        }
+    };
+    match answered {
+        Ok(()) => println!("serve: new recovery code accepted"),
+        Err(error) => println!("serve: new recovery code refused ({error:?})"),
+    }
+    Ok(asks)
 }
 
 /// Takes up the move the service reports, if one waits: names its fleet

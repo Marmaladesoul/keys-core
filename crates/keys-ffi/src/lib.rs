@@ -139,6 +139,7 @@ pub use removal::{
 pub use save_owed::{SaveOwedError, SaveOwedOutcome, SavedState};
 pub use sync_account::{
     SyncAccount, SyncAccountNode, SyncAccountPhase, SyncAccountProblem, SyncAccountStatus,
+    SyncNewRecoveryCodeAsks,
 };
 pub use sync_first_copy::{SyncCopiesSkipped, SyncFirstCopyRefused};
 pub use sync_friends::{

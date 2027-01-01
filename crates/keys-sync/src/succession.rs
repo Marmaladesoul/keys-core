@@ -67,6 +67,12 @@
 //! replacement the recovery key signed, which outranks whatever the waiting
 //! one follows: the client is handed that one in its place. A move counts as
 //! named from the client's call, even if a better one arrived just before it.
+//!
+//! A new recovery code the old one didn't sign is followed only once this
+//! device's user says yes ([`crate::SyncService::follow_new_recovery_code`]).
+//! Until then the device stays where it is, publishing nothing, and any
+//! other replacement of the account's keys outranks the change, even once it
+//! waits to be named.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -240,8 +246,10 @@ pub enum KeysReplacedBy {
     Code(ByCode),
     /// The recovery code `old`, which the code `new` takes the place of: the
     /// account's new keys are under it. The caller has had `new` typed back.
+    /// Without `old` the keys being replaced sign it, and every other device
+    /// follows only on its user's yes.
     NewCode {
-        old: Arc<RecoverySecret>,
+        old: Option<Arc<RecoverySecret>>,
         new: Arc<RecoverySecret>,
     },
 }
@@ -251,7 +259,8 @@ impl KeysReplacedBy {
     fn recovery_key(&self) -> bool {
         match self {
             Self::AccountKeys => false,
-            Self::Code(_) | Self::NewCode { .. } => true,
+            Self::Code(_) => true,
+            Self::NewCode { old, .. } => old.is_some(),
         }
     }
 }
@@ -397,9 +406,12 @@ fn follows_recovery_replacement(read: &FleetRead) -> bool {
 }
 
 /// Whether `read`, of the document `waiting` leaves, follows another move
-/// that outranks it: a replacement the recovery key signed.
+/// that outranks it: a replacement the recovery key signed, or any that
+/// waits for no yes where `waiting` needed one.
 pub(crate) fn outranked(waiting: &FleetMove, read: &FleetRead) -> bool {
-    follows_recovery_replacement(read)
+    let needed_yes = (waiting.replacement.as_ref()).is_some_and(|change| change.needs_yes());
+    let settled = (read.view.replacing.as_ref()).is_some_and(|other| !other.needs_yes());
+    (follows_recovery_replacement(read) || (needed_yes && settled))
         && read
             .view
             .successor
@@ -1007,7 +1019,7 @@ fn plan_asked(
                         &NewRecovery {
                             keys: &request.new_account,
                             new_code: new,
-                            old_code: Some(old_code),
+                            old_code: old_code.as_deref(),
                         },
                         &request.survivors,
                         new_fleet,

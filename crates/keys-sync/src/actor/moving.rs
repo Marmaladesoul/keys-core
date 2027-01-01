@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use keys_account::fleet::{FleetRead, RemovalRefused, VaultId as FleetVaultId};
+use keys_account::fleet::{
+    FleetRead, RecoveryChangeAsks, RecoveryChangeYes, RemovalRefused, VaultId as FleetVaultId,
+};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
@@ -684,7 +686,7 @@ impl<B: TransportBinder> Actor<B> {
         if read.view.successor.is_none() {
             return;
         }
-        let old_config = account.config.clone();
+        let (old_config, yes) = (account.config.clone(), account.yes);
         // A device the old identity key removed and the recovery key
         // reinstated is no current device here, but it is enrolled.
         let me_id = ctx.device.device_id();
@@ -698,11 +700,11 @@ impl<B: TransportBinder> Actor<B> {
             return;
         };
         // A new recovery code the old one signed is followed as any other
-        // move; one that waits for the user's yes isn't.
+        // move; one it didn't, with the user's yes.
         let Ok(followed) = read.view.open_move(
             succession::epoch_at(&read.view, accepted),
             &ctx.device,
-            None,
+            yes.as_ref(),
             |ticket| ctx.transport.write_access(ticket),
         ) else {
             return;
@@ -742,9 +744,44 @@ impl<B: TransportBinder> Actor<B> {
         });
     }
 
+    /// What a new recovery code waiting in the account's document asks this
+    /// device's user ([`crate::AccountStatus::new_recovery_code`]).
+    pub(super) fn new_recovery_code_asks(&self) -> Option<RecoveryChangeAsks> {
+        let (_, device) = self.enrolled()?;
+        let account = self.account.as_ref()?;
+        let (read, _) = account.read.as_ref()?;
+        let me = device.device_id();
+        let answered = (account.yes.as_ref()).is_some_and(|yes| read.view.is_answered(&me, yes));
+        (matches!(account.moving, Moving::Idle) && !answered)
+            .then(|| read.view.recovery_change_asks(&me))?
+    }
+
+    /// Takes the user's `yes` to a new recovery code waiting in the
+    /// account's document, and follows it once the read is enough to (see
+    /// [`crate::SyncService::follow_new_recovery_code`]).
+    pub(super) fn follow_new_recovery_code(
+        &mut self,
+        yes: RecoveryChangeYes,
+    ) -> Result<(), RemoveDeviceError> {
+        let me = match self.enrolled() {
+            Some((_, device)) => device.device_id(),
+            None => return Err(VerbError::NotEnrolled.into()),
+        };
+        let account = self.account.as_mut().ok_or(VerbError::NoAccount)?;
+        let (read, _) = account.read.as_ref().ok_or(VerbError::FleetUnread)?;
+        if !read.view.is_answered(&me, &yes) {
+            return Err(RemovalRefused::NotTheRecoveryKey.into());
+        }
+        account.yes = Some(yes);
+        self.account_version += 1;
+        self.follow_if_moved();
+        Ok(())
+    }
+
     /// Lets go of a move waiting for the client once the document it leaves
-    /// follows a replacement the recovery key signed instead, which every
-    /// device still on that document follows. From then on the client is
+    /// follows a replacement that outranks it instead
+    /// ([`succession::outranked`]), which every device still on that document
+    /// follows. From then on the client is
     /// handed that one; one that had already read the move let go of may
     /// still name it, and is then on that move.
     fn give_way_if_outranked(&mut self) {

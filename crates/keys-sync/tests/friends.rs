@@ -1798,7 +1798,7 @@ async fn a_new_recovery_code_not_stored_leaves_the_friendships() {
             account: alice.account.keys(),
             new_account: Arc::clone(&keys),
             by: KeysReplacedBy::NewCode {
-                old: alice.account.recovery_secret(),
+                old: Some(alice.account.recovery_secret()),
                 new: Arc::clone(&new_code),
             },
             my_enrolment: alice.da.enrolment.clone(),
