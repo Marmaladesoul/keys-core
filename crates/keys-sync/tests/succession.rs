@@ -1462,6 +1462,30 @@ async fn a_new_code_the_old_one_didnt_sign_is_followed_on_a_yes() {
     assert!(waiting_move(c).is_none());
 }
 
+/// A removal cut short can't finish once such a change waits, so it makes
+/// way for the question and for Lost or Stolen as its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_cut_short_makes_way_for_a_new_code_the_old_one_didnt_sign() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let b = &fleet.peers[1];
+    lock(&b.faults().fail_set_entry_in).insert(fleet.doc);
+    assert!(matches!(
+        fleet.remove(1, 2).await,
+        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+    ));
+    changed_without_the_old_code(&fleet).await;
+    asked(b, true).await;
+
+    lock(&b.faults().fail_set_entry_in).clear();
+    let new_account = replaced(&fleet);
+    let moved = replaced_once_read(&fleet, 1, &[0], &new_account, false).await;
+    assert_eq!(
+        moved.new_identity(),
+        Some(new_account.public_keys().identity)
+    );
+}
+
 /// The answer that isn't a yes: Lost or Stolen run on the device asked. It
 /// outranks the change, even where that waits to be named.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

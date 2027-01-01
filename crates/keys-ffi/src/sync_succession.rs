@@ -64,10 +64,12 @@
 //!
 //! **A new recovery code** ([`SyncService::change_recovery_code`]) is the
 //! same again, with a new code the user has typed back
-//! ([`CheckedRecoveryCode`]) beside the old one: the move carries the new
-//! recovery key, to name the account with and store beside the new identity,
-//! and the backup key that starts again under the new code. Every other
-//! device that stays follows it by itself.
+//! ([`CheckedRecoveryCode`]), and the old one if they have it: the move
+//! carries the new recovery key, to name the account with and store beside
+//! the new identity, and the backup key that starts again under the new code.
+//! Every other device that stays follows it by itself if the old code signed
+//! it, and otherwise once its user types the new code there
+//! ([`SyncService::follow_new_recovery_code`]).
 //!
 //! **Following a key replacement** works as any follow, locked or not; the
 //! move names the new identity. Once the app is unlocked, the replacement
@@ -589,17 +591,20 @@ impl SyncService {
     /// The user's yes, on this device, to the new recovery code
     /// [`crate::SyncAccountStatus::new_recovery_code`] asks about: this
     /// device then follows the change, and hands over its move as any other.
-    /// `Ok` is the code accepted, not yet the move: another replacement of
-    /// the account's keys may still outrank the change. Kept until the
-    /// process ends; after that the status asks again.
+    /// `Ok` is the code accepted, not yet the move: that comes once a device
+    /// already on the new document is online (if the one that made the change
+    /// stopped before its move was named, the code is typed there too), and another replacement of the account's keys may still
+    /// outrank the change. Kept until the process ends; after that the status
+    /// asks again.
     ///
     /// # Errors
     /// [`SyncVerbError::RemovalRefused`] with
     /// [`SyncRemovalRefused::NotTheRecoveryKey`] if the code typed is that of
     /// no change that waits here and keeps this device (ask again);
     /// [`SyncVerbError::FleetUnread`] before the account's first read (ask
-    /// again); [`SyncVerbError::NoAccount`], [`SyncVerbError::NotEnrolled`]
-    /// (also while the node isn't running) or [`SyncVerbError::ShutDown`].
+    /// again); [`SyncVerbError::NodeUnavailable`],
+    /// [`SyncVerbError::NoAccount`], [`SyncVerbError::NotEnrolled`] or
+    /// [`SyncVerbError::ShutDown`].
     pub async fn follow_new_recovery_code(
         &self,
         yes: Arc<NewRecoveryCodeYes>,

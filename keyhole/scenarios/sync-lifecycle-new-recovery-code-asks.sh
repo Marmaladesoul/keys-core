@@ -7,9 +7,10 @@
 # and changes to it, keeping B and C and re-keying the vault, without typing
 # the old one. A is killed before it stores anything. B asks for the new
 # code, publishes nothing and isn't moved; the old code typed there is
-# refused, and so is one of another account's. Typed right, the new one takes
-# B along. A, started again, asks too, and carries on with the keys it kept.
-# C, started only then, asks, and follows. An edit crosses under the new code.
+# refused, and so is one of another account's. A, started again, asks too, and
+# with the new code carries on with the keys it kept. Then the new code typed
+# on B takes it along. C, started only then, asks, and follows. An edit
+# crosses under the new code.
 #
 # Then C makes such a change that nobody at A or B asked for. A answers with
 # Lost or Stolen, without a code, keeping B: B, asked and never answered,
@@ -57,30 +58,29 @@ killed a
 await_status b "publish=AwaitingFleetRead"
 echo "ok: B asks for the new code, and publishes nothing"
 
-# ── a wrong code is no yes; the new one is ──────────────────────────────────
+# ── a wrong code is no yes ──────────────────────────────────────────────────
 typed b "$A/recovery-code"
 await b "^serve: new recovery code refused \(NotTheNewCode"
 run account-removal-setup "$WORK/others" --shared-keyfile "$WORK/old.keyfile"
 typed b "$WORK/others/recovery-code"
 await b "^serve: new recovery code refused \(RemovalRefused.*NotTheRecoveryKey"
 never b "^serve: named move"
-typed b "$NEW_CODE"
-await b "^serve: new recovery code accepted$"
-await b "^serve: backup-key renewed$"
-await b "^serve: named move epoch=1 doc=$new_doc$"
-await b "^serve: took up the account keys epoch=1 from=sealed$"
-echo "ok: the new code typed on B takes it along, and no other"
+echo "ok: B takes no other code for the new one"
 
-# ── A, started again, asks too; C only once both have moved ─────────────────
+# ── A, started again, asks too; then B says yes, and C once both have moved ─
 start a
 await a "$ASKS"
 typed a "$NEW_CODE"
 await a "^serve: took up the account keys epoch=1 from=kept$"
+never b "^serve: named move"
+typed b "$NEW_CODE"
+await b "^serve: new recovery code accepted$"
+await b "^serve: took up the account keys epoch=1 from=sealed$"
 start c
 await c "$ASKS"
 typed c "$NEW_CODE"
 await c "^serve: took up the account keys epoch=1 from=sealed$"
-for who in a c; do
+for who in a b c; do
     await "$who" "^serve: backup-key renewed$"
     await "$who" "^serve: named move epoch=1 doc=$new_doc$"
 done
@@ -105,7 +105,7 @@ stop b
 stop c
 for who in a b c; do never "$who" "^serve: asks for a new recovery code"; done
 as c; on_disk "$VC" "Added on A under the new code"
-echo "ok: A and C follow on the new code too, and an edit crosses"
+echo "ok: the new code typed on each takes it along, and an edit crosses"
 
 # ── a change nobody at A or B made: A answers it with Lost or Stolen ────────
 start b

@@ -763,6 +763,9 @@ impl<B: TransportBinder> Actor<B> {
         &mut self,
         yes: RecoveryChangeYes,
     ) -> Result<(), RemoveDeviceError> {
+        if let Some(reason) = self.node_unavailable() {
+            return Err(VerbError::NodeUnavailable(reason).into());
+        }
         let me = match self.enrolled() {
             Some((_, device)) => device.device_id(),
             None => return Err(VerbError::NotEnrolled.into()),
@@ -781,17 +784,27 @@ impl<B: TransportBinder> Actor<B> {
     /// Lets go of a move waiting for the client once the document it leaves
     /// follows a replacement that outranks it instead
     /// ([`succession::outranked`]), which every device still on that document
-    /// follows. From then on the client is
-    /// handed that one; one that had already read the move let go of may
-    /// still name it, and is then on that move.
+    /// follows. From then on the client is handed that one; one that had
+    /// already read the move let go of may still name it, and is then on
+    /// that move.
+    ///
+    /// So goes a removal left unfinished once a new recovery code waits for
+    /// the user's yes there: it can't finish, and would keep the question,
+    /// and Lost or Stolen as its answer, from the user.
     fn give_way_if_outranked(&mut self) {
         let outranked = |account: &AccountSlot| {
-            let read = account.read.as_ref().map(|(read, _)| read);
-            account
-                .moving
-                .ready()
-                .zip(read)
-                .is_some_and(|(waiting, read)| succession::outranked(waiting, read))
+            let Some((read, _)) = &account.read else {
+                return false;
+            };
+            match &account.moving {
+                Moving::Ready(waiting) => succession::outranked(&waiting.moved, read),
+                Moving::Unfinished(left) => {
+                    let change = read.view.replacing.as_ref();
+                    left.moved.moved.replacement.is_none()
+                        && change.is_some_and(|change| change.needs_yes())
+                }
+                _ => false,
+            }
         };
         let Some(account) = self.account.as_mut().filter(|a| outranked(a)) else {
             return;

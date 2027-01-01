@@ -1836,7 +1836,11 @@ impl<B: TransportBinder> Actor<B> {
             } => self.end_friendship(person, &account, reply),
             Input::Move { request, reply } => self.run_move(*request, reply),
             Input::FollowNewRecoveryCode { yes, reply } => {
-                let _ = reply.send(self.follow_new_recovery_code(yes));
+                let answer = self.follow_new_recovery_code(yes);
+                // On the board before the answer, as the naming above is.
+                self.board
+                    .set_account(self.account_version, || self.account_status());
+                let _ = reply.send(answer);
             }
             Input::IndexVault { request, reply } => self.index_vault(*request, reply),
             Input::IndexTicket {
@@ -1948,6 +1952,8 @@ impl<B: TransportBinder> Actor<B> {
                 {
                     *slot = device;
                     self.mark_all_dirty();
+                    // What the account asks this device is read by its keys.
+                    self.account_version += 1;
                 }
                 answer_all(done);
             }
@@ -3451,6 +3457,12 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// What of the account's read, beside its roster, a vault's publishing
+    /// turns on: how the vaults stand in it, and whether it moves on.
+    fn standing_to_publish(&self) -> (BTreeSet<(FleetVaultId, DocId)>, bool) {
+        (self.standing_entries(), self.moving_on().is_some())
+    }
+
     fn fleet_read(
         &mut self,
         generation: u64,
@@ -3465,7 +3477,7 @@ impl<B: TransportBinder> Actor<B> {
         }
         let now_ms = self.now_ms();
         let tunables = self.config.tunables.clone();
-        let standing_before = self.standing_entries();
+        let standing_before = self.standing_to_publish();
         // A vault held because the last read missed entries is freed, or
         // moved on, only by what a later read says of it.
         let missed_before = self.complete_read().is_none();
@@ -3558,7 +3570,7 @@ impl<B: TransportBinder> Actor<B> {
         if self.roster.as_deref() != Some(&*roster) {
             self.roster = Some(roster);
             self.mark_all_dirty();
-        } else if first_read || missed_before || self.standing_entries() != standing_before {
+        } else if first_read || missed_before || self.standing_to_publish() != standing_before {
             self.mark_all_dirty();
         }
         self.follow_if_moved();

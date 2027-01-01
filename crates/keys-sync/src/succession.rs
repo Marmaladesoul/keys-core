@@ -31,11 +31,12 @@
 //! the read's, which the old identity key can make clash. The move it
 //! returns carries the new identity.
 //!
-//! **A new recovery code** is the same run, with the old code's signature and
-//! the new one's ([`KeysReplacedBy::NewCode`]): the new keys are under the
-//! new recovery key, and the move carries it and the backup key that starts
-//! again under it. The other devices follow it as they follow any
-//! replacement the recovery key signed.
+//! **A new recovery code** is the same run, signed by the new code too
+//! ([`KeysReplacedBy::NewCode`]): the new keys are under the new recovery
+//! key, and the move carries it and the backup key that starts again under
+//! it. If the old code signed it, the other devices follow it as they follow
+//! any replacement the recovery key signed; otherwise each asks its user
+//! first (see "Following").
 //!
 //! # Following
 //!
