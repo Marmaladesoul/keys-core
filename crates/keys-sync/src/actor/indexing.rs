@@ -598,7 +598,7 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// What this device has of `vault`'s copies, for its holding: its own
-    /// copy, and what it has merged from each current device in this run
+    /// copy, and what its vault file holds of each current device's
     /// (nothing claimed while a merge waits for the engine's save).
     pub(super) fn heads(&self, vault: &VaultId) -> Heads {
         let status = self.vault_status(vault);
