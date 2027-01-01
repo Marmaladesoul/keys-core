@@ -29,13 +29,6 @@ impl<B: TransportBinder> Actor<B> {
     /// Writes the holdings due by `now`, and notes when the others are.
     pub(super) fn reconcile_claims(&mut self, now: Instant) {
         let after = self.config.tunables.claim_after;
-        // A write that failed, or landed once the read under way had begun,
-        // brings no read by itself.
-        if let Some(account) = self.account.as_mut()
-            && account.own_writes == OwnWrites::Unread
-        {
-            account.read_retry_at.get_or_insert(now + after);
-        }
         let (Ok(transport), Some(owed)) = (self.fleet_writer(), self.claims_owed()) else {
             return;
         };
@@ -59,6 +52,18 @@ impl<B: TransportBinder> Actor<B> {
                 slot.claimed_at = Some(now);
                 self.write_claim(Arc::clone(&transport), &vault, &owed);
             }
+        }
+    }
+
+    /// Has the account read again a while after any write of this device's,
+    /// unless it is before then: one that failed, or landed once the read
+    /// under way had begun, brings no read by itself.
+    pub(super) fn reread_own_writes(&mut self, now: Instant) {
+        let after = self.config.tunables.claim_after;
+        if let Some(account) = self.account.as_mut()
+            && account.own_writes == OwnWrites::Unread
+        {
+            account.read_retry_at.get_or_insert(now + after);
         }
     }
 

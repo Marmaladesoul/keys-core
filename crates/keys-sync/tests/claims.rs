@@ -35,6 +35,8 @@ impl Rig {
         let tuned = Tunables {
             claim_after: AFTER,
             claim_interval,
+            // Enough merges for every copy here.
+            derive_burst: 20,
             // Nothing here may come about only because of it.
             safety_tick: Duration::from_secs(600),
             ..tunables()

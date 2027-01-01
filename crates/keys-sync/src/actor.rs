@@ -3191,6 +3191,8 @@ impl<B: TransportBinder> Actor<B> {
             self.reconcile_vault(&vault, now);
         }
         self.reconcile_claims(now);
+        // Last, so that it sees what this pass has written.
+        self.reread_own_writes(now);
     }
 
     fn reconcile_vault(&mut self, vault: &VaultId, now: Instant) {
