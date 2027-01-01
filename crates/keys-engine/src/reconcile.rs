@@ -42,10 +42,11 @@ use crate::engine::Engine;
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, ConflictPayload};
 use crate::ingest::{
-    drop_archived_copy_of_live, keep_in_history, lacks_uncompared_of, parts_put_back,
-    rebind_attachments, restore_parts, settle_uncompared, with_history_of,
+    drop_archived_copy_of_live, keep_in_history, parts_put_back, rebind_attachments, restore_parts,
+    with_history_of,
 };
 use crate::kdf_cost::{self, KdfCeiling, KdfCost, KdfPolicy};
+use crate::quiet::Quiet;
 use crate::util::tree::{contains_entry, find_entry};
 
 /// The owner id the vault's own file has in the mirror's tables.
@@ -402,8 +403,7 @@ fn same_parked_value(a: &keepass_core::model::Entry, b: &keepass_core::model::En
 /// again, sealed afresh, though the owner still has the same one, or has it
 /// with a later date from a peer that made the same edit ([`same_parked_value`]).
 /// So the rows the choice answers are read again too. The merge still goes by
-/// the date shown: it takes what it doesn't ask about, such as the expiry, from
-/// the side edited last.
+/// the date shown: it takes what it doesn't ask about from the side edited last.
 pub(crate) fn conflict_as_shown(
     engine: &Engine,
     shown: &PendingConflictContext,
@@ -447,7 +447,8 @@ pub(crate) fn conflict_as_shown(
 
 /// Whether two vaults both have the entry `uuid`, and it is the same in each:
 /// equal by `same`, its history included, but for when it
-/// was last opened and how often, which another app can change by showing it.
+/// was last opened and how often, which another app can change by showing it, and
+/// the quiet values, which no choice is about.
 /// Attachments are compared by their bytes, as a change elsewhere in the vault
 /// can renumber them.
 fn same_shown_entry(
@@ -464,6 +465,7 @@ fn same_shown_entry(
         let mut entry = entry.clone();
         entry.times.last_access_time = None;
         entry.times.usage_count = 0;
+        Quiet::default().apply_to(&mut entry)?;
         rebind_attachments(&mut entry, &vault.binaries, &mut pool)?;
         for version in &mut entry.history {
             rebind_attachments(version, &vault.binaries, &mut pool)?;
@@ -598,12 +600,11 @@ fn dissolve_decision(
 /// `merged`, the clean merge of `theirs`, a version held, into `local`, but
 /// for two things the merge can't tell. A value someone put back stays put
 /// back ([`parts_put_back`]), and is recorded as the choice it is, so that
-/// other devices take it as they take a conflict resolved here. And what the
-/// merge doesn't compare, an expiry say, comes from the version that changed
-/// it ([`settle_uncompared`]). Where either leaves out something of the held
-/// version's, that version goes in the entry's history: it may be the only
-/// copy, and nobody chose over it. The versions before it always do: a merge
-/// of two that now read the same takes none of them.
+/// other devices take it as they take a conflict resolved here. The held
+/// version then goes in the entry's history: it may be the only copy, and
+/// nobody chose over it. The versions before it always do: a merge of two that
+/// now read the same takes none of them. And the quiet values ([`Quiet`]) were
+/// merged when it was held, so `local`'s stand.
 fn land_held(
     local: &keepass_core::model::Vault,
     theirs: &keepass_core::model::Vault,
@@ -627,19 +628,15 @@ fn land_held(
     // now in it.
     let modified = |e: &keepass_core::model::Entry| e.times.last_modification_time;
     landed.times.last_modification_time = modified(ours).max(modified(held));
-    settle_uncompared(
-        &mut landed,
-        (ours, &local.binaries),
-        (held, &theirs.binaries),
-    )?;
+    Quiet::of(ours).apply_to(&mut landed)?;
     if !put_back.is_empty() {
         restore_parts(&mut landed, ours, &put_back);
         drop_archived_copy_of_live(&mut landed, &merged.binaries)?;
     }
-    let keep = if !put_back.is_empty() || lacks_uncompared_of(&landed, held) {
-        keep_in_history
-    } else {
+    let keep = if put_back.is_empty() {
         with_history_of
+    } else {
+        keep_in_history
     };
     landed = keep(&landed, &mut merged.binaries, held, &theirs.binaries)?;
     if let Some(chosen_at) = landed.times.last_modification_time {
@@ -940,7 +937,7 @@ fn theirs_vault(
 /// `replacement` (in place, preserving its group). A no-op if no entry with
 /// that id exists in the tree. Used to splice a reconstructed peer entry into
 /// the synthetic "theirs" vault.
-fn swap_entry_in_tree(
+pub(crate) fn swap_entry_in_tree(
     group: &mut keepass_core::model::Group,
     replacement: keepass_core::model::Entry,
 ) {
@@ -1378,8 +1375,8 @@ pub(crate) struct DiskReconcile {
 /// delete the mirror is told instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileShortfall {
-    /// Entries the file has, without everything the mirror holds of them: an
-    /// old version, the expiry, the built-in icon or the custom data.
+    /// Entries the file has, without every old version the mirror holds of
+    /// them.
     pub held_in_part: Vec<uuid::Uuid>,
 }
 
@@ -1472,7 +1469,7 @@ fn ingest_kdbx_as_owner(
             leave_out(&mut local_vault.root, &outcome.conflicted);
             leave_out(&mut remote_vault.root, &outcome.conflicted);
             shortfall.held_in_part = crate::ingest::held_in_part(&local_vault, &remote_vault);
-            let lacks_more = file_lacks_content(&mut local_vault, &remote_vault)?;
+            let lacks_more = copies_differ(&local_vault, &remote_vault)?;
             if clean && lacks_more {
                 result = ParkConflictsResult::Applied {
                     applied: MergeStats::default(),
@@ -1510,7 +1507,7 @@ fn ingest_kdbx_as_owner(
     // conflict's held local value — which the park model deliberately projects
     // over the file until resolved). Computed only on the Applied arm, so the
     // common NoChange path never pays for a projection.
-    let mut local_vault = engine.project_to_vault()?;
+    let local_vault = engine.project_to_vault()?;
     let (needs_write_back, shortfall) = if owner == Owner::File {
         let mut held_in_part = crate::ingest::held_in_part(&local_vault, &remote_vault);
         // Named as held already.
@@ -1521,13 +1518,14 @@ fn ingest_kdbx_as_owner(
             .iter()
             .any(|id| outcome.landed_from_held.contains(id));
         (
-            file_lacks_content(&mut local_vault, &remote_vault)? || only_copy,
+            copies_differ(&local_vault, &remote_vault)? || only_copy,
             FileShortfall { held_in_part },
         )
     } else {
-        let differs = crate::facets::vault_digest(&remote_vault)?
-            != crate::facets::vault_digest(&local_vault)?;
-        (differs, FileShortfall::default())
+        (
+            copies_differ(&local_vault, &remote_vault)?,
+            FileShortfall::default(),
+        )
     };
 
     engine.emit(ChangeEvent::ExternalChangeMerged {
@@ -1552,34 +1550,12 @@ fn parked_summary(conflicted: &[uuid::Uuid]) -> ParkedConflictsSummary {
     }
 }
 
-/// Does `file` lack content `mirror` has, by the convergence digest? A
-/// built-in icon alone doesn't count, and `mirror`'s are overwritten to
-/// compare: the merge has no order between two of them, so two devices that
-/// chose differently would write one file in turn for ever.
-fn file_lacks_content(
-    mirror: &mut keepass_core::model::Vault,
-    file: &keepass_core::model::Vault,
+/// Do two copies of the vault hold different content, by the convergence digest?
+fn copies_differ(
+    a: &keepass_core::model::Vault,
+    b: &keepass_core::model::Vault,
 ) -> Result<bool, EngineError> {
-    let icons = crate::util::tree::collect_entries(&file.root)
-        .into_iter()
-        .map(|e| (e.id.0, e.icon_id))
-        .collect();
-    take_builtin_icons(&mut mirror.root, &icons);
-    Ok(crate::facets::vault_digest(file)? != crate::facets::vault_digest(mirror)?)
-}
-
-fn take_builtin_icons(
-    group: &mut keepass_core::model::Group,
-    icons: &std::collections::HashMap<uuid::Uuid, u32>,
-) {
-    for entry in &mut group.entries {
-        if let Some(icon) = icons.get(&entry.id.0) {
-            entry.icon_id = *icon;
-        }
-    }
-    for child in &mut group.groups {
-        take_builtin_icons(child, icons);
-    }
+    Ok(crate::facets::vault_digest(a)? != crate::facets::vault_digest(b)?)
 }
 
 /// Take `entries` out of `group` and every group under it.

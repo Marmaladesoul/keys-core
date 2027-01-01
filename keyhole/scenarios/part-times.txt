@@ -131,6 +131,7 @@ peer-reused-root-uuid.sh 3
 per-field-resolve.sh 2
 purge-destroys-local-data.sh 0
 putback-older-file-keeps-local.sh 5
+quiet-values-travel.sh 40
 rebuild-keeps-old-mirror.sh 2
 reconcile-lww-peer-fold.sh 5
 reconcile-refuses-different-vault.sh 8

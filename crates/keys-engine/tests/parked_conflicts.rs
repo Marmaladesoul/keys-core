@@ -2744,10 +2744,9 @@ fn a_debt_that_cannot_be_stored_leaves_the_file_to_be_merged_again() {
     );
 }
 
-/// What the digest doesn't see, or the merge can't order, is named rather
-/// than written: here the expiry, then the built-in icon.
+/// A file that lacks only an expiry, or only a built-in icon, is written again.
 #[test]
-fn an_expiry_or_a_built_in_icon_the_file_lacks_is_named_not_written() {
+fn an_expiry_or_a_built_in_icon_the_file_lacks_is_written() {
     let edits = [
         keys_engine::EntryUpdate {
             expires_at: Some(Some(4_000_000_000_000)),
@@ -2770,11 +2769,17 @@ fn an_expiry_or_a_built_in_icon_the_file_lacks_is_named_not_written() {
 
         let result = reconcile(&mut f);
         assert!(
-            matches!(result, ParkConflictsResult::NoChange),
+            matches!(
+                result,
+                ParkConflictsResult::Applied {
+                    needs_write_back: true,
+                    ..
+                }
+            ),
             "got {result:?}"
         );
-        assert_eq!(f.engine.file_shortfall().held_in_part, vec![seed]);
-        assert!(!f.engine.persistence_state().expect("state").is_dirty());
+        save(&mut f);
+        assert!(matches!(reconcile(&mut f), ParkConflictsResult::NoChange));
     }
 }
 

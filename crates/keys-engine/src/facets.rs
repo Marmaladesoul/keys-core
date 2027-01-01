@@ -22,13 +22,14 @@ use keepass_core::model::{
     UnknownElement,
 };
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{EngineError, ProjectionError};
+use crate::quiet::Quiet;
 use crate::util::codec::{b64_decode, b64_encode};
 use crate::util::sql::{clamp_ms_to_kdbx_range, expiry_ms};
 
@@ -73,7 +74,7 @@ fn time_to_ms(t: Option<chrono::DateTime<chrono::Utc>>) -> Option<i64> {
 /// The inverse of [`time_to_ms`], clamped into the range a KDBX file can
 /// hold ([`clamp_ms_to_kdbx_range`]) like every other projected time, so a
 /// bundle can never make a save fail.
-fn ms_to_time(ms: Option<i64>) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn ms_to_time(ms: Option<i64>) -> Option<chrono::DateTime<chrono::Utc>> {
     ms.map(clamp_ms_to_kdbx_range)
         .and_then(chrono::DateTime::from_timestamp_millis)
 }
@@ -171,12 +172,24 @@ pub(crate) fn whole_seconds(ms: i64) -> i64 {
     ms - ms.rem_euclid(1000)
 }
 
-fn json_key<C: Serialize>(content: &C) -> Result<String, EngineError> {
-    serde_json::to_string(content)
-        .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))
+fn json_err(e: serde_json::Error) -> EngineError {
+    EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
-/// The content-facet rule shared by entries and groups. `KeePass` and
+pub(crate) fn json_key<C: Serialize>(content: &C) -> Result<String, EngineError> {
+    serde_json::to_string(content).map_err(json_err)
+}
+
+/// The fields of `record`, a struct, by name.
+fn json_fields<C: Serialize>(
+    record: &C,
+) -> Result<serde_json::Map<String, serde_json::Value>, EngineError> {
+    serde_json::to_value(record)
+        .and_then(serde_json::from_value)
+        .map_err(json_err)
+}
+
+/// The rule for a group's content facets. `KeePass` and
 /// `KeePassXC` move `LastModificationTime` on every content edit, so the
 /// later whole-second time wins. At the same second, content that is all
 /// default never beats content that isn't: that is a replica that never
@@ -282,15 +295,14 @@ impl EntryFacets {
         *self == Self::default()
     }
 
-    /// The facets other clients edit with a new modification time: what the
-    /// sync rule decides on.
+    /// The facets a merge decides one by one, as [`crate::quiet`] says. Not the
+    /// date of an expiry switched off: that goes with the expiry.
     fn content(&self) -> EntryContent<'_> {
         EntryContent {
             foreground_color: &self.foreground_color,
             background_color: &self.background_color,
             override_url: &self.override_url,
             quality_check: self.quality_check,
-            disabled_expiry_ms: self.disabled_expiry_ms,
             auto_type: &self.auto_type,
             unknown_xml: &self.unknown_xml,
         }
@@ -310,36 +322,42 @@ impl EntryFacets {
         }
     }
 
-    /// The bundle two replicas of one entry converge on. `local` is the
-    /// mirror's bundle now; the times are each side's modification time
-    /// before the sync touched either.
-    ///
-    /// Content facets follow [`content_winner`]. The usage count is a counter
-    /// other clients bump without a modification time, so the larger one
-    /// stands. The tag order moves only with a strictly later version: a
-    /// replica that never captured it still lists the tags, in its own order.
-    pub(crate) fn settle(
-        local: &Self,
-        peer: &Self,
-        local_mod_ms: i64,
-        peer_mod_ms: i64,
-    ) -> Result<Self, EngineError> {
-        let winner = content_winner(
-            &local.content(),
-            &peer.content(),
-            &Self::default().content(),
-            local_mod_ms,
-            peer_mod_ms,
-        )?;
-        let mut out = match winner {
-            Winner::Local => local.clone(),
-            Winner::Peer => peer.clone(),
-        };
-        if whole_seconds(peer_mod_ms) <= whole_seconds(local_mod_ms) {
-            out.tag_order.clone_from(&local.tag_order);
+    /// The content facets that aren't the default, by name, as text.
+    pub(crate) fn content_set(&self) -> Result<BTreeMap<String, String>, EngineError> {
+        let unset = json_fields(&Self::default().content())?;
+        Ok(json_fields(&self.content())?
+            .into_iter()
+            .filter(|(name, value)| unset.get(name) != Some(value))
+            .map(|(name, value)| (name, value.to_string()))
+            .collect())
+    }
+
+    /// Take the content facet `name` from `other`. A name this build doesn't
+    /// know, a newer one's record, changes nothing.
+    pub(crate) fn take_content(&mut self, name: &str, other: &Self) -> Result<(), EngineError> {
+        if let Some(value) = json_fields(&other.content())?.remove(name) {
+            let mut fields = json_fields(self)?;
+            fields.insert(name.to_owned(), value);
+            *self = serde_json::from_value(fields.into()).map_err(json_err)?;
         }
-        out.usage_count = local.usage_count.max(peer.usage_count);
-        Ok(out)
+        Ok(())
+    }
+
+    pub(crate) fn take_disabled_expiry(&mut self, other: &Self) {
+        self.disabled_expiry_ms = other.disabled_expiry_ms;
+    }
+
+    /// These facets, once merged with `peer`'s, in what isn't content. The
+    /// usage count is a counter other clients bump without a modification
+    /// time, so the larger one stands. The tag order moves only with a later
+    /// version: a replica that never captured it still lists the tags, in its
+    /// own order.
+    pub(crate) fn with_use_and_order_of(mut self, peer: &Self, peer_is_later: bool) -> Self {
+        self.usage_count = self.usage_count.max(peer.usage_count);
+        if peer_is_later {
+            self.tag_order.clone_from(&peer.tag_order);
+        }
+        self
     }
 
     /// These facets with `live`'s usage count: a restored version brings back
@@ -356,7 +374,6 @@ struct EntryContent<'a> {
     background_color: &'a str,
     override_url: &'a str,
     quality_check: bool,
-    disabled_expiry_ms: Option<i64>,
     auto_type: &'a AutoTypeIo,
     unknown_xml: &'a [UnknownXmlIo],
 }
@@ -723,15 +740,14 @@ const DIGEST_DOMAIN: &[u8] = b"keys-engine vault digest v1";
 
 /// The engine's convergence digest: keepass-merge's
 /// [`keepass_merge::vault_content_digest`] (fields, locations, icons, the
-/// group tree, recycle-bin state), plus every group's and entry's content
-/// facets, the ones the engine converges through this bundle, and every
-/// group's expiry, which it converges with them. keepass-merge
-/// leaves facets out because its own merge doesn't converge them; the
-/// engine does, so replicas that differ in one have not converged.
+/// group tree, recycle-bin state), plus what its merge leaves out and the
+/// engine's converges: every entry's quiet values and their records
+/// ([`Quiet`]), and every group's content facets and expiry. Replicas that
+/// differ in one have not converged.
 ///
 /// Usage and view state, and the tag order, stay out: they converge
-/// differently or not at all by design (see [`EntryFacets::settle`],
-/// [`GroupFacets::settle`]). Unknown XML counts byte for byte: two writers
+/// differently or not at all by design (see
+/// [`EntryFacets::with_use_and_order_of`], [`GroupFacets::settle`]). Unknown XML counts byte for byte: two writers
 /// can spell one element differently, but the settle converges the bytes
 /// themselves. Deterministic per build, never persisted.
 pub(crate) fn vault_digest(vault: &keepass_core::model::Vault) -> Result<[u8; 32], EngineError> {
@@ -764,7 +780,7 @@ pub(crate) fn vault_digest(vault: &keepass_core::model::Vault) -> Result<[u8; 32
         );
     }
     for e in all_entries {
-        part(e.id.0, &json_key(&EntryFacets::from_entry(e).content())?);
+        part(e.id.0, &Quiet::of(e).digest_part()?);
     }
     Ok(hasher.finalize().into())
 }
@@ -904,20 +920,28 @@ mod tests {
         assert_ne!(digest(&base), digest(&sequenced));
     }
 
-    /// So does a group's expiry, at the whole seconds a file holds. An
-    /// entry's doesn't: a merge leaves it out.
+    /// So does an expiry, a group's or an entry's, at the whole seconds a file
+    /// holds.
     #[test]
-    fn a_groups_expiry_moves_the_digest() {
+    fn an_expiry_moves_the_digest() {
         let base = one_entry_vault();
-        let expiring = |ms| {
-            let mut v = base.clone();
-            v.root.groups[0].times.expires = true;
-            v.root.groups[0].times.expiry_time = chrono::DateTime::from_timestamp_millis(ms);
-            digest(&v)
-        };
-        assert_ne!(digest(&base), expiring(T1));
-        assert_ne!(expiring(T1), expiring(T2));
-        assert_eq!(expiring(T1), expiring(T1 + 999));
+        for on_entry in [false, true] {
+            let expiring = |ms| {
+                let mut v = base.clone();
+                let group = &mut v.root.groups[0];
+                let times = if on_entry {
+                    &mut group.entries[0].times
+                } else {
+                    &mut group.times
+                };
+                times.expires = true;
+                times.expiry_time = chrono::DateTime::from_timestamp_millis(ms);
+                digest(&v)
+            };
+            assert_ne!(digest(&base), expiring(T1));
+            assert_ne!(expiring(T1), expiring(T2));
+            assert_eq!(expiring(T1), expiring(T1 + 999));
+        }
     }
 
     /// Usage and view state, and the tag order, converge differently or not
@@ -935,86 +959,57 @@ mod tests {
         assert_eq!(digest(&base), digest(&other));
     }
 
+    /// Nor does what another app writes with nothing changed: the date of an
+    /// expiry switched off, and its time stamps on custom data. The merge
+    /// doesn't settle those, so a digest that saw them would have two devices
+    /// rewrite a file in turn.
+    #[test]
+    fn what_another_app_writes_unasked_leaves_the_digest_alone() {
+        use keepass_core::model::CustomDataItem;
+        let written = |ms| {
+            let mut v = one_entry_vault();
+            let entry = &mut v.root.groups[0].entries[0];
+            let at = chrono::DateTime::from_timestamp_millis(ms);
+            entry.times.expiry_time = at;
+            entry.custom_data = vec![
+                CustomDataItem::new("App".into(), "on".into(), at),
+                CustomDataItem::new("_LAST_MODIFIED".into(), format!("{at:?}"), None),
+            ];
+            digest(&v)
+        };
+        assert_eq!(written(T1), written(T2));
+    }
+
     const T1: i64 = 1_700_000_000_000;
     const T2: i64 = T1 + 5_000;
 
-    fn coloured(colour: &str) -> EntryFacets {
-        EntryFacets {
-            foreground_color: colour.to_string(),
-            ..EntryFacets::default()
-        }
-    }
-
-    #[test]
-    fn the_later_entry_version_carries_its_content() {
-        let (local, peer) = (coloured("#111111"), coloured("#222222"));
-        let out = EntryFacets::settle(&local, &peer, T1, T2).expect("settle");
-        assert_eq!(out, peer);
-        let out = EntryFacets::settle(&local, &peer, T2, T1).expect("settle");
-        assert_eq!(out, local);
-    }
-
-    /// At the same second, a bundle with default content is a replica that
-    /// never captured the facets: it loses, whichever side it is on, even
-    /// where its serialised form would sort higher (`null` above a number).
-    #[test]
-    fn default_content_never_wins_a_tie() {
-        let captured = EntryFacets {
-            disabled_expiry_ms: Some(T1),
-            quality_check: false,
-            ..EntryFacets::default()
-        };
-        let blank = EntryFacets::default();
-        let out = EntryFacets::settle(&captured, &blank, T1, T1).expect("settle");
-        assert_eq!(out, captured);
-        let out = EntryFacets::settle(&blank, &captured, T1, T1).expect("settle");
-        assert_eq!(out, captured);
-    }
-
-    /// Two different captured bundles at the same second: both replicas
-    /// pick the same one.
-    #[test]
-    fn a_tie_between_captured_bundles_is_the_same_on_both_sides() {
-        let (a, b) = (coloured("#111111"), coloured("#222222"));
-        let from_a = EntryFacets::settle(&a, &b, T1, T1).expect("settle");
-        let from_b = EntryFacets::settle(&b, &a, T1, T1).expect("settle");
-        assert_eq!(from_a, from_b);
-    }
-
     /// The usage count changes without a modification time: the larger
-    /// stands, never the larger string ("9" > "10").
+    /// stands, whichever side has it.
     #[test]
     fn the_usage_count_converges_on_the_larger() {
-        let local = EntryFacets {
-            usage_count: 10,
+        let used = |usage_count| EntryFacets {
+            usage_count,
             ..EntryFacets::default()
         };
-        let peer = EntryFacets {
-            usage_count: 9,
-            ..EntryFacets::default()
-        };
-        for (l, p) in [(&local, &peer), (&peer, &local)] {
-            let out = EntryFacets::settle(l, p, T1, T1).expect("settle");
+        for (ours, theirs) in [(10, 9), (9, 10)] {
+            let out = used(ours).with_use_and_order_of(&used(theirs), false);
             assert_eq!(out.usage_count, 10);
         }
     }
 
     /// A replica that never captured the tag order still lists the tags, so
-    /// only a strictly later version moves the order.
+    /// only a later version moves the order.
     #[test]
     fn the_tag_order_moves_only_with_a_later_version() {
-        let local = EntryFacets {
-            tag_order: vec!["b".into(), "a".into()],
+        let ordered = |tags: [&str; 2]| EntryFacets {
+            tag_order: tags.map(str::to_owned).to_vec(),
             ..EntryFacets::default()
         };
-        let peer = EntryFacets {
-            tag_order: vec!["a".into(), "b".into()],
-            ..EntryFacets::default()
-        };
-        let out = EntryFacets::settle(&local, &peer, T1, T1).expect("settle");
-        assert_eq!(out.tag_order, local.tag_order);
-        let out = EntryFacets::settle(&local, &peer, T1, T2).expect("settle");
-        assert_eq!(out.tag_order, peer.tag_order);
+        let (ours, theirs) = (ordered(["b", "a"]), ordered(["a", "b"]));
+        for (peer_is_later, want) in [(false, &ours), (true, &theirs)] {
+            let out = ours.clone().with_use_and_order_of(&theirs, peer_is_later);
+            assert_eq!(out.tag_order, want.tag_order);
+        }
     }
 
     /// Group view state stays each replica's own and the previous parent

@@ -264,6 +264,7 @@ fn wipe(version: &mut Entry) {
 
 #[cfg(test)]
 mod tests {
+    use crate::quiet::CHANGED_AT_KEY;
     use keepass_core::error::SaveTooLarge;
     use keepass_core::model::{
         Attachment, AutoTypeAssociation, CustomDataItem, CustomField, UnknownElement, Vault,
@@ -400,6 +401,11 @@ mod tests {
             "[]".into(),
             None,
         ));
+        entry.custom_data.push(CustomDataItem::new(
+            CHANGED_AT_KEY.into(),
+            r#"{"expiry":1}"#.into(),
+            None,
+        ));
         insert(&conn, &entry, root, &SOURCE_KEY, &binaries);
         (conn, id)
     }
@@ -493,17 +499,16 @@ mod tests {
 
         let after = projected(&target, &TARGET_KEY);
         assert_eq!(after.root.entries[0].id.0, new_id);
-        // All that may differ: where it was in the source, and the list of
-        // versions deleted from its history there.
+        // All that may differ: where it was in the source, and the lists of
+        // versions deleted from its history there and of when values changed.
         let mut expected = all_held(&before);
         for (version, ..) in &mut expected {
             version.previous_parent_group = None;
         }
         expected[0].0.times.location_changed = DateTime::from_timestamp_millis(NOW_MS);
-        expected[0]
-            .0
-            .custom_data
-            .retain(|item| item.key != TOMBSTONE_CUSTOM_DATA_KEY);
+        expected[0].0.custom_data.retain(|item| {
+            ![TOMBSTONE_CUSTOM_DATA_KEY, CHANGED_AT_KEY].contains(&item.key.as_str())
+        });
         assert_eq!(expected.len(), 3, "the entry and two old versions");
         assert_eq!(all_held(&after), expected);
 
@@ -580,9 +585,9 @@ mod tests {
         let now = DateTime::from_timestamp_millis(NOW_MS);
         let entry = &mut expected.0;
         entry.previous_parent_group = None;
-        entry
-            .custom_data
-            .retain(|item| item.key != TOMBSTONE_CUSTOM_DATA_KEY);
+        entry.custom_data.retain(|item| {
+            ![TOMBSTONE_CUSTOM_DATA_KEY, CHANGED_AT_KEY].contains(&item.key.as_str())
+        });
         entry.times.creation_time = now;
         entry.times.last_modification_time = now;
         entry.times.last_access_time = now;
