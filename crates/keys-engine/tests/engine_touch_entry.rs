@@ -71,6 +71,7 @@ fn engine_with_one_entry() -> (Engine, Uuid, tempfile::TempDir) {
                 notes: String::new(),
                 password: SecretString::from("pw"),
                 icon: IconRef::Builtin(0),
+                expires_at: None,
                 custom_fields: Vec::new(),
                 tags: Vec::new(),
             },

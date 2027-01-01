@@ -87,7 +87,14 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
         "--then-close and --unlock-again-at are for `lock`"
     );
     for title in args.edits {
-        create_entry_in(&session.engine, title, String::new(), String::new(), None)?;
+        create_entry_in(
+            &session.engine,
+            title,
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )?;
     }
     if let Some(to) = args.move_file_to {
         std::fs::rename(&args.vault, to).context("move the vault file away")?;
@@ -260,7 +267,16 @@ fn edit_until_closed(engine: &Engine, count: usize) -> Vec<String> {
     let mut accepted = Vec::new();
     for n in 1..=count {
         let title = format!("During {n}");
-        if create_entry_in(engine, title.clone(), String::new(), String::new(), None).is_err() {
+        if create_entry_in(
+            engine,
+            title.clone(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .is_err()
+        {
             break;
         }
         accepted.push(title);
@@ -335,6 +351,7 @@ fn unlock_and_edit(vault: &Path, password: &str, keyfile: Option<Vec<u8>>) -> Re
         AGAIN_TITLE.to_owned(),
         String::new(),
         String::new(),
+        None,
         None,
     )?;
     Ok(session)

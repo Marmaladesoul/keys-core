@@ -88,6 +88,7 @@ fn create_loaded_entry(engine: &mut Engine, group: Uuid, icon: IconRef) -> Uuid 
         notes: "demo notes".into(),
         password: SecretString::from("hunter2"),
         icon,
+        expires_at: None,
         custom_fields: vec![
             NewCustomField {
                 name: "Token".into(),
@@ -351,6 +352,7 @@ fn import_preserves_expires_at() {
         notes: String::new(),
         password: SecretString::from("pw"),
         icon: IconRef::Builtin(0),
+        expires_at: None,
         custom_fields: Vec::new(),
         tags: Vec::new(),
     };

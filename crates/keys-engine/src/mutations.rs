@@ -851,7 +851,7 @@ fn write_new_entry_fields(
             now,
             now,
             Option::<i64>::None,
-            Option::<i64>::None,
+            fields.expires_at.map(clamp_ms_to_kdbx_range),
             i64::from(bucket),
             entropy,
             fp_param,
@@ -4399,6 +4399,7 @@ mod tests {
             notes: String::new(),
             password: SecretString::from("pw".to_owned()),
             icon: IconRef::Builtin(0),
+            expires_at: None,
             custom_fields: Vec::new(),
             tags: Vec::new(),
         }

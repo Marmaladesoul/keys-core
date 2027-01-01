@@ -87,6 +87,7 @@ Superset of `EntrySummary` plus:
 |---|---|---|
 | `expires_at` | `Option<i64>` ms | `None` = no expiry |
 | `is_recycled` | `bool` | |
+| `builtin_icon` | `u32` | the built-in icon's number, also when a custom icon covers it |
 | `custom_fields` | `Vec<CustomFieldRef>` | name + `is_protected` only; reveal for values |
 | `tags` | `Vec<String>` | joined through `entry_tag` |
 | `attachments` | `Vec<AttachmentRef>` | name + size; bytes via `attachment_bytes` |

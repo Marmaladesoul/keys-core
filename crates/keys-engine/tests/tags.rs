@@ -100,6 +100,7 @@ fn new_entry(title: &str, tags: Vec<String>) -> NewEntryFields {
         notes: String::new(),
         password: SecretString::from("p"),
         icon: IconRef::Builtin(0),
+        expires_at: None,
         custom_fields: Vec::new(),
         tags,
     }

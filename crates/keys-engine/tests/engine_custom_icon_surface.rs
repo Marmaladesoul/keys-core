@@ -95,6 +95,7 @@ fn new_entry_with_icon(title: &str, icon: IconRef) -> NewEntryFields {
         notes: String::new(),
         password: SecretString::from("pw"),
         icon,
+        expires_at: None,
         custom_fields: Vec::new(),
         tags: Vec::new(),
     }

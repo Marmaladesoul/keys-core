@@ -141,6 +141,7 @@ fn new_entry_with_custom_fields(title: &str, count: usize) -> NewEntryFields {
         notes: String::new(),
         password: SecretString::from("pw"),
         icon: IconRef::Builtin(0),
+        expires_at: None,
         custom_fields: (0..count)
             .map(|i| plain(&format!("field-{i}"), &format!("value-{i}")))
             .collect(),

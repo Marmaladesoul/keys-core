@@ -56,13 +56,14 @@ use clap::{Parser, Subcommand};
 use keys_ffi::{
     AttachmentChoiceFfi, AttachmentChoiceKindFfi, AttachmentEdits, ConflictPayloadFfi,
     ConflictSideFfi, CreatedEntry, DeleteEditChoiceEntryFfi, DeleteEditChoiceFfi, Engine,
-    EngineEntryUpdate, EntryAttachmentChoiceFfi, EntryFieldChoiceFfi, EntryIconChoiceFfi,
-    EntrySave, FieldChoiceFfi, IconRef, KdfCeilingProfile, KdfSettings, KeyToKeep, LostConflicts,
-    NewAttachment, NewCustomField, NewEntryFields, Page, ParkConflictsResultFfi, RecycleBinFilter,
-    ResolutionFfi, SearchScope, SelfHealingOpen, SettledPartFfi, SidecarRebuildReason,
-    SyncWithDiskFfi, VaultIdentityVerdict, create_vault as ffi_create_vault,
-    create_vault_deterministic as ffi_create_vault_deterministic, open_vault_self_healing,
-    purge_vault_local_data, rebuild_vault_local_data, verify_vault_identity,
+    EngineEntryUpdate, EntryAttachmentChoiceFfi, EntryFieldChoiceFfi, EntryFull,
+    EntryIconChoiceFfi, EntrySave, FieldChoiceFfi, IconRef, KdfCeilingProfile, KdfSettings,
+    KeyToKeep, LostConflicts, NewAttachment, NewCustomField, NewEntryFields, Page,
+    ParkConflictsResultFfi, RecycleBinFilter, ResolutionFfi, SearchScope, SelfHealingOpen,
+    SettledPartFfi, SidecarRebuildReason, SyncWithDiskFfi, VaultIdentityVerdict,
+    create_vault as ffi_create_vault, create_vault_deterministic as ffi_create_vault_deterministic,
+    open_vault_self_healing, purge_vault_local_data, rebuild_vault_local_data,
+    verify_vault_identity,
 };
 
 use adapters::{FixedDbKey, FixedProtector, RecordingDbKey};
@@ -203,6 +204,9 @@ enum Command {
         /// Parent group UUID. Defaults to the vault root.
         #[arg(long)]
         group: Option<String>,
+        /// Create it with this expiry, in ms since the Unix epoch.
+        #[arg(long)]
+        expires_at: Option<i64>,
     },
     /// Create an entry together with an initial set of attachments in ONE
     /// atomic call (`create_entry_with_attachments`): the entry and its
@@ -222,6 +226,9 @@ enum Command {
         /// Parent group UUID. Defaults to the vault root.
         #[arg(long)]
         group: Option<String>,
+        /// Create it with this expiry, in ms since the Unix epoch.
+        #[arg(long)]
+        expires_at: Option<i64>,
         /// Add an attachment, as `NAME=VALUE` (bytes inline) or `NAME=@PATH`
         /// (bytes from a file). Test data. Repeatable.
         #[arg(long = "put", value_name = "NAME=VALUE")]
@@ -292,6 +299,9 @@ enum Command {
         /// Give the entry this built-in icon, by its number.
         #[arg(long)]
         icon: Option<u32>,
+        /// Remove the entry's custom icon, leaving the built-in one under it.
+        #[arg(long, conflicts_with = "icon")]
+        remove_custom_icon: bool,
         /// Leave the change in the mirror, unsaved.
         #[arg(long)]
         no_save: bool,
@@ -2668,10 +2678,11 @@ async fn main() -> Result<()> {
             username,
             entry_password,
             group,
+            expires_at,
         } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.create_entry(title, username, entry_password, group)?;
+            session.create_entry(title, username, entry_password, group, expires_at)?;
             session.finish().await?;
         }
         Command::CreateEntryWithAttachments {
@@ -2680,6 +2691,7 @@ async fn main() -> Result<()> {
             username,
             entry_password,
             group,
+            expires_at,
             put,
         } => {
             let attachments = AttachmentEdits {
@@ -2693,6 +2705,7 @@ async fn main() -> Result<()> {
                 username,
                 entry_password,
                 group,
+                expires_at,
                 attachments,
             )?;
             session.finish().await?;
@@ -2743,6 +2756,7 @@ async fn main() -> Result<()> {
             expires_at,
             no_expiry,
             icon,
+            remove_custom_icon,
             no_save,
             notes,
             peer_arrives,
@@ -2774,7 +2788,11 @@ async fn main() -> Result<()> {
                 } else {
                     expires_at.map(Some)
                 },
-                icon,
+                icon: if remove_custom_icon {
+                    Some(IconEdit::RemoveCustom)
+                } else {
+                    icon.map(IconEdit::BuiltIn)
+                },
             };
             let peer = peer_arrives.map(|peer| (peer, password.clone()));
             // A refused save still leaves the peer's merge to write back,
@@ -3449,7 +3467,14 @@ async fn main() -> Result<()> {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
             if let Some(title) = edit {
-                create_entry_in(&session.engine, title, String::new(), String::new(), None)?;
+                create_entry_in(
+                    &session.engine,
+                    title,
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                )?;
             }
             // No destructor runs, so nothing is flushed or closed on the way out.
             if let Some(nth) = die_at {
@@ -3553,7 +3578,24 @@ struct EditorEdits {
     field: Option<NewCustomField>,
     /// `Some(None)` switches it off.
     expires_at: Option<Option<i64>>,
-    icon: Option<u32>,
+    icon: Option<IconEdit>,
+}
+
+/// What a `save-entry` does to the entry's icon.
+enum IconEdit {
+    BuiltIn(u32),
+    RemoveCustom,
+}
+
+/// The icon an editor saves `e` with, once `edit` is made.
+fn icon_to_save(e: &EntryFull, edit: Option<&IconEdit>) -> IconRef {
+    match edit {
+        Some(IconEdit::BuiltIn(index)) => IconRef::Builtin { index: *index },
+        Some(IconEdit::RemoveCustom) => IconRef::Builtin {
+            index: e.builtin_icon,
+        },
+        None => e.icon.clone(),
+    }
 }
 
 /// An opened vault: the engine over the vault's *persistent* mirror
@@ -3974,8 +4016,16 @@ impl Session {
         username: String,
         entry_password: String,
         group: Option<String>,
+        expires_at: Option<i64>,
     ) -> Result<()> {
-        let uuid = create_entry_in(&self.engine, title, username, entry_password, group)?;
+        let uuid = create_entry_in(
+            &self.engine,
+            title,
+            username,
+            entry_password,
+            group,
+            expires_at,
+        )?;
         println!("created entry {uuid}");
         Ok(())
     }
@@ -3988,6 +4038,7 @@ impl Session {
         username: String,
         entry_password: String,
         group: Option<String>,
+        expires_at: Option<i64>,
         attachments: AttachmentEdits,
     ) -> Result<()> {
         let group_uuid = match group {
@@ -4005,6 +4056,7 @@ impl Session {
                     notes: String::new(),
                     password: entry_password,
                     icon: IconRef::Builtin { index: 0 },
+                    expires_at,
                     custom_fields: Vec::new(),
                     tags: Vec::new(),
                 },
@@ -4081,13 +4133,14 @@ impl Session {
             self.ingest_peer(DEFAULT_PEER_OWNER.to_owned(), &peer, peer_password)
                 .await?;
         }
+        let icon = icon_to_save(&e, icon.as_ref());
         let save = EntrySave {
             title: e.title,
             username: username.unwrap_or(e.username),
             url: e.url,
             notes: notes.unwrap_or(e.notes),
             password,
-            icon: icon.map_or(e.icon, |index| IconRef::Builtin { index }),
+            icon,
             expires_at: expires_at.unwrap_or(e.expires_at),
             custom_fields,
             tags: e.tags,
@@ -4174,13 +4227,14 @@ impl Session {
             self.ingest_peer(DEFAULT_PEER_OWNER.to_owned(), &peer, peer_password)
                 .await?;
         }
+        let icon = icon_to_save(&e, icon.as_ref());
         let save = EntrySave {
             title: e.title,
             username: username.unwrap_or(e.username),
             url: e.url,
             notes: notes.unwrap_or(e.notes),
             password,
-            icon: icon.map_or(e.icon, |index| IconRef::Builtin { index }),
+            icon,
             expires_at: expires_at.unwrap_or(e.expires_at),
             custom_fields,
             tags: e.tags,
@@ -5195,7 +5249,7 @@ impl Session {
         let resolution = resolution_choosing(&payload, side, overrides);
 
         if let Some(title) = while_open.create {
-            self.create_entry(title, String::new(), String::new(), None)?;
+            self.create_entry(title, String::new(), String::new(), None, None)?;
         }
         if let Some(notes) = while_open.notes {
             let update = EngineEntryUpdate {
@@ -5282,6 +5336,7 @@ fn create_entry_in(
     username: String,
     entry_password: String,
     group: Option<String>,
+    expires_at: Option<i64>,
 ) -> Result<String> {
     let group_uuid = match group {
         Some(g) => g,
@@ -5297,6 +5352,7 @@ fn create_entry_in(
                 notes: String::new(),
                 password: entry_password,
                 icon: IconRef::Builtin { index: 0 },
+                expires_at,
                 custom_fields: Vec::new(),
                 tags: Vec::new(),
             },
@@ -5316,7 +5372,7 @@ fn sidecar_create_entry(vault: &Path, title: String) {
         Arc::new(FixedProtector),
     )
     .expect("open a second engine on the mirror");
-    let uuid = create_entry_in(&sidecar, title, String::new(), String::new(), None)
+    let uuid = create_entry_in(&sidecar, title, String::new(), String::new(), None, None)
         .expect("create an entry through the second engine");
     eprintln!("note: a second engine on the mirror created entry {uuid}");
 }

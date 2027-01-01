@@ -454,6 +454,9 @@ pub struct EntryFull {
     pub password_strength_bucket: Option<StrengthBucket>,
     pub password_entropy: Option<f64>,
     pub icon: IconRef,
+    /// The built-in icon's number, also when a custom icon covers it. A save
+    /// that removes the custom icon passes this one.
+    pub builtin_icon: u32,
     /// `true` when the entry carries a TOTP secret — the same
     /// engine-computed bit as [`EngineEntrySummary::has_totp`], so a
     /// client holding only the full row need not re-derive the rule
@@ -505,6 +508,7 @@ impl From<eng::EntryFull> for EntryFull {
             password_strength_bucket: e.password_strength_bucket.map(Into::into),
             password_entropy: e.password_entropy,
             icon: e.icon.into(),
+            builtin_icon: e.builtin_icon,
             has_totp: e.has_totp,
             custom_fields: e.custom_fields.into_iter().map(Into::into).collect(),
             tags: e.tags,
@@ -844,6 +848,8 @@ pub struct NewEntryFields {
     /// AES-GCM-sealed by the engine before it lands in SQLite.
     pub password: String,
     pub icon: IconRef,
+    /// Milliseconds since the Unix epoch; `None` for no expiry.
+    pub expires_at: Option<i64>,
     pub custom_fields: Vec<NewCustomField>,
     pub tags: Vec<String>,
 }
@@ -859,6 +865,7 @@ impl TryFrom<NewEntryFields> for eng::NewEntryFields {
             notes: f.notes,
             password: secrecy::SecretString::from(f.password),
             icon: f.icon.try_into()?,
+            expires_at: f.expires_at,
             custom_fields: f.custom_fields.into_iter().map(Into::into).collect(),
             tags: f.tags,
         })

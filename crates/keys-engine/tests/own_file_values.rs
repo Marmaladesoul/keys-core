@@ -286,6 +286,7 @@ impl Device {
                     notes: String::new(),
                     password: String::new().into(),
                     icon: IconRef::Builtin(0),
+                    expires_at: None,
                     custom_fields: Vec::new(),
                     tags: Vec::new(),
                 },
