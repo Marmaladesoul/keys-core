@@ -21,6 +21,7 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
@@ -185,8 +186,9 @@ impl TransportBinder for IrohBinder {
             node,
             events,
             pumps: Mutex::new(HashMap::new()),
+            documents_ended: Arc::default(),
             #[cfg(feature = "test-hooks")]
-            _peers: peers,
+            peers: Mutex::new(peers),
             #[cfg(feature = "test-hooks")]
             unfetchable: self.unfetchable.clone(),
         }))
@@ -201,8 +203,11 @@ pub struct IrohTransport {
     events: EventSink,
     /// The task forwarding each open doc's events; dropping one stops it.
     pumps: Mutex<HashMap<NamespaceId, AbortOnDropHandle<()>>>,
+    /// The node's document engine has stopped. Nothing starts it again, and
+    /// without it the node is no use, though its endpoint may still be open.
+    documents_ended: Arc<AtomicBool>,
     #[cfg(feature = "test-hooks")]
-    _peers: Option<loopback_peers::Shared>,
+    peers: Mutex<Option<loopback_peers::Shared>>,
     #[cfg(feature = "test-hooks")]
     unfetchable: BTreeSet<[u8; 32]>,
 }
@@ -216,9 +221,15 @@ impl IrohTransport {
         &self.node
     }
 
+    /// Whether the node is gone: its endpoint has closed, or its document
+    /// engine has stopped.
+    fn is_gone(&self) -> bool {
+        self.node.endpoint_closed() || self.documents_ended.load(Ordering::Acquire)
+    }
+
     /// What a failed call means: the node is gone, or the call failed.
     fn failed(&self, what: &str, error: &dyn std::fmt::Display) -> TransportError {
-        if self.node.endpoint_closed() {
+        if self.is_gone() {
             TransportError::NodeLost
         } else {
             tracing::debug!(error = %error, "{what}");
@@ -228,7 +239,7 @@ impl IrohTransport {
 
     /// [`TransportError::NodeLost`] once the node is gone.
     fn up(&self) -> Result<(), TransportError> {
-        if self.node.endpoint_closed() {
+        if self.is_gone() {
             Err(TransportError::NodeLost)
         } else {
             Ok(())
@@ -267,7 +278,7 @@ impl IrohTransport {
             Box::pin(events)
         };
         let sink = self.events.clone();
-        let node = Arc::clone(&self.node);
+        let documents_ended = Arc::clone(&self.documents_ended);
         let id = DocId(*namespace.as_bytes());
         let task = tokio::spawn(async move {
             while let Some(item) = stream.next().await {
@@ -281,10 +292,11 @@ impl IrohTransport {
                 }
             }
             // A leave or drop stops this task before closing the doc, so a
-            // stream that ends here ended with the node.
-            if node.endpoint_closed() {
-                sink.send(TransportEvent::NodeLost);
-            }
+            // stream that ends here ended with the node, or with its document
+            // engine alone. Each doc's pump says so; the core listens to a
+            // node only until it is told.
+            documents_ended.store(true, Ordering::Release);
+            sink.send(TransportEvent::NodeLost);
         });
         lock(&self.pumps).insert(namespace, AbortOnDropHandle::new(task));
         Ok(())
@@ -608,6 +620,10 @@ impl Transport for IrohTransport {
 
     async fn shutdown(&self) {
         lock(&self.pumps).clear();
+        // Before the stores are free for the next node, whose file it would
+        // otherwise take.
+        #[cfg(feature = "test-hooks")]
+        drop(lock(&self.peers).take());
         // Shutdown is best effort and never fails.
         let _ = self.node.shutdown().await;
     }
@@ -651,6 +667,7 @@ mod loopback_peers {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use iroh::protocol::ProtocolHandler as _;
     use iroh::{EndpointAddr, PublicKey, TransportAddr};
     use n0_future::task::AbortOnDropHandle;
 
@@ -658,6 +675,8 @@ mod loopback_peers {
 
     /// How often a node reads the others' addresses.
     pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(250);
+    /// See [`share`].
+    const END_DOCUMENTS: &str = ".end-documents";
 
     /// A node's part in the shared directory: its addresses there, and the
     /// task reading the others'. Dropped, it takes its addresses away, as a
@@ -670,10 +689,8 @@ mod loopback_peers {
     }
 
     impl Drop for Shared {
-        // A node's runs share its file name, so a run dropped after the
-        // next one has bound takes the newer run's file. keyhole stops one
-        // process before the next starts; a node bound again within one
-        // process would need this to move to its shutdown.
+        // A node's runs share its file name, so this has to happen before
+        // the next one binds: the transport's shutdown drops it.
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.file);
         }
@@ -681,7 +698,9 @@ mod loopback_peers {
 
     /// Leaves `node`'s addresses in `dir` and reads the others' from it
     /// until the returned [`Shared`] is dropped: once before it returns, so
-    /// the core's first dials find every node already there.
+    /// the core's first dials find every node already there. A file there
+    /// named for the node with [`END_DOCUMENTS`] after it stops the node's
+    /// document engine, once.
     pub(super) fn share(node: &IrohNode, dir: PathBuf) -> std::io::Result<Shared> {
         std::fs::create_dir_all(&dir)?;
         let id = PublicKey::from_bytes(&node.endpoint_id_bytes())
@@ -699,9 +718,14 @@ mod loopback_peers {
         std::fs::rename(&staged, &file)?;
         let mut known = HashSet::new();
         read_peers(&dir, &mut known);
+        let end_documents = dir.join(format!("{id}{END_DOCUMENTS}"));
+        let documents = node.documents();
         let poll = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(POLL_INTERVAL).await;
+                if std::fs::remove_file(&end_documents).is_ok() {
+                    documents.shutdown().await;
+                }
                 read_peers(&dir, &mut known);
             }
         }));
@@ -741,6 +765,12 @@ mod loopback_peers {
         }
         *known = found;
     }
+}
+
+/// Stops `transport`'s document engine and leaves its endpoint open.
+#[cfg(test)]
+pub(crate) async fn end_documents(transport: &IrohTransport) {
+    iroh::protocol::ProtocolHandler::shutdown(&transport.node.documents()).await;
 }
 
 /// Loopback nodes on stores under `dir`, for this crate's tests.
@@ -897,6 +927,44 @@ mod tests {
             .expect("join");
         assert_eq!(joined, doc);
         (a, b, doc)
+    }
+
+    /// A node whose document engine stops says it is gone, though its
+    /// endpoint stays open, and every call after that says so too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_whose_documents_end_is_lost() {
+        let (mut a, b, doc) = shared().await;
+        end_documents(&a.transport).await;
+        tokio::time::timeout(ARRIVAL, async {
+            while a.events.recv().await.expect("an event") != TransportEvent::NodeLost {}
+        })
+        .await
+        .expect("the node says it is lost");
+        assert!(!a.transport.node.endpoint_closed());
+        assert_eq!(a.transport.list_docs().await, Err(TransportError::NodeLost));
+        assert_eq!(
+            a.transport.share_ticket(doc).await,
+            Err(TransportError::NodeLost)
+        );
+        b.transport.list_docs().await.expect("the other goes on");
+    }
+
+    /// Leaving a doc, or dropping one, doesn't read as the node's loss.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_doc_left_or_dropped_is_not_the_nodes_loss() {
+        let mut a = node().await;
+        let (left, dropped) = (
+            a.transport.create_doc().await.expect("create"),
+            a.transport.create_doc().await.expect("create"),
+        );
+        a.transport.leave_doc(left).await.expect("leave");
+        a.transport.drop_doc(dropped).await.expect("drop");
+        let said = tokio::time::timeout(NOTHING_ARRIVES, async {
+            while a.events.recv().await.expect("an event") != TransportEvent::NodeLost {}
+        })
+        .await;
+        assert!(said.is_err(), "it said the node was lost");
+        a.transport.create_doc().await.expect("a working node");
     }
 
     fn query(authors: &[AuthorId], keys: &'static [&'static [u8]]) -> EntryQuery {

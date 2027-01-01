@@ -114,6 +114,7 @@ type StoresTurn = Option<OwnedMutexGuard<()>>;
 pub(crate) struct RunningNode<T> {
     transport: Arc<T>,
     turn: StoresTurn,
+    bound_at: Instant,
 }
 
 impl<T: Transport> RunningNode<T> {
@@ -1259,6 +1260,9 @@ struct Actor<B: TransportBinder> {
     stores: Arc<tokio::sync::Mutex<()>>,
     node_generation: u64,
     node_attempt: u32,
+    /// How many nodes in a row were lost before they had lasted
+    /// `node_steady_after`.
+    quick_losses: u32,
     pending_source: Option<(u64, EventSource)>,
     new_source: Option<EventSource>,
     drop_source: bool,
@@ -1338,6 +1342,7 @@ impl<B: TransportBinder> Actor<B> {
             stores: Arc::default(),
             node_generation: 0,
             node_attempt: 0,
+            quick_losses: 0,
             pending_source: None,
             new_source: None,
             drop_source: false,
@@ -2863,8 +2868,23 @@ impl<B: TransportBinder> Actor<B> {
         self.serving = None;
     }
 
+    /// The node is gone. Another is bound at once, unless this one and the
+    /// one before it were both lost soon after they were bound: then each
+    /// waits longer than the last.
     fn node_lost(&mut self) {
+        if let Node::Bound { running, .. } = &self.node
+            && running.bound_at.elapsed() >= self.config.tunables.node_steady_after
+        {
+            self.quick_losses = 0;
+        }
         self.unbind();
+        if let Some(waits) = self.quick_losses.checked_sub(1) {
+            self.node = Node::Waiting {
+                reason: WaitReason::BindFailed,
+                retry_at: Instant::now() + backoff(&self.config.tunables, waits, b"node"),
+            };
+        }
+        self.quick_losses = self.quick_losses.saturating_add(1);
         self.node_attempt += 1;
         self.line(None, ActivityKind::NodeLost, None, None, None);
     }
@@ -3829,7 +3849,15 @@ impl<B: TransportBinder> Actor<B> {
             };
             let result = bind(identity, binder, gate, tunables, sink, unwanted)
                 .await
-                .map(|(transport, device)| (RunningNode { transport, turn }, device));
+                .map(|(transport, device)| {
+                    let bound_at = Instant::now();
+                    let running = RunningNode {
+                        transport,
+                        turn,
+                        bound_at,
+                    };
+                    (running, device)
+                });
             // A node nobody is left to run is shut down here.
             if let Err(Input::Bound {
                 result: Ok((running, _)),

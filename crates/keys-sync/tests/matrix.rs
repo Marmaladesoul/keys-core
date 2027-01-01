@@ -9,11 +9,14 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use common::{Account, Device, FakeIdentity, FakeNet, Peer, SETTLE, until, vault, wanted};
+use common::{
+    Account, Device, FakeIdentity, FakeNet, Peer, SETTLE, tunables, until, vault, wanted,
+};
 use keys_sync::{
-    DocId, IngestError, IngestOutcome, MergeStatus, NodePhase, Phase, PublishStatus, SyncHint,
-    VaultId, VaultSyncWanted, WaitReason,
+    DocId, IngestError, IngestOutcome, MergeStatus, NodePhase, Phase, PublishStatus, Removal,
+    SyncHint, Tunables, VaultId, VaultSyncWanted, WaitReason,
 };
 
 /// A device running one synced vault, and a second device of the account
@@ -29,10 +32,14 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
+        Self::tuned(tunables()).await
+    }
+
+    async fn tuned(tuned: Tunables) -> Self {
         let net = FakeNet::default();
         let account = Account::new();
         let (mine, other) = (account.device(), account.device());
-        let me = Peer::start(&net, &mine);
+        let me = Peer::start_tuned(&net, &mine, tuned);
         let v = vault("v");
         let rig_doc = {
             me.service.set_roster(account.roster(&[&mine, &other]));
@@ -200,6 +207,65 @@ async fn w3_wake_without_a_session_rebinds_while_locked() {
     rig.me.running(&rig.v).await;
     rig.peer_publishes(1, b"theirs");
     rig.pending(1).await;
+}
+
+/// A node lost again and again, each soon after it was bound, is bound again
+/// at once only the first time; one that had lasted is bound again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nodes_lost_soon_after_they_are_bound_are_spaced_out() {
+    const PAUSE: Duration = Duration::from_millis(600);
+    const STEADY: Duration = Duration::from_secs(2);
+    let rig = Rig::tuned(Tunables {
+        backoff_initial: PAUSE,
+        backoff_max: PAUSE * 8,
+        node_steady_after: STEADY,
+        ..tunables()
+    })
+    .await;
+    let lost_for = async |binds: usize| {
+        let lost = tokio::time::Instant::now();
+        rig.net.lose(rig.me.node().expect("bound"));
+        until("a rebind", || rig.binds() == binds).await;
+        rig.me.running(&rig.v).await;
+        lost.elapsed()
+    };
+    assert!(lost_for(2).await < PAUSE, "the first at once");
+    assert!(lost_for(3).await >= PAUSE);
+    assert!(lost_for(4).await >= PAUSE * 2);
+    tokio::time::sleep(STEADY).await;
+    assert!(lost_for(5).await < PAUSE, "it had lasted");
+}
+
+/// A node lost as one vault is removed: the vault stays removed, and the
+/// others sync again by themselves, with a save made meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_lost_as_a_vault_is_removed_costs_the_others_nothing() {
+    let rig = Rig::new().await;
+    rig.me.files.set(&rig.v, b"one");
+    let engine = rig.me.unlock(&rig.v).await;
+    rig.me.offers(rig.doc, b"one").await;
+    let gone = vault("gone");
+    let gone_doc = rig
+        .me
+        .service
+        .create_doc(gone.clone())
+        .await
+        .expect("create");
+    let both = vec![wanted(&rig.v, Some(rig.doc)), wanted(&gone, Some(gone_doc))];
+    rig.me.service.set_desired(both).await.expect("desired");
+    rig.me.running(&gone).await;
+
+    let node = rig.me.node().expect("bound");
+    assert_eq!(rig.me.service.remove(gone.clone()).await, Ok(Removal::Done));
+    rig.net.lose(node);
+    engine.save(b"two");
+    rig.want(&rig.me).await;
+    until("a rebind", || rig.binds() == 2).await;
+    rig.me.offers(rig.doc, b"two").await;
+    rig.peer_publishes(1, b"theirs");
+    until("the merge", || engine.ingest_count() == 1).await;
+    tokio::time::sleep(SETTLE).await;
+    assert!(!rig.net.is_open(rig.me.node().expect("bound"), gone_doc));
 }
 
 /// W4: as W3 with the identity store locked: it waits for the store, not

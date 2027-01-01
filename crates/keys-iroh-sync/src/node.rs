@@ -2133,6 +2133,12 @@ impl IrohNode {
         self.endpoint.bound_sockets()
     }
 
+    /// The document engine, for a test to stop.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn documents(&self) -> Docs {
+        self.docs.clone()
+    }
+
     /// Whether the endpoint has closed: the node is gone.
     pub(crate) fn endpoint_closed(&self) -> bool {
         self.endpoint.is_closed()

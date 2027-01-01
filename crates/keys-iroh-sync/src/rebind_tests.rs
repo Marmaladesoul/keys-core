@@ -11,14 +11,14 @@ use keys_pairing::DeviceSyncKeys;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_sync::{
     EventSink, FileError, IdentityError, KeyError, NodePhase, NodeSecret, SyncActivity, SyncConfig,
-    SyncHint, SyncHost, SyncIdentityStore, SyncObserver, SyncService, TransportBinder,
+    SyncHint, SyncHost, SyncIdentityStore, SyncObserver, SyncService, Transport, TransportBinder,
     TransportError, Tunables, VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider,
 };
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 use crate::node::bind_loopback_for_test;
-use crate::sync_transport::{IrohBinder, IrohTransport, loopback_binder_for_test};
+use crate::sync_transport::{IrohBinder, IrohTransport, end_documents, loopback_binder_for_test};
 use crate::{Identity, IrohNode, NodeConfig};
 
 /// Well short of the core's limit on one bind, which is what a bind stuck
@@ -234,6 +234,30 @@ async fn a_node_binds_again_while_the_old_one_shuts_down() {
             old = next;
         }
     }
+    service.shutdown().await;
+}
+
+/// A node whose document engine stops is replaced, with its endpoint still
+/// open, by one that holds the same docs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_documents_end_is_bound_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let service = service(dir.path(), Tunables::default());
+    let old = service.node().await.expect("the first node");
+    let doc = old.create_doc().await.expect("create");
+    end_documents(&old).await;
+    let next = tokio::time::timeout(BINDS_WITHIN, async {
+        loop {
+            match service.node().await {
+                Ok(node) if !Arc::ptr_eq(&node, &old) => return node,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("another node");
+    assert_eq!(next.list_docs().await, Ok(vec![doc]));
+    next.create_doc().await.expect("a working node");
     service.shutdown().await;
 }
 
