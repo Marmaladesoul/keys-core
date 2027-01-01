@@ -82,6 +82,7 @@ use crate::transport::{
     TransportError, TransportEvent,
 };
 
+mod claims;
 mod friends;
 mod indexing;
 mod moving;
@@ -628,6 +629,11 @@ struct Slot {
     /// This device has written a holding since that claims nothing from
     /// before it.
     claims_dropped: bool,
+    /// When this device next says which copies it has, while that differs
+    /// from what the account reads of it ([`claims`]).
+    claim_due: Option<Instant>,
+    /// When it last said so by itself. In memory only, as is `claim_due`.
+    claimed_at: Option<Instant>,
     /// The user's decisions on pending KDF changes, for the next round.
     decisions: Vec<KdfDecision>,
 }
@@ -765,6 +771,8 @@ impl Slot {
             password: None,
             forgets: 0,
             claims_dropped: false,
+            claim_due: None,
+            claimed_at: None,
             decisions: Vec::new(),
         }
     }
@@ -3081,6 +3089,9 @@ impl<B: TransportBinder> Actor<B> {
             for at in slot.memo.wait_ends() {
                 consider(at);
             }
+            if let Some(at) = slot.claim_due {
+                consider(at);
+            }
         }
         wake
     }
@@ -3180,6 +3191,7 @@ impl<B: TransportBinder> Actor<B> {
         for vault in vaults {
             self.reconcile_vault(&vault, now);
         }
+        self.reconcile_claims(now);
     }
 
     fn reconcile_vault(&mut self, vault: &VaultId, now: Instant) {

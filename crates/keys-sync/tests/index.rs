@@ -9,8 +9,8 @@ use common::index::{
     password_agrees, switched_on_for_b, take_part_request, taken,
 };
 use common::{
-    FakeEngine, FakeNet, Pair, SETTLE, also_syncing, config, pair, syncing, tunables, until, vault,
-    wanted,
+    FakeEngine, FakeNet, Pair, SETTLE, also_syncing, config, lock, pair, syncing, tunables, until,
+    vault, wanted,
 };
 use keys_account::fleet::{IndexRefused, MemberState, VaultId as FleetVaultId};
 use keys_pairing::AccountKeys;
@@ -745,6 +745,8 @@ async fn a_claim_from_before_the_file_was_replaced_is_taken_back() {
     })
     .await;
 
+    // Or b would take it back by itself.
+    lock(&p.b.faults().fail_set_entry_in).insert(p.fleet);
     engine_b.script(|_| Err(IngestError::Failed(FailureCode(1))));
     engine_b.replace(b"an old backup");
     until("b to claim nothing", || {
@@ -753,6 +755,7 @@ async fn a_claim_from_before_the_file_was_replaced_is_taken_back() {
     .await;
     tokio::time::sleep(SETTLE).await;
     p.b.service.shutdown().await;
+    lock(&p.b.faults().fail_set_entry_in).clear();
     let b = p.b.relaunch();
     b.service
         .set_account(Some(config(&p.account, &p.key, p.fleet)))

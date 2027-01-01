@@ -520,7 +520,7 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// The node, if this device can write to the fleet document now.
-    fn fleet_writer(&self) -> Result<Arc<B::Transport>, VerbError> {
+    pub(super) fn fleet_writer(&self) -> Result<Arc<B::Transport>, VerbError> {
         if let Some(reason) = self.node_unavailable() {
             return Err(VerbError::NodeUnavailable(reason));
         }
@@ -600,7 +600,7 @@ impl<B: TransportBinder> Actor<B> {
     /// What this device has of `vault`'s copies, for its holding: its own
     /// copy, and what it has merged from each current device in this run
     /// (nothing claimed while a merge waits for the engine's save).
-    fn heads(&self, vault: &VaultId) -> Heads {
+    pub(super) fn heads(&self, vault: &VaultId) -> Heads {
         let status = self.vault_status(vault);
         let replaced = self.file_replaced(vault);
         let vouched = self.state.vaults.get(vault).and_then(|r| r.vouched);
@@ -621,7 +621,7 @@ impl<B: TransportBinder> Actor<B> {
 
     /// Whether `vault`'s file was replaced, and may lack what this device
     /// said before that it had merged.
-    fn file_replaced(&self, vault: &VaultId) -> bool {
+    pub(super) fn file_replaced(&self, vault: &VaultId) -> bool {
         let record = self.state.vaults.get(vault);
         record.is_some_and(|record| record.file_replaced)
     }
