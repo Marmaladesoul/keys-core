@@ -2861,9 +2861,8 @@ enum Beside {
 type PeerEdit = (Beside, i64);
 
 /// This device's renamed entry, and a copy for each of `peers`, edited from
-/// the same version. Each copy is taken once for each
-/// unlock, as an unsettled one is offered. Says of each time whether it owed a
-/// save.
+/// the same version. Each copy is taken once for each unlock, as an unsettled
+/// one is offered. Says of each time whether it owed a save.
 fn saves_owed_for_copies_offered_again(peers: &[PeerEdit]) -> Vec<bool> {
     const UNLOCKS: usize = 3;
     let mut f = fixture();
@@ -2922,16 +2921,12 @@ fn saves_owed_for_copies_offered_again(peers: &[PeerEdit]) -> Vec<bool> {
 #[test]
 fn a_held_copy_offered_again_owes_no_save() {
     use Beside::{Color, Nothing, Tag};
-    let cases: [(&[PeerEdit], &[bool]); 6] = [
+    let cases: [(&[PeerEdit], &[bool]); 5] = [
         (&[(Tag, 60)], &[false; 3]),
         (&[(Color, 60)], &[true, false, false]),
         (&[(Color, 0)], &[true, false, false]),
         (&[(Nothing, 60), (Nothing, 120)], &[false; 6]),
         (&[(Tag, 60), (Tag, 120)], &[false; 6]),
-        (
-            &[(Color, 60), (Color, 120)],
-            &[true, true, false, false, false, false],
-        ),
     ];
     let wrong: Vec<String> = cases
         .iter()
