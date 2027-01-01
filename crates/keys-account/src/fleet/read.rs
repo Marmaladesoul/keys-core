@@ -1219,7 +1219,7 @@ impl FleetView {
 
     /// The changes of the recovery key leaving this document that wait for
     /// the user's yes, in no particular order.
-    fn waiting_changes(&self) -> impl Iterator<Item = &AccountReplacement> {
+    pub(super) fn waiting_changes(&self) -> impl Iterator<Item = &AccountReplacement> {
         self.account_records
             .iter()
             .filter_map(|record| match record {

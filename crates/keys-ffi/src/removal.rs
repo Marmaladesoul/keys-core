@@ -47,8 +47,8 @@
 //! **A new recovery code** is such a replacement under a new code
 //! ([`FleetSuccession::plan_new_recovery_code`]; [`NewRecoveryCode`] has how
 //! the code is made). A device follows it with
-//! [`FleetSuccession::follow_move`], which [`FleetSuccession::follow`]
-//! isn't: it learns the new recovery key too
+//! [`FleetSuccession::follow_move`], not [`FleetSuccession::follow`]: it
+//! learns the new recovery key too
 //! ([`FollowedFleet::new_recovery`]) and takes its backup key from the new
 //! document ([`FleetSuccession::new_backup_key`]) instead of carrying its own.
 //!
@@ -919,7 +919,9 @@ impl FleetSuccession {
 
     /// The account's backup key under the new recovery code that this
     /// document was moved to, from a read of it as the new account: store it
-    /// in place of this device's own, which the old code signed. `None` until
+    /// in place of this device's own, which the old code signed. Take it once,
+    /// while following that change and before following on from here: no later
+    /// document has it, and one set up again since outranks it. `None` until
     /// it arrives, and in a document the account came to under the code it
     /// had.
     #[must_use]
@@ -1028,8 +1030,9 @@ impl FleetSuccession {
     /// code too, for a caller that stores the new recovery key
     /// ([`FollowedFleet::new_recovery`]). One the old code signed is
     /// followed locked or not, without a `yes`. One it didn't waits for the
-    /// user's `yes` to it here; anything else that moves the account from
-    /// this document outranks it, and is followed without one.
+    /// user's `yes` to it here. Any other replacement of the account's keys
+    /// outranks it, and is followed without one; Remove Device doesn't, and
+    /// waits behind it.
     ///
     /// # Errors
     /// As [`Self::follow`], and [`AccountFfiError::FleetSuccessorNeedsYes`]

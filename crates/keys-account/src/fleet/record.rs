@@ -889,17 +889,9 @@ impl FleetRecord {
                 Self::DeviceName(DeviceName { device_id, name })
             }
             FleetKind::VaultLook => {
-                let vault_id = reader.array()?;
-                let colour = reader.array()?;
-                let icon = reader.identifier(MAX_ICON_BYTES)?;
-                let name = reader.display_name()?;
+                let look = decode_vault_look(&mut reader)?;
                 reader.finish()?;
-                Self::VaultLook(VaultLook {
-                    vault_id,
-                    name,
-                    icon,
-                    colour,
-                })
+                Self::VaultLook(look)
             }
             FleetKind::Holding => {
                 let holding = decode_holding(&mut reader)?;
@@ -953,12 +945,7 @@ impl FleetRecord {
                 Self::VaultPassword(Box::new(VaultPassword::decode(&mut reader)?))
             }
             FleetKind::BackupKey => {
-                let binding = BackupKeyBinding::from_bytes(reader.rest())
-                    .map_err(|_| RecordError::Malformed)?;
-                if binding.identity() != *identity {
-                    return Err(RecordError::NotAccountSigned);
-                }
-                Self::BackupKey(Box::new(binding))
+                Self::BackupKey(Box::new(decode_backup_key(&mut reader, identity)?))
             }
         };
         Ok(record)
@@ -992,6 +979,32 @@ fn encode_holding(out: &mut Vec<u8>, holding: &Holding) -> Result<(), RecordErro
         out.extend_from_slice(head);
     }
     Ok(())
+}
+
+fn decode_vault_look(reader: &mut Reader<'_>) -> Result<VaultLook, RecordError> {
+    let vault_id = reader.array()?;
+    let colour = reader.array()?;
+    let icon = reader.identifier(MAX_ICON_BYTES)?;
+    let name = reader.display_name()?;
+    Ok(VaultLook {
+        vault_id,
+        name,
+        icon,
+        colour,
+    })
+}
+
+/// A backup key made for the account identity key `identity`.
+fn decode_backup_key(
+    reader: &mut Reader<'_>,
+    identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+) -> Result<BackupKeyBinding, RecordError> {
+    let binding =
+        BackupKeyBinding::from_bytes(reader.rest()).map_err(|_| RecordError::Malformed)?;
+    if binding.identity() != *identity {
+        return Err(RecordError::NotAccountSigned);
+    }
+    Ok(binding)
 }
 
 fn decode_setting(reader: &mut Reader<'_>) -> Result<Setting, RecordError> {

@@ -388,6 +388,13 @@ fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
     for old in [&by_key, &by_code] {
         assert_eq!(elsewhere(old, None), Err(RemovalRefused::MovedOn));
     }
+    // One code is one change: planned again to the document it named, and
+    // to no other, with the old code or without.
+    let (begun, _) = w.changed(&keys, &code, None);
+    assert!(w.plan_change(&begun, &keys, &code, None).is_ok());
+    for old_code in [None, Some(&w.recovery)] {
+        assert_eq!(elsewhere(&begun, old_code), Err(RemovalRefused::MovedOn));
+    }
     // A waiting change moved nobody on, whoever made it.
     assert_eq!(elsewhere(&waiting, None), Ok(()));
     assert_eq!(
