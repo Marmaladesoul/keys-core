@@ -862,7 +862,7 @@ impl FleetSuccession {
     /// and until then the old code still stands there and outranks this.
     ///
     /// The backup key starts again under the new code: store the plan's
-    /// ([`FleetLostOrStolenPlan::new_backup_key`]) with the new account keys.
+    /// (`FleetLostOrStolenPlan::new_backup_key`) with the new account keys.
     /// Backups written before open with the old code only.
     ///
     /// # Errors
