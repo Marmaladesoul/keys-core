@@ -353,21 +353,25 @@ impl<B: TransportBinder> SyncService<B> {
     /// with the account named.
     ///
     /// Naming the move in [`crate::AccountStatus::moved`] (its document, key
-    /// and identity) takes it up: this device accepts its epoch. Store the
-    /// move only once that returns `Ok`. A move's document named before
-    /// `moved` reports it (while it is still being followed, say) is named
-    /// as a new account, accepting no epoch.
+    /// and identity, and its recovery key if it changes that) takes it up:
+    /// this device accepts its epoch. Store the move only once that returns
+    /// `Ok`. A move's document named while `moved` doesn't report it (it is
+    /// still being followed, say) is named as a new account, accepting no
+    /// epoch; if the move changes the recovery key, this device also
+    /// forgets its friendships, as for any other account.
     ///
     /// To leave one account for another, forget the first
     /// ([`Self::forget_account`]) before naming the next: what this device
     /// remembers of its friendships is kept until then, whichever document
-    /// is named.
+    /// is named under the same recovery key.
     ///
     /// # Errors
     /// [`VerbError::DocInUse`] if the document is a vault's;
-    /// [`VerbError::StateUnwritable`] if the naming couldn't be written down
-    /// (the account is named regardless: name it again);
-    /// [`VerbError::ShutDown`].
+    /// [`VerbError::MoveInFlight`] if it is that of a move to a new recovery
+    /// code waiting here, named without that code's recovery key or as
+    /// anything else but that move; [`VerbError::StateUnwritable`] if the
+    /// naming couldn't be written down (the account is named regardless:
+    /// name it again); [`VerbError::ShutDown`].
     pub async fn set_account(&self, account: Option<AccountConfig>) -> Result<(), VerbError> {
         self.ask(|reply| Input::SetAccount {
             account: account.map(Box::new),
@@ -871,15 +875,21 @@ impl<B: TransportBinder> SyncService<B> {
     /// Lost or Stolen: removes every device but the ones the user chose to
     /// remain (this one remains whether named or not) and replaces the
     /// account's identity and encryption keys with `request.new_account`,
-    /// under the recovery key from the code the user typed or, without it,
-    /// under the identity key being replaced, moving the account to a new
-    /// fleet document the new identity anchors. Run as
+    /// signed as `request.by` says: by the recovery key from the code the
+    /// user typed or, without it, by the identity key being replaced, moving
+    /// the account to a new fleet document the new identity anchors. Run as
     /// [`Self::remove_device`] is, but from a read that need only have
     /// missed nothing of the devices that remain (anything else may go
     /// unfetched or unlisted), and this device names itself by the
     /// enrolment it stored when it paired. See
     /// `keys_account::fleet::plan_lost_or_stolen` for who may remain and
     /// what each authority reaches.
+    ///
+    /// With [`crate::KeysReplacedBy::NewCode`] it changes the account's recovery
+    /// code too (`keys_account::fleet::plan_recovery_change`): the move also
+    /// carries the new recovery key, to name and store with the rest, and
+    /// the new code's backup key, and everyone the account verified is left
+    /// out, to be verified again.
     ///
     /// This device re-keys the vaults of `request.rekeyed` it syncs, by
     /// their id in the account, on the document the account indexes them at

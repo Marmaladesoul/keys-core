@@ -48,7 +48,7 @@ impl From<RecoveryCodeError> for NewRecoveryCodeError {
 
 /// A recovery code with the account keys made under it.
 struct CodeAndKeys {
-    secret: RecoverySecret,
+    secret: Arc<RecoverySecret>,
     account: Arc<PairingAccountKeys>,
 }
 
@@ -72,7 +72,7 @@ impl NewRecoveryCode {
         let (keys, secret) = AccountKeys::generate().map_err(|_| AccountFfiError::Random)?;
         Ok(Arc::new(Self {
             inner: Arc::new(CodeAndKeys {
-                secret,
+                secret: Arc::new(secret),
                 account: Arc::new(PairingAccountKeys {
                     inner: Arc::new(keys),
                 }),
@@ -111,7 +111,7 @@ pub struct CheckedRecoveryCode {
 }
 
 impl CheckedRecoveryCode {
-    pub(crate) fn secret(&self) -> &RecoverySecret {
+    pub(crate) fn secret(&self) -> &Arc<RecoverySecret> {
         &self.inner.secret
     }
 
@@ -140,7 +140,7 @@ impl CheckedRecoveryCode {
         let secret = check_recovery_code(&typed, &new_account.inner.recovery_public_key())?;
         Ok(Arc::new(Self {
             inner: Arc::new(CodeAndKeys {
-                secret,
+                secret: Arc::new(secret),
                 account: new_account,
             }),
         }))

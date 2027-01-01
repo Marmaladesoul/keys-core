@@ -2134,6 +2134,10 @@ enum Command {
         /// replaced authorise the replacement.
         #[arg(long, requires = "lost_or_stolen")]
         recovery_code: Option<PathBuf>,
+        /// With `--recovery-code`: change the account's recovery code to a
+        /// new one, left in this file and typed back from it.
+        #[arg(long, requires = "recovery_code")]
+        new_recovery_code: Option<PathBuf>,
         /// Never fetch content the device whose directory this is wrote,
         /// as when only it served what it wrote and it is gone.
         #[arg(long)]
@@ -2614,6 +2618,7 @@ async fn main() -> Result<()> {
             lost_or_stolen,
             keep,
             recovery_code,
+            new_recovery_code,
             never_fetch_from,
             serve_window_secs,
             forget_account,
@@ -2689,6 +2694,7 @@ async fn main() -> Result<()> {
                 lost_or_stolen: lost_or_stolen.then_some(sync_succession::LostOrStolenArgs {
                     keep,
                     recovery_code,
+                    new_recovery_code,
                     rekey,
                     leave_out: leave_out.clone(),
                 }),

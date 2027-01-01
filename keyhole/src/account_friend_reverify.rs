@@ -311,6 +311,7 @@ impl World {
         let args = LostOrStolenArgs {
             keep: vec![ipad.dir.clone()],
             recovery_code: Some(self.mac.dir.join(RECOVERY_CODE_FILE)),
+            new_recovery_code: None,
             rekey: false,
             leave_out: Vec::new(),
         };

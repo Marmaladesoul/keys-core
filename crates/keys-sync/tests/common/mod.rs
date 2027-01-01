@@ -2136,13 +2136,17 @@ async fn syncing_beside(
     doc
 }
 
-/// The recovery key `secret` replacing the keys of an account whose backup
-/// key was set up once: one generation past it.
+/// What replaces the keys of an account whose backup key was set up once:
+/// its recovery key `secret` (one generation past that), or without it the
+/// account's keys.
 #[allow(dead_code)] // Not every test file replaces with the code.
-pub fn by_code(secret: Arc<RecoverySecret>) -> keys_sync::ByCode {
+pub fn replaced_by(with_code: bool, secret: Arc<RecoverySecret>) -> keys_sync::KeysReplacedBy {
     const FIRST_CODE_GENERATION: u32 = 1;
-    keys_sync::ByCode {
+    if !with_code {
+        return keys_sync::KeysReplacedBy::AccountKeys;
+    }
+    keys_sync::KeysReplacedBy::Code(keys_sync::ByCode {
         secret,
         generation: FIRST_CODE_GENERATION,
-    }
+    })
 }
