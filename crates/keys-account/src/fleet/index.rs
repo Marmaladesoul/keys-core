@@ -454,6 +454,41 @@ fn part_in(
     Ok(Part { records, password })
 }
 
+/// A holding to write again: what this device has of a vault's copies has
+/// changed since it last said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldingOwed {
+    pub record: FleetRecord,
+    /// What it said before claims a copy its vault file may no longer have.
+    pub takes_back: bool,
+}
+
+/// `me`'s holding of the vault `vault_id` again, if `heads` changes which
+/// copies it claims. Only ever an update: `None` where it has no holding at
+/// the vault's current epoch, or that holding is a release. It needs no key, since
+/// it seals nothing and says only what the device has merged and saved.
+#[must_use]
+pub fn plan_holding_again(
+    view: &FleetView,
+    me: &DeviceId,
+    vault_id: &VaultId,
+    heads: Heads,
+) -> Option<HoldingOwed> {
+    let vault = view.vaults.iter().find(|v| v.vault_id == *vault_id)?;
+    let said = vault
+        .current_holding(me)
+        .filter(|holding| holding.has_secrets)?;
+    let may_lack_said = heads.claims_void;
+    let record = holding(Some(vault), &vault.binding(), me, heads)?;
+    let FleetRecord::Holding(now) = &record else {
+        return None;
+    };
+    let lost_own = said.own_head.is_some() && now.own_head != said.own_head;
+    let lost_peers = (said.peer_heads.iter()).any(|head| !now.peer_heads.contains(head));
+    let takes_back = may_lack_said && (lost_own || lost_peers);
+    (takes_back || now.peer_heads != said.peer_heads).then_some(HoldingOwed { record, takes_back })
+}
+
 /// This device's holding at `binding`, unless `current` (the vault as read,
 /// if it is indexed yet) has it saying the same already. While this device
 /// has a copy of its own (`heads.own`), the holding keeps what its holding
