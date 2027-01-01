@@ -186,7 +186,7 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
     );
 }
 
-/// A node lost just as a vault moves to its new document: the vault syncs
+/// A node lost once a vault has moved to its new document: the vault syncs
 /// there over the node bound next, and the old document stays left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_lost_as_a_vault_moves_leaves_it_on_the_new_document() {

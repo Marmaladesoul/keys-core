@@ -147,7 +147,7 @@ async fn a_vault_just_indexed_here_can_be_let_go() {
     );
 }
 
-/// A node lost just as a vault is let go: the vault stays gone and its
+/// A node lost once a vault is let go: the vault stays gone and its
 /// release stands, and the account syncs on over the node bound next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_lost_as_a_vault_is_let_go_leaves_it_let_go() {

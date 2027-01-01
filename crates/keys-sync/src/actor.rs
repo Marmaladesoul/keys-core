@@ -2868,9 +2868,8 @@ impl<B: TransportBinder> Actor<B> {
         self.serving = None;
     }
 
-    /// The node is gone. Another is bound at once, unless this one and the
-    /// one before it were both lost soon after they were bound: then each
-    /// waits longer than the last.
+    /// The node is gone. Another is bound at once the first time, or if this
+    /// one had lasted. Otherwise each waits longer than the last.
     fn node_lost(&mut self) {
         if let Node::Bound { running, .. } = &self.node
             && running.bound_at.elapsed() >= self.config.tunables.node_steady_after
@@ -2879,10 +2878,8 @@ impl<B: TransportBinder> Actor<B> {
         }
         self.unbind();
         if let Some(waits) = self.quick_losses.checked_sub(1) {
-            self.node = Node::Waiting {
-                reason: WaitReason::BindFailed,
-                retry_at: Instant::now() + backoff(&self.config.tunables, waits, b"node"),
-            };
+            let delay = backoff(&self.config.tunables, waits, b"node");
+            self.wait_to_bind(WaitReason::BindFailed, delay);
         }
         self.quick_losses = self.quick_losses.saturating_add(1);
         self.node_attempt += 1;
@@ -3910,21 +3907,27 @@ impl<B: TransportBinder> Actor<B> {
             Err(reason) => {
                 let delay = backoff(&self.config.tunables, self.node_attempt, b"node");
                 self.node_attempt = self.node_attempt.saturating_add(1);
-                self.node = Node::Waiting {
-                    reason,
-                    retry_at: Instant::now() + delay,
-                };
-                self.fail_requests(VerbError::NodeUnavailable(reason));
-                for waiter in self.node_waiters.drain(..) {
-                    let _ = waiter.send(Err(VerbError::NodeUnavailable(reason)));
-                }
-                // The next bind reads them afresh.
-                answer_all(std::mem::take(&mut self.keys_waiters));
-                for slot in self.slots.values_mut() {
-                    for removal in slot.removals.drain(..) {
-                        let _ = removal.send(Ok(Removal::Pending));
-                    }
-                }
+                self.wait_to_bind(reason, delay);
+            }
+        }
+    }
+
+    /// Binds nothing until `delay` has passed, and tells whoever is waiting
+    /// for a node so.
+    fn wait_to_bind(&mut self, reason: WaitReason, delay: Duration) {
+        self.node = Node::Waiting {
+            reason,
+            retry_at: Instant::now() + delay,
+        };
+        self.fail_requests(VerbError::NodeUnavailable(reason));
+        for waiter in self.node_waiters.drain(..) {
+            let _ = waiter.send(Err(VerbError::NodeUnavailable(reason)));
+        }
+        // The next bind reads them afresh.
+        answer_all(std::mem::take(&mut self.keys_waiters));
+        for slot in self.slots.values_mut() {
+            for removal in slot.removals.drain(..) {
+                let _ = removal.send(Ok(Removal::Pending));
             }
         }
     }

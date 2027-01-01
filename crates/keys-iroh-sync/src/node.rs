@@ -1997,6 +1997,7 @@ impl IrohNode {
         let cell = Arc::clone(&self.shutdown_cell);
         let router = self.router.clone();
         let endpoint = self.endpoint.clone();
+        let doc_store = self.doc_store.clone();
         let teardown = tokio::spawn(async move {
             cell.get_or_init(|| async move {
                 // Best-effort: log but don't abort if any step fails.
@@ -2005,6 +2006,9 @@ impl IrohNode {
                 if let Err(e) = router.shutdown().await {
                     tracing::warn!(error = ?e, "router shutdown error");
                 }
+                // Stopped with the docs, unless their engine had failed: it
+                // would hold the store's file until this node is dropped.
+                drop(doc_store.shutdown().await);
                 endpoint.close().await;
             })
             .await;
@@ -2282,6 +2286,30 @@ impl IrohNode {
             .await
             .context("commit the doc store")
             .map_err(SyncError::from)
+    }
+
+    /// The doc store's own events for a doc that is open. They end when the
+    /// store's thread does, which the doc's live events outlast.
+    pub(crate) async fn store_events(
+        &self,
+        namespace: NamespaceId,
+    ) -> Result<async_channel::Receiver<iroh_docs::Event>> {
+        /// Read as they come; the store waits for a reader that falls
+        /// behind.
+        const WAITING: usize = 64;
+        let (sender, events) = async_channel::bounded(WAITING);
+        self.doc_store
+            .subscribe(namespace, sender)
+            .await
+            .context("subscribe to the doc store")
+            .map_err(SyncError::from)?;
+        Ok(events)
+    }
+
+    /// Stops the doc store's thread alone.
+    #[cfg(test)]
+    pub(crate) async fn end_doc_store(&self) {
+        drop(self.doc_store.shutdown().await);
     }
 }
 

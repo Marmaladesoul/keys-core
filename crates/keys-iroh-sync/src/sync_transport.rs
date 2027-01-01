@@ -12,8 +12,8 @@
 //! - **A listing is bounded by its query.** One exact lookup per author and
 //!   key the query names; nothing else in the doc is read.
 //! - **Events are hints.** Each doc's live events are forwarded as the
-//!   core's; a doc whose events end with the node gone reports the node
-//!   lost.
+//!   core's. A doc's events that end by themselves, its store's or the
+//!   engine's, report the node lost.
 //!
 //! Errors are typed codes only: a node's messages stay in its log.
 
@@ -277,24 +277,37 @@ impl IrohTransport {
                 .map_err(|e| self.failed("subscribing to a doc's events", &e))?;
             Box::pin(events)
         };
+        let store_events = self
+            .node
+            .store_events(namespace)
+            .await
+            .map_err(|e| self.failed("subscribing to a doc's store", &e))?;
         let sink = self.events.clone();
         let documents_ended = Arc::clone(&self.documents_ended);
         let id = DocId(*namespace.as_bytes());
         let task = tokio::spawn(async move {
-            while let Some(item) = stream.next().await {
-                // A single event that fails to decode is skipped: events are
-                // hints, and the stream carries on past it.
-                if let Ok(event) = item {
-                    sink.send(TransportEvent::Doc {
-                        doc: id,
-                        event: doc_event(event),
-                    });
+            loop {
+                tokio::select! {
+                    item = stream.next() => match item {
+                        Some(Ok(event)) => sink.send(TransportEvent::Doc {
+                            doc: id,
+                            event: doc_event(event),
+                        }),
+                        // A single event that fails to decode is skipped:
+                        // events are hints, and the stream carries on past it.
+                        Some(Err(_)) => {}
+                        None => break,
+                    },
+                    // The live events carry these too; only their end counts.
+                    event = store_events.recv() => if event.is_err() {
+                        break;
+                    },
                 }
             }
-            // A leave or drop stops this task before closing the doc, so a
-            // stream that ends here ended with the node, or with its document
-            // engine alone. Each doc's pump says so; the core listens to a
-            // node only until it is told.
+            // A leave or drop stops this task before closing the doc, so
+            // events that end here ended with the node, or with its document
+            // engine or store alone. Each doc's pump says so; the core
+            // listens to a node only until it is told.
             documents_ended.store(true, Ordering::Release);
             sink.send(TransportEvent::NodeLost);
         });
@@ -947,6 +960,20 @@ mod tests {
             Err(TransportError::NodeLost)
         );
         b.transport.list_docs().await.expect("the other goes on");
+    }
+
+    /// So does one whose doc store alone stops, under an engine that goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_whose_doc_store_ends_is_lost() {
+        let mut a = node().await;
+        a.transport.create_doc().await.expect("create");
+        a.transport.node.end_doc_store().await;
+        tokio::time::timeout(ARRIVAL, async {
+            while a.events.recv().await.expect("an event") != TransportEvent::NodeLost {}
+        })
+        .await
+        .expect("the node says it is lost");
+        assert_eq!(a.transport.list_docs().await, Err(TransportError::NodeLost));
     }
 
     /// Leaving a doc, or dropping one, doesn't read as the node's loss.

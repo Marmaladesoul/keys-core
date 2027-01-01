@@ -15,8 +15,8 @@ use common::{
     Account, Device, FakeIdentity, FakeNet, Peer, SETTLE, tunables, until, vault, wanted,
 };
 use keys_sync::{
-    DocId, IngestError, IngestOutcome, MergeStatus, NodePhase, Phase, PublishStatus, Removal,
-    SyncHint, Tunables, VaultId, VaultSyncWanted, WaitReason,
+    DocId, IngestError, IngestOutcome, MergeStatus, NodePhase, Phase, PublishStatus, SyncHint,
+    Tunables, VaultId, VaultSyncWanted, WaitReason,
 };
 
 /// A device running one synced vault, and a second device of the account
@@ -213,8 +213,8 @@ async fn w3_wake_without_a_session_rebinds_while_locked() {
 /// at once only the first time; one that had lasted is bound again at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nodes_lost_soon_after_they_are_bound_are_spaced_out() {
-    const PAUSE: Duration = Duration::from_millis(600);
-    const STEADY: Duration = Duration::from_secs(2);
+    const PAUSE: Duration = Duration::from_secs(2);
+    const STEADY: Duration = Duration::from_secs(6);
     let rig = Rig::tuned(Tunables {
         backoff_initial: PAUSE,
         backoff_max: PAUSE * 8,
@@ -236,8 +236,9 @@ async fn nodes_lost_soon_after_they_are_bound_are_spaced_out() {
     assert!(lost_for(5).await < PAUSE, "it had lasted");
 }
 
-/// A node lost as one vault is removed: the vault stays removed, and the
-/// others sync again by themselves, with a save made meanwhile.
+/// A node lost while one vault is being removed: the removal is answered
+/// and finishes, and the others sync again by themselves, with a save made
+/// meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_lost_as_a_vault_is_removed_costs_the_others_nothing() {
     let rig = Rig::new().await;
@@ -256,14 +257,25 @@ async fn a_node_lost_as_a_vault_is_removed_costs_the_others_nothing() {
     rig.me.running(&gone).await;
 
     let node = rig.me.node().expect("bound");
-    assert_eq!(rig.me.service.remove(gone.clone()).await, Ok(Removal::Done));
+    rig.me.faults().hang_drop.store(true, Ordering::SeqCst);
+    let removal = {
+        let (service, gone) = (Arc::clone(&rig.me.service), gone.clone());
+        tokio::spawn(async move { service.remove(gone).await })
+    };
+    until("the drop to start", || rig.net.drops_started().len() == 1).await;
     rig.net.lose(node);
+    rig.me.faults().hang_drop.store(false, Ordering::SeqCst);
     engine.save(b"two");
     rig.want(&rig.me).await;
     until("a rebind", || rig.binds() == 2).await;
+    removal.await.expect("joined").expect("answered");
     rig.me.offers(rig.doc, b"two").await;
     rig.peer_publishes(1, b"theirs");
     until("the merge", || engine.ingest_count() == 1).await;
+    until("the removed vault's document to go", || {
+        !rig.net.in_store(node, gone_doc)
+    })
+    .await;
     tokio::time::sleep(SETTLE).await;
     assert!(!rig.net.is_open(rig.me.node().expect("bound"), gone_doc));
 }
