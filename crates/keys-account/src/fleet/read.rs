@@ -1182,7 +1182,9 @@ impl FleetView {
                 // A replacement's secrets are the remover's; others, a
                 // current device's.
                 let sealer = match &replacing {
-                    Some(replacement) => replacement.remover().device_id(),
+                    Some(replacement) => replacement
+                        .sealed_by_remover(sealer, secrets)
+                        .then_some(*sealer)?,
                     None => self
                         .devices
                         .iter()

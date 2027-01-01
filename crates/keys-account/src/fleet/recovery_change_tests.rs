@@ -155,7 +155,7 @@ fn a_change_without_the_old_code_waits_for_a_yes_and_removes_nobody() {
     // It is where the account may be going, so a device writes no more
     // here, but everyone is still in the account.
     assert!(view.successor.is_some());
-    assert!(view.removed.is_empty());
+    assert_eq!(view.removed, []);
     assert_eq!(view.devices.len(), 3);
 
     let refused = |yes: Option<RecoveryChangeYes>| w.open(&old, &w.bob, yes.as_ref()).unwrap_err();
@@ -200,6 +200,67 @@ fn a_yes_by_the_new_code_reaches_only_the_change_that_code_made() {
     let thiefs = RecoveryChangeYes::by_new_code(&thiefs_code);
     assert!(w.open(&old, &w.bob, Some(&thiefs)).is_ok());
     assert!(!yes.is_to(&twin));
+}
+
+/// Carol, a device the change keeps, knows its document and key. She makes a
+/// change of her own to them, so her secrets are shown too, and seals Bob the
+/// right key with a ticket of hers, naming Alice as the sealer. Bob takes
+/// only what Alice, the remover of the change he says yes to, sealed.
+#[test]
+fn a_yes_takes_only_what_that_changes_remover_sealed() {
+    const CAROLS_TO_NEW_DOC: &[u8] = b"ticket-new-fleet-from-carol";
+    // Secrets are tried in order of sealer: hers first.
+    let w = std::iter::repeat_with(World::new)
+        .find(|w| w.carol.id() < w.alice.id())
+        .expect("one in two");
+    let (keys, code) = new_recovery();
+    let (mut old, _) = w.changed(&keys, &code, None);
+    let (carols_keys, carols_code) = new_recovery();
+    let carols = AccountReplacement::sign(
+        by_account_key(&w.account, &carols_code),
+        &w.identity(),
+        &w.account.recovery_public_key(),
+        &carols_keys,
+        &OLD_DOC,
+        &w.new_key,
+        &NEW_DOC,
+        &w.carol.enrolment,
+        [w.carol.id(), w.bob.id()],
+    )
+    .expect("signs");
+    let secrets = SuccessorSecrets::seal(
+        &OLD_DOC,
+        &carols.successor(),
+        &w.alice.id(),
+        &w.bob.enrolment,
+        &w.new_key,
+        CAROLS_TO_NEW_DOC,
+    )
+    .expect("seals");
+    for record in [
+        FleetRecord::AccountReplacement(Box::new(carols)),
+        FleetRecord::SuccessorSecrets(secrets),
+    ] {
+        old.push(w.old(&w.carol, &record));
+    }
+    let view = w.read_old(&old).view;
+    assert!(
+        view.successor_secrets
+            .iter()
+            .any(|(sealer, _)| *sealer == w.carol.id())
+    );
+    let opened = view
+        .open_move(
+            0,
+            w.bob.keys.sync_keys(),
+            Some(&RecoveryChangeYes::by_new_code(&code)),
+            |ticket| match ticket {
+                CAROLS_TO_NEW_DOC => Some(access(&NEW_DOC)),
+                _ => write_access(ticket),
+            },
+        )
+        .expect("follows");
+    assert_eq!(opened.ticket.as_slice(), NEW_FLEET_TICKET);
 }
 
 #[test]
@@ -294,7 +355,7 @@ fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
         );
     }
 
-    // Past any replacement ranked as high, and not past a higher one.
+    // Not past a replacement ranked as high, and past a lower one.
     let replaced = w.account.replaced().expect("rng");
     let third_key = FleetKey::generate().expect("rng");
     let elsewhere = |old: &[FleetEntry], old_code| {
@@ -320,9 +381,11 @@ fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
     let (waiting, _) = w.changed(&other_keys, &other_code, None);
     let (by_key, _) = w.lost_with(w.before(), &replaced, None);
     let (by_code, _) = w.lost(w.before(), &replaced);
-    for old in [&waiting, &by_key, &by_code] {
+    for old in [&by_key, &by_code] {
         assert_eq!(elsewhere(old, None), Err(RemovalRefused::MovedOn));
     }
+    // A waiting change moved nobody on, whoever made it.
+    assert_eq!(elsewhere(&waiting, None), Ok(()));
     assert_eq!(
         elsewhere(&by_code, Some(&w.recovery)),
         Err(RemovalRefused::MovedOn)
@@ -371,7 +434,7 @@ fn a_change_has_one_byte_form_and_counts_only_with_both_signatures() {
             |bytes: &[u8]| FleetRecord::decode(FleetKind::AccountReplacement, bytes, &identity);
         assert_eq!(decode(&bytes), Ok(record));
         // Any byte of the new recovery key or of either signature changed,
-        // or the change passed off as an ordinary replacement, is refused.
+        // or another authority named, is refused.
         let authority_at =
             SIGNING_PUBLIC_KEY_BYTES + KEM_PUBLIC_BYTES + crate::enrolment::ENROLMENT_BYTES;
         let survivors_at = bytes.len() - crate::fleet::successor::SUCCESSOR_BYTES - 2 - 32;
@@ -386,9 +449,9 @@ fn a_change_has_one_byte_form_and_counts_only_with_both_signatures() {
             authority_at + 1 + 32,
             survivors_at - 1,
         ] {
-            let mut changed = bytes.clone();
-            changed[at] ^= 1;
-            assert!(!authorised(&changed), "byte {at}");
+            let mut altered = bytes.clone();
+            altered[at] ^= 1;
+            assert!(!authorised(&altered), "byte {at}");
         }
     }
 }

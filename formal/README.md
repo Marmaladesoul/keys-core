@@ -415,7 +415,7 @@ The world (`ChangeWorld` in `protocol.pvl`): the attacker has the old account ke
 Assumed or argued, not proven:
 
 - **The user types the new code they were given**, and not one somebody else hands them. The yes is as good as that.
-- **Ranking.** A change waiting for a yes ranks below every other replacement, and one it is refused for can be answered with any of those; the fleet read's rule, tested in `keys-account`.
+- **Ranking.** A change waiting for a yes ranks below every other replacement, and one it is refused for can be answered with any of those; the fleet read's rule, tested in `keys-account`. So a yes is no defence against whoever else holds the old account key: an ordinary replacement that key signs still outranks the change, and a tombstone it signs stops the remover's secrets counting. Both stop the change being followed and neither leads a device to a recovery key the user didn't make; the old recovery code answers both.
 - **The classical break** isn't asked about separately: nothing here rests on a document's secret, which the attacker has, and no signature falls to it.
 
 ## The backup, as modelled
