@@ -110,6 +110,9 @@
 //! keeps it recoverable until the user discards it), and drops the ids it
 //! kept, and the mirror unless it holds something the file doesn't; if none
 //! does, it leaves the copy in place. Then it ends the run.
+//! `--release-if-held` does the same through `release_if_held_elsewhere`:
+//! only a device that says it holds this one's present copy may hear the
+//! release.
 //!
 //! Every run that has taken its part acts on a switch-off another device
 //! wrote for it, as a client does with no one asked: once the core's
@@ -311,7 +314,7 @@ pub struct Serve {
     /// something the file doesn't, and delete the mirror otherwise, and
     /// `sync.doc`; or, if no other device still has a copy, leave them all in
     /// place. Then end the run.
-    pub release: bool,
+    pub release: Option<Release>,
     /// Sign the indexed vault an epoch on a document nobody syncs it on,
     /// with the account identity key alone (no move proof).
     pub move_vault_unproven: Option<UnprovenEpoch>,
@@ -858,7 +861,7 @@ async fn serve_until_stopped(
         if took_part && switching.settle(serve, service, &mut session).await? {
             return Ok(());
         }
-        if serve.release
+        if let Some(asked) = serve.release
             && !released
             && matches!(
                 service.status(VAULT_ID.to_owned())?.phase,
@@ -866,7 +869,7 @@ async fn serve_until_stopped(
             )
             && (serve.index_vault || matches!(reported.fleet, Some(FleetVault::Indexed { .. })))
         {
-            if release(serve, service, &mut session).await? {
+            if release(serve, service, asked, &mut session).await? {
                 return Ok(());
             }
             released = true;
@@ -1074,6 +1077,7 @@ struct Reported {
     fleet: Option<FleetVault>,
     switches: Option<String>,
     copy_elsewhere: Option<bool>,
+    copy_up_to_date_elsewhere: Option<bool>,
     /// This device's id, once its keys are there to read it from.
     me: Option<Vec<u8>>,
     /// The successor epoch of a removal the read shows of this device.
@@ -1143,16 +1147,24 @@ impl Reported {
             self.switches = switches;
         }
         // A device yet to take its first copy has none to compare.
-        let elsewhere = if serve.vault.exists() {
-            copy_elsewhere(serve, service)?
+        let last_copy = if serve.vault.exists() {
+            last_copy(serve, service)?
         } else {
             None
         };
+        let elsewhere = last_copy.as_ref().map(is_elsewhere);
         if elsewhere != self.copy_elsewhere {
             if let Some(elsewhere) = elsewhere {
                 println!("fleet: copy elsewhere={elsewhere}");
             }
             self.copy_elsewhere = elsewhere;
+        }
+        let up_to_date = last_copy.as_ref().map(is_up_to_date_elsewhere);
+        if up_to_date != self.copy_up_to_date_elsewhere {
+            if let Some(up_to_date) = up_to_date {
+                println!("fleet: copy up-to-date elsewhere={up_to_date}");
+            }
+            self.copy_up_to_date_elsewhere = up_to_date;
         }
         if self.me.is_none() {
             self.me = device_id_at(&serve.device).ok();
@@ -1189,7 +1201,17 @@ impl Reported {
     }
 }
 
-/// Lets the vault go through the core's `release_and_remove`, asking again
+/// How the run is asked to let its vault go.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Release {
+    /// Once any other current device holds the release.
+    Here,
+    /// Once one that says it holds this device's present copy does.
+    IfHeldElsewhere,
+}
+
+/// Lets the vault go through the core's `release_and_remove` (or
+/// `release_if_held_elsewhere`), asking again
 /// while the fleet hasn't been read enough, as a client does, then keeps
 /// the copy aside: only once the call returns, so only once another device
 /// says it holds the release. If by the read since no other device still
@@ -1199,12 +1221,22 @@ impl Reported {
 async fn release(
     serve: &Serve,
     service: &SyncService,
+    asked: Release,
     session: &mut Option<Session>,
 ) -> Result<bool> {
     ensure_place_aside(serve)?;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let released = loop {
-        match service.release_and_remove(VAULT_ID.to_owned()).await {
+        let answer = match asked {
+            Release::Here => service.release_and_remove(VAULT_ID.to_owned()).await,
+            Release::IfHeldElsewhere => {
+                let present_head = copy_head(fs::read(&serve.vault)?);
+                service
+                    .release_if_held_elsewhere(VAULT_ID.to_owned(), present_head)
+                    .await
+            }
+        };
+        match answer {
             Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(SYNC_POLL).await;
             }
@@ -1215,7 +1247,8 @@ async fn release(
         Ok(removal) => {
             println!("serve: released ({removal:?})");
             let mirror_needed = close_let_go(serve, service, session.take()).await?;
-            if copy_elsewhere(serve, service)?.context("the fleet lists no such vault")? {
+            let last_copy = last_copy(serve, service)?.context("the fleet lists no such vault")?;
+            if is_elsewhere(&last_copy) {
                 keep_copy_aside(serve, mirror_needed)?;
             } else {
                 println!("serve: copy kept, no other device has one");
@@ -1229,9 +1262,25 @@ async fn release(
     }
 }
 
-/// Whether another device has a copy of the vault by the latest fleet read,
-/// if that lists the vault this device names.
-fn copy_elsewhere(serve: &Serve, service: &SyncService) -> Result<Option<bool>> {
+/// Whether another device has a copy of the vault.
+fn is_elsewhere(last_copy: &FleetLastCopy) -> bool {
+    !matches!(last_copy, FleetLastCopy::OnlyHere)
+}
+
+/// Whether another device has this device's present copy of the vault.
+fn is_up_to_date_elsewhere(last_copy: &FleetLastCopy) -> bool {
+    matches!(
+        last_copy,
+        FleetLastCopy::Elsewhere {
+            up_to_date_elsewhere: true,
+            ..
+        }
+    )
+}
+
+/// Where the vault's other copies are by the latest fleet read, if that
+/// lists the vault this device names.
+fn last_copy(serve: &Serve, service: &SyncService) -> Result<Option<FleetLastCopy>> {
     let (Some(read), Some(id)) = (service.account_status().read, named(&serve.device)?) else {
         return Ok(None);
     };
@@ -1243,7 +1292,7 @@ fn copy_elsewhere(serve: &Serve, service: &SyncService) -> Result<Option<bool>> 
         device_keys(&serve.device)?.device_id(),
         copy_head(fs::read(&serve.vault)?),
     )?;
-    Ok(Some(!matches!(last_copy, FleetLastCopy::OnlyHere)))
+    Ok(Some(last_copy))
 }
 
 /// Adopts each changed KDF setting the core says to adopt without asking,

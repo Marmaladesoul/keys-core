@@ -211,6 +211,7 @@ sync-lifecycle-rekey-vouched.sh 296
 sync-lifecycle-rekey.sh 101
 sync-lifecycle-release-both.sh 105
 sync-lifecycle-release-held.sh 87
+sync-lifecycle-release-if-held.sh 238
 sync-lifecycle-release-just-indexed.sh 93
 sync-lifecycle-release-locked.sh 70
 sync-lifecycle-release.sh 173

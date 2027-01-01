@@ -198,8 +198,9 @@ pub enum VerbError {
     /// No other current device said it holds the release, or the fleet
     /// document couldn't be read whole after one did, before the deadline;
     /// or by that read none that did counts any more (removed, or, for
-    /// [`SyncService::release_switched_off`], no longer vouching). Nothing
-    /// was removed. The release stands; the vault keeps
+    /// [`SyncService::release_switched_off`] and
+    /// [`SyncService::release_if_held_elsewhere`], no longer vouching).
+    /// Nothing was removed. The release stands; the vault keeps
     /// syncing until it is asked again.
     #[error("no other device has the release yet")]
     ReleaseUnseen,
@@ -236,7 +237,8 @@ pub enum VerbError {
     #[error(transparent)]
     SwitchIntent(#[from] SwitchIntentRefused),
     /// A vault switched off for this device isn't let go yet
-    /// ([`crate::switch`]).
+    /// ([`crate::switch`]), or one let go here only if it's held elsewhere
+    /// isn't.
     #[error(transparent)]
     SwitchOff(#[from] SwitchOffRefused),
     /// A friendship can't be made, joined or ended as asked
@@ -692,6 +694,40 @@ impl<B: TransportBinder> SyncService<B> {
         self.ask(|reply| Input::Release {
             vault,
             asked: ReleaseAsked::Here,
+            reply,
+        })
+        .await
+    }
+
+    /// Lets `vault` go from this device as [`Self::release_and_remove`]
+    /// does, but only while another device holds `present_head` (the content
+    /// hash of this device's present copy): for a client that tells the user
+    /// the vault stays on their other devices. Such a device must say so by
+    /// the account's latest complete fleet read, only such a device is asked
+    /// to hold the release, and one that answered must say so still by the
+    /// read begun after it did. A device that never held the vault can't
+    /// answer for one that does.
+    ///
+    /// It is that device's word as far as it has reached this one: it may
+    /// have let its own copy go since, or already, with its word of that
+    /// still on its way, which nothing here can tell. So the client still
+    /// keeps this copy as after [`Self::release_and_remove`]. And it is of
+    /// `present_head` alone: don't change the vault while this waits.
+    ///
+    /// # Errors
+    /// [`VerbError::SwitchOff`] with
+    /// [`SwitchOffRefused::NotUpToDateElsewhere`] (nothing was written),
+    /// else as for [`Self::release_and_remove`];
+    /// [`VerbError::ReleaseUnseen`] also if no device that answered vouches
+    /// for the copy any more.
+    pub async fn release_if_held_elsewhere(
+        &self,
+        vault: VaultId,
+        present_head: HeadHash,
+    ) -> Result<Removal, VerbError> {
+        self.ask(|reply| Input::Release {
+            vault,
+            asked: ReleaseAsked::HereIfHeldElsewhere { present_head },
             reply,
         })
         .await

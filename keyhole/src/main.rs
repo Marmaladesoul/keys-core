@@ -2006,6 +2006,10 @@ enum Command {
         /// --index-vault, at once), then keep the copy aside and end the run.
         #[arg(long)]
         release: bool,
+        /// As --release, but only while another device says it holds this
+        /// device's present copy.
+        #[arg(long, conflicts_with = "release")]
+        release_if_held: bool,
         /// With the account identity key alone, sign the vault the account
         /// indexes (by its id kept here) a next epoch on a document nobody
         /// syncs it on, with no holder's proof of the move: what whoever
@@ -2581,6 +2585,7 @@ async fn main() -> Result<()> {
             fill_devices,
             fill_vaults,
             release,
+            release_if_held,
             move_vault_unproven,
             exhaust_vault_epoch,
             fresh,
@@ -2662,7 +2667,11 @@ async fn main() -> Result<()> {
                 index_vault,
                 fill_devices,
                 fill_vaults,
-                release,
+                release: match (release, release_if_held) {
+                    (true, _) => Some(sync_serve::Release::Here),
+                    (_, true) => Some(sync_serve::Release::IfHeldElsewhere),
+                    _ => None,
+                },
                 move_vault_unproven: match (move_vault_unproven, exhaust_vault_epoch) {
                     (true, _) => Some(sync_serve::UnprovenEpoch::Next),
                     (_, true) => Some(sync_serve::UnprovenEpoch::Highest),

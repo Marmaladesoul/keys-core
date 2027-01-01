@@ -729,9 +729,9 @@ pub enum SyncVerbError {
     SwitchIntentRefused {
         reason: crate::sync_switch::SyncSwitchIntentRefused,
     },
-    /// A vault switched off for this device isn't let go yet; nothing was
-    /// written.
-    #[error("letting the switched-off vault go was refused: {reason:?}")]
+    /// A vault switched off for this device, or let go only if it's held
+    /// elsewhere, isn't let go yet; nothing was written.
+    #[error("letting the vault go was refused: {reason:?}")]
     SwitchOffRefused {
         reason: crate::sync_switch::SyncSwitchOffRefused,
     },
