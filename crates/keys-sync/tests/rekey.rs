@@ -2399,7 +2399,7 @@ async fn a_vault_left_out_is_put_back_whoever_signed_the_replacement() {
         let (a_id, b_id) = (p.da.fleet_id(), p.db.fleet_id());
         let moved = once_read(|| {
             let mut run = lost_or_stolen(&p, &p.a, vec![b_id], &new_account, Vec::new());
-            run.recovery = run.recovery.filter(|_| with_code);
+            run.by = common::replaced_by(with_code, p.account.recovery_secret());
             p.a.service.lost_or_stolen(run)
         })
         .await
