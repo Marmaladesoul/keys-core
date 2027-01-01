@@ -416,6 +416,7 @@ Assumed or argued, not proven:
 
 - **The user types the new code they were given**, and not one somebody else hands them. The yes is as good as that.
 - **Ranking.** A change waiting for a yes ranks below every other replacement, and one it is refused for can be answered with any of those; the fleet read's rule, tested in `keys-account`. So a yes is no defence against whoever else holds the old account key: an ordinary replacement that key signs still outranks the change, and a tombstone it signs stops the remover's secrets counting. Both stop the change being followed and neither leads a device to a recovery key the user didn't make; the old recovery code answers both.
+- **The new code's backup key.** The device making the change writes the backup key binding the new recovery key signed into the new document, and a device that follows takes its backup key from there, having no code to make it from. It is the binding `backup/` models, checked as it is there, under the recovery key `change-authenticity.pv` shows the device followed to; a reader also takes only one signed for the identity key the document is read under. The two models aren't joined.
 - **The classical break** isn't asked about separately: nothing here rests on a document's secret, which the attacker has, and no signature falls to it.
 
 ## The backup, as modelled

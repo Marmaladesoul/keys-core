@@ -44,6 +44,16 @@
 //! document as that identity's, and once unlocked takes up the new account
 //! keys ([`FleetSuccession::take_up_account_keys`]).
 //!
+//! **A new recovery code** is such a replacement under a new code
+//! ([`FleetSuccession::plan_new_recovery_code`]; [`NewRecoveryCode`] has how
+//! the code is made). A device follows it with
+//! [`FleetSuccession::follow_move`], which [`FleetSuccession::follow`]
+//! isn't: it learns the new recovery key too
+//! ([`FollowedFleet::new_recovery`]) and takes its backup key from the new
+//! document ([`FleetSuccession::new_backup_key`]) instead of carrying its own.
+//!
+//! [`NewRecoveryCode`]: crate::NewRecoveryCode
+//!
 //! **Removed.** A device whose read lists it among
 //! [`FleetReadResult::removed`] has been removed, unless the read's
 //! [`FleetReadResult::replacement`] is the recovery key's
@@ -66,9 +76,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use keys_account::fleet::{
-    self, CodeAuthority, FleetRecord, FleetView, LeftOutVault, LostOrStolenPlan,
-    MAX_FLEET_TICKET_BYTES, MovedFrom, NewAccount, NewFleet, NotTheOldDocument, RekeyedVault,
-    RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
+    self, CodeAuthority, FleetRecord, FleetView, FollowedSuccessor, LeftOutVault, LostOrStolenPlan,
+    MAX_FLEET_TICKET_BYTES, MovedFrom, NewAccount, NewFleet, NewRecovery, NotTheOldDocument,
+    RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_account::{DeviceEnrolment, WriteAccess, next_sequence};
@@ -83,6 +93,7 @@ use crate::backup::{AccountKeysReplacement, BackupKey, code_link_generation};
 #[cfg(doc)]
 use crate::fleet::FleetReplacementAuthority;
 use crate::fleet::{FleetKey, SealedFleetEntry, vault_id};
+use crate::new_recovery_code::{CheckedRecoveryCode, NewRecoveryCodeYes};
 use crate::pairing::{PairingAccountKeys, kem_public_or};
 use crate::vault_secrets::new_factors;
 
@@ -126,10 +137,12 @@ impl From<SuccessorRefused> for AccountFfiError {
         match refused {
             SuccessorRefused::NoSuccessor => Self::FleetSuccessorNone,
             SuccessorRefused::Stale { .. } => Self::FleetSuccessorStale,
-            // A change of the recovery key isn't followed over this seam.
-            SuccessorRefused::NothingOpens
-            | SuccessorRefused::ChangesRecoveryKey
-            | SuccessorRefused::NeedsYes => Self::FleetSuccessorNotOpened,
+            // What `follow` says of a change of the recovery code: it isn't
+            // for a caller that keeps the recovery key it has.
+            SuccessorRefused::NothingOpens | SuccessorRefused::ChangesRecoveryKey => {
+                Self::FleetSuccessorNotOpened
+            }
+            SuccessorRefused::NeedsYes => Self::FleetSuccessorNeedsYes,
         }
     }
 }
@@ -292,6 +305,45 @@ impl FleetSuccession {
         })
     }
 
+    /// Plans a replacement of the account's keys with `plan`, one of the
+    /// crate's two planners, from what every such plan takes.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_replacement(
+        &self,
+        me: Arc<DeviceSyncKeys>,
+        my_enrolment: &[u8],
+        account: &PairingAccountKeys,
+        survivors: &[Vec<u8>],
+        new_key: Arc<FleetKey>,
+        new_ticket: Vec<u8>,
+        rekeyed: Vec<RekeyedVaultInput>,
+        plan: impl FnOnce(
+            &Remover<'_>,
+            &[DeviceId],
+            &NewFleet<'_>,
+            &[RekeyedVault<'_>],
+        ) -> Result<LostOrStolenPlan, RemovalRefused>,
+    ) -> Result<Arc<FleetLostOrStolenPlan>, AccountFfiError> {
+        let my_enrolment = own_enrolment(
+            my_enrolment,
+            &account.inner.identity_public_key(),
+            &me.inner.device_id(),
+        )?;
+        let survivors = ids(survivors)?;
+        let inputs = self.removal_inputs(&new_key, new_ticket, rekeyed, Vec::new())?;
+        let plan = plan(
+            &Remover {
+                account: &account.inner,
+                enrolment: &my_enrolment,
+            },
+            &survivors,
+            &inputs.new_fleet(&new_key),
+            &inputs.rekeyed()?,
+        )?;
+        let writes = self.writes(me, new_key, inputs.new_doc_id);
+        Ok(Arc::new(FleetLostOrStolenPlan { plan, writes }))
+    }
+
     /// What a planned removal or replacement seals its records with.
     fn writes(
         &self,
@@ -428,18 +480,45 @@ pub struct FollowedFleet {
     pub ticket: Vec<u8>,
     /// The account's new identity key, if the account's keys were replaced
     /// (Lost or Stolen): store it in place of the old one, and read the new
-    /// document as that identity's (the recovery key stays). Once the app is
-    /// unlocked, take up the new account keys from the new document
+    /// document as that identity's, under the recovery key this device has
+    /// unless `new_recovery` gives another. Once the app is unlocked, take up the new account keys from the new document
     /// ([`FleetSuccession::take_up_account_keys`]).
     pub new_identity: Option<Vec<u8>>,
     /// The new account encryption key the replacement signed, beside
     /// `new_identity`: keep it until the new account keys are taken up,
     /// which must hold exactly it.
     pub new_encryption: Option<Vec<u8>>,
+    /// The account's new recovery key, if the recovery code changed with the
+    /// keys: store it in place of the old one with `new_identity`, and read
+    /// the new document under both.
+    pub new_recovery: Option<Vec<u8>>,
     /// The replacement itself, beside `new_identity`: carry the backup key
     /// past it ([`AccountKeysReplacement::carry_backup_key`]) and store it
-    /// with the new identity key.
+    /// with the new identity key. With `new_recovery` there is nothing to
+    /// carry: take the new one from the new document
+    /// ([`FleetSuccession::new_backup_key`]).
     pub replacement: Option<Arc<AccountKeysReplacement>>,
+}
+
+impl From<FollowedSuccessor> for FollowedFleet {
+    fn from(followed: FollowedSuccessor) -> Self {
+        let replacement = followed.replacement;
+        Self {
+            epoch: followed.epoch,
+            doc_id: followed.doc_id.to_vec(),
+            key: FleetKey::wrap(followed.key),
+            ticket: followed.ticket.to_vec(),
+            new_identity: replacement.as_ref().map(|r| r.identity().to_vec()),
+            new_encryption: replacement
+                .as_ref()
+                .map(|r| r.encryption().as_bytes().to_vec()),
+            new_recovery: replacement
+                .as_ref()
+                .and_then(|r| r.new_recovery())
+                .map(|recovery| recovery.to_vec()),
+            replacement: replacement.map(|r| AccountKeysReplacement::wrap(Arc::from(r))),
+        }
+    }
 }
 
 #[uniffi::export]
@@ -740,33 +819,114 @@ impl FleetSuccession {
                 Ok::<_, AccountFfiError>((secret, generation))
             })
             .transpose()?;
-        let my_enrolment = own_enrolment(
+        let new_account = NewAccount {
+            keys: &new_account.inner,
+            recovery: recovery.as_ref().map(|(secret, generation)| CodeAuthority {
+                secret,
+                generation: *generation,
+            }),
+        };
+        self.plan_replacement(
+            me,
             &my_enrolment,
-            &account.inner.identity_public_key(),
-            &me.inner.device_id(),
-        )?;
-        let survivors = ids(&survivors)?;
-        let inputs = self.removal_inputs(&new_key, new_ticket, rekeyed, Vec::new())?;
-        let plan = fleet::plan_lost_or_stolen(
-            &self.view,
-            &Remover {
-                account: &account.inner,
-                enrolment: &my_enrolment,
-            },
-            &NewAccount {
-                keys: &new_account.inner,
-                recovery: recovery.as_ref().map(|(secret, generation)| CodeAuthority {
-                    secret,
-                    generation: *generation,
-                }),
-            },
+            &account,
             &survivors,
-            &inputs.new_fleet(&new_key),
-            &inputs.rekeyed()?,
-            write_access,
-        )?;
-        let writes = self.writes(me, new_key, inputs.new_doc_id);
-        Ok(Arc::new(FleetLostOrStolenPlan { plan, writes }))
+            new_key,
+            new_ticket,
+            rekeyed,
+            |by, survivors, new_fleet, rekeyed| {
+                fleet::plan_lost_or_stolen(
+                    &self.view,
+                    by,
+                    &new_account,
+                    survivors,
+                    new_fleet,
+                    rekeyed,
+                    write_access,
+                )
+            },
+        )
+    }
+
+    /// Plans changing the account's recovery code to `new_code`, which the
+    /// person has typed back, and its keys with it
+    /// ([`CheckedRecoveryCode::new_account`], stored before anything is
+    /// written). The rest is as for [`Self::plan_lost_or_stolen`]: this
+    /// device and `survivors` stay and every other device is removed, and
+    /// every vault this device holds and can open is re-keyed. Everyone the
+    /// account verified is left out, to be verified again: show
+    /// [`Self::people_left_out`] of the new account first.
+    ///
+    /// With `old_code`, as the user typed it, every device kept follows by
+    /// itself. Without it (`None`) each asks its user for the new code first,
+    /// and until then the old code still stands there and outranks this.
+    ///
+    /// The backup key starts again under the new code: store the plan's
+    /// ([`FleetLostOrStolenPlan::new_backup_key`]) with the new account keys.
+    /// Backups written before open with the old code only.
+    ///
+    /// # Errors
+    /// As [`Self::plan_lost_or_stolen`] but never
+    /// [`AccountFfiError::RemovalBackupKeyNotVouched`];
+    /// [`AccountFfiError::RemovalNotTheRecoveryKey`] if `old_code` isn't this
+    /// account's, or `new_code` is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_new_recovery_code(
+        &self,
+        me: Arc<DeviceSyncKeys>,
+        my_enrolment: Vec<u8>,
+        account: Arc<PairingAccountKeys>,
+        old_code: Option<String>,
+        new_code: Arc<CheckedRecoveryCode>,
+        survivors: Vec<Vec<u8>>,
+        new_key: Arc<FleetKey>,
+        new_ticket: Vec<u8>,
+        rekeyed: Vec<RekeyedVaultInput>,
+    ) -> Result<Arc<FleetLostOrStolenPlan>, AccountFfiError> {
+        let old_code = old_code
+            .map(|code| {
+                let code = Zeroizing::new(code);
+                keys_account::check_recovery_code(&code, &account.inner.recovery_public_key())
+                    .map_err(|_| AccountFfiError::RemovalNotTheRecoveryKey)
+            })
+            .transpose()?;
+        let new_recovery = NewRecovery {
+            keys: new_code.account(),
+            new_code: new_code.secret(),
+            old_code: old_code.as_ref(),
+        };
+        self.plan_replacement(
+            me,
+            &my_enrolment,
+            &account,
+            &survivors,
+            new_key,
+            new_ticket,
+            rekeyed,
+            |by, survivors, new_fleet, rekeyed| {
+                fleet::plan_recovery_change(
+                    &self.view,
+                    by,
+                    &new_recovery,
+                    survivors,
+                    new_fleet,
+                    rekeyed,
+                    write_access,
+                )
+            },
+        )
+    }
+
+    /// The account's backup key under the new recovery code that this
+    /// document was moved to, from a read of it as the new account: store it
+    /// in place of this device's own, which the old code signed. `None` until
+    /// it arrives, and in a document the account came to under the code it
+    /// had.
+    #[must_use]
+    pub fn new_backup_key(&self) -> Option<Arc<BackupKey>> {
+        self.view
+            .backup_key()
+            .map(|binding| BackupKey::wrap(binding.clone().into()))
     }
 
     /// The account's replacement keys sealed for this device (`me`, with its
@@ -776,7 +936,7 @@ impl FleetSuccession {
     /// this document is read as (`account_identity`), its new encryption
     /// key (`account_encryption`, from [`FollowedFleet::new_encryption`]),
     /// under `account_recovery`, the recovery key this device already
-    /// holds. Store their stored form in place of the old account keys.
+    /// holds, or [`FollowedFleet::new_recovery`] where the code changed. Store their stored form in place of the old account keys.
     /// `None`: none here for this device, or none opens.
     ///
     /// # Errors
@@ -847,7 +1007,7 @@ impl FleetSuccession {
     /// [`AccountFfiError::FleetSuccessorStale`] if it doesn't replace the
     /// account's keys and its epoch isn't above `accepted_epoch`;
     /// [`AccountFfiError::FleetSuccessorNotOpened`] if it changes the
-    /// account's recovery key, which this never follows, or if
+    /// account's recovery code ([`Self::follow_move`] follows that), or if
     /// nothing a current device sealed opens for this device to the key and
     /// ticket the successor names: not yet (they arrive apart from the
     /// successor), or not for this device. Neither ever means the
@@ -858,26 +1018,34 @@ impl FleetSuccession {
         accepted_epoch: u64,
         me: Arc<DeviceSyncKeys>,
     ) -> Result<FollowedFleet, AccountFfiError> {
-        let followed = self
+        Ok(self
             .view
-            .open_successor(accepted_epoch, &me.inner, write_access)?;
-        Ok(FollowedFleet {
-            epoch: followed.epoch,
-            doc_id: followed.doc_id.to_vec(),
-            key: FleetKey::wrap(followed.key),
-            ticket: followed.ticket.to_vec(),
-            new_identity: followed
-                .replacement
-                .as_ref()
-                .map(|replacement| replacement.identity().to_vec()),
-            new_encryption: followed
-                .replacement
-                .as_ref()
-                .map(|replacement| replacement.encryption().as_bytes().to_vec()),
-            replacement: followed
-                .replacement
-                .map(|replacement| AccountKeysReplacement::wrap(Arc::from(replacement))),
-        })
+            .open_successor(accepted_epoch, &me.inner, write_access)?
+            .into())
+    }
+
+    /// As [`Self::follow`], and following a change of the account's recovery
+    /// code too, for a caller that stores the new recovery key
+    /// ([`FollowedFleet::new_recovery`]). One the old code signed is
+    /// followed locked or not, without a `yes`. One it didn't waits for the
+    /// user's `yes` to it here; anything else that moves the account from
+    /// this document outranks it, and is followed without one.
+    ///
+    /// # Errors
+    /// As [`Self::follow`], and [`AccountFfiError::FleetSuccessorNeedsYes`]
+    /// if a change waits for a yes and `yes` isn't to one waiting here: ask,
+    /// and until then stay, syncing nothing.
+    pub fn follow_move(
+        &self,
+        accepted_epoch: u64,
+        me: Arc<DeviceSyncKeys>,
+        yes: Option<Arc<NewRecoveryCodeYes>>,
+    ) -> Result<FollowedFleet, AccountFfiError> {
+        let yes = yes.as_deref().map(NewRecoveryCodeYes::inner);
+        Ok(self
+            .view
+            .open_move(accepted_epoch, &me.inner, yes, write_access)?
+            .into())
     }
 
     /// What this device (`me`) says again in the account's new fleet
@@ -1058,7 +1226,8 @@ impl FleetRemovalPlan {
     }
 }
 
-/// What Lost or Stolen writes, sealed by the device running it.
+/// What Lost or Stolen, or a change of the recovery code, writes, sealed by
+/// the device running it.
 #[derive(uniffi::Object)]
 pub struct FleetLostOrStolenPlan {
     plan: LostOrStolenPlan,

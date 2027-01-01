@@ -1832,6 +1832,10 @@ enum Command {
         /// signs the replacement.
         #[arg(long)]
         recovery_code: Option<PathBuf>,
+        /// Change the recovery code too: make a new one, leave it in this
+        /// file and type it back from there.
+        #[arg(long)]
+        new_recovery_code: Option<PathBuf>,
         #[arg(long)]
         rendezvous: PathBuf,
         /// A device whose run to wait for, by name.
@@ -1886,6 +1890,14 @@ enum Command {
         /// name: the new document no longer has it.
         #[arg(long = "written-off")]
         written_off: Vec<String>,
+        /// A file holding the new recovery code, typed here: the user's yes
+        /// to a change of the code.
+        #[arg(long)]
+        new_recovery_code: Option<PathBuf>,
+        /// Wait to be asked about a change of the recovery code, and stay on
+        /// the old document.
+        #[arg(long)]
+        asks: bool,
     },
     /// Remove Device, on the removed device: the device kept in `dir` reads
     /// the old fleet document until it is removed, says so and can't follow.
@@ -2454,12 +2466,14 @@ async fn main() -> Result<()> {
             dir,
             keep,
             recovery_code,
+            new_recovery_code,
             rendezvous,
             awaiting,
         } => {
             let options = account_removal::LostOptions {
                 keep,
                 recovery_code: recovery_code.as_deref(),
+                new_recovery_code: new_recovery_code.as_deref(),
                 rendezvous,
                 awaiting,
             };
@@ -2489,8 +2503,18 @@ async fn main() -> Result<()> {
             serving,
             locked,
             written_off,
+            new_recovery_code,
+            asks,
         } => {
-            return account_removal::follow(dir, rendezvous, serving, *locked, written_off).await;
+            let options = account_removal::FollowOptions {
+                rendezvous,
+                serving,
+                locked: *locked,
+                written_off,
+                new_recovery_code: new_recovery_code.as_deref(),
+                asks: *asks,
+            };
+            return account_removal::follow(dir, &options).await;
         }
         Command::AccountRemovedWatch {
             dir,

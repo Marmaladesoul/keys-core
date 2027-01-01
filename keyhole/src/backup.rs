@@ -131,6 +131,14 @@ pub(crate) fn store_new(
     Ok(())
 }
 
+/// Stores `key`, the one a new recovery code starts again with, in `dir` in
+/// place of the old code's.
+pub(crate) fn renew(dir: &Path, who: &str, key: &BackupKey) -> Result<()> {
+    write_whole(dir, BACKUP_KEY_FILE, &key.stored_form())?;
+    println!("{who}: backup-key renewed");
+    Ok(())
+}
+
 /// The backup key stored in `dir`, if it has one.
 pub(crate) fn stored(dir: &Path) -> Result<Option<Arc<BackupKey>>> {
     if !dir.join(BACKUP_KEY_FILE).exists() {
@@ -534,7 +542,7 @@ pub fn choose(code_file: &Path, files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn read_code(code_file: &Path) -> Result<String> {
+pub(crate) fn read_code(code_file: &Path) -> Result<String> {
     fs::read_to_string(code_file).with_context(|| format!("reading {}", code_file.display()))
 }
 

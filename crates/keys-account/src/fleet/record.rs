@@ -26,6 +26,7 @@
 
 use crate::signature::Signature;
 use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
+use keys_pairing::backup::{BINDING_BYTES, BackupKeyBinding};
 use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId};
 use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::vault_seal::{
@@ -141,6 +142,7 @@ pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
         FleetKind::PersonRemoved => people::MAX_REMOVED_BYTES,
         FleetKind::FriendshipLink => friendship_link::MAX_LINK_BYTES,
         FleetKind::VaultPassword => password::PASSWORD_RECORD_BYTES,
+        FleetKind::BackupKey => BINDING_BYTES,
     }
 }
 
@@ -152,7 +154,9 @@ pub enum RecordError {
     /// Not the record's byte form, or not its one canonical form.
     #[error("not a fleet record")]
     Malformed,
-    /// A record the account identity key makes, not signed by it.
+    /// A record the account identity key makes, not signed by it; or a
+    /// backup key the account's recovery key didn't sign for that identity
+    /// key.
     #[error("not signed by the account")]
     NotAccountSigned,
     /// An enrolment signed by the account that carries no request of the
@@ -638,6 +642,12 @@ pub enum FleetRecord {
     PersonRemoved(PersonRemoved),
     FriendshipLink(FriendshipLink),
     VaultPassword(Box<VaultPassword>),
+    /// The account's backup key under a new recovery code, which the device
+    /// that changed the code ([`super::plan_recovery_change`]) leaves in the
+    /// new document for the others: none of them has the code to make it
+    /// from. It goes no further than that document, since a device keeps it
+    /// once read.
+    BackupKey(Box<BackupKeyBinding>),
 }
 
 impl FleetRecord {
@@ -667,13 +677,14 @@ impl FleetRecord {
             Self::PersonRemoved(_) => FleetKind::PersonRemoved,
             Self::FriendshipLink(_) => FleetKind::FriendshipLink,
             Self::VaultPassword(_) => FleetKind::VaultPassword,
+            Self::BackupKey(_) => FleetKind::BackupKey,
         }
     }
 
     /// Whether the account makes this record, so it counts on its
     /// signature whoever writes it: the identity key's, or for a
-    /// replacement the recovery key's (which a reader checks, knowing the
-    /// account). An enrolment also carries its device's signature, which
+    /// replacement or a backup key the recovery key's (which a reader
+    /// checks, knowing the account). An enrolment also carries its device's signature, which
     /// [`DeviceEnrolment::open`] checks.
     #[must_use]
     pub fn is_the_accounts(&self) -> bool {
@@ -689,6 +700,7 @@ impl FleetRecord {
                 | Self::AccountReplacement(_)
                 | Self::PersonRemoved(_)
                 | Self::FriendshipLink(_)
+                | Self::BackupKey(_)
         )
     }
 
@@ -701,7 +713,7 @@ impl FleetRecord {
             Self::Enrolment(enrolment) => slot.extend_from_slice(enrolment.device_id().as_bytes()),
             Self::Tombstone(tombstone) => slot.extend_from_slice(tombstone.device_id.as_bytes()),
             Self::VaultEpoch(epoch) => slot.extend_from_slice(&epoch.vault_id()),
-            Self::DeviceInfo(_) => {}
+            Self::DeviceInfo(_) | Self::BackupKey(_) => {}
             Self::DeviceName(name) => slot.extend_from_slice(name.device_id.as_bytes()),
             Self::VaultLook(look) => slot.extend_from_slice(&look.vault_id),
             Self::Holding(holding) => slot.extend_from_slice(&holding.vault_id),
@@ -823,13 +835,16 @@ impl FleetRecord {
             Self::PersonRemoved(removed) => removed.encode(&mut out),
             Self::FriendshipLink(link) => link.encode(&mut out)?,
             Self::VaultPassword(password) => password.encode(&mut out),
+            Self::BackupKey(binding) => out.extend_from_slice(&binding.to_bytes()),
         }
         debug_assert!(out.len() <= max_record_bytes(self.kind()));
         Ok(out)
     }
 
     /// Reads a record of `kind` from `payload`, checking the account
-    /// identity key's signature on the records it makes.
+    /// identity key's signature on the records it makes. The recovery key's,
+    /// on a replacement or a backup key, is the reader's to check
+    /// ([`super::read_fleet`]).
     ///
     /// # Errors
     /// [`RecordError`] if it isn't the record's canonical byte form, or an
@@ -936,6 +951,14 @@ impl FleetRecord {
             }
             FleetKind::VaultPassword => {
                 Self::VaultPassword(Box::new(VaultPassword::decode(&mut reader)?))
+            }
+            FleetKind::BackupKey => {
+                let binding = BackupKeyBinding::from_bytes(reader.rest())
+                    .map_err(|_| RecordError::Malformed)?;
+                if binding.identity() != *identity {
+                    return Err(RecordError::NotAccountSigned);
+                }
+                Self::BackupKey(Box::new(binding))
             }
         };
         Ok(record)

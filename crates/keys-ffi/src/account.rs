@@ -157,11 +157,16 @@ pub enum AccountFfiError {
     #[error("the fleet document's successor is older than this device's")]
     FleetSuccessorStale,
     /// Nothing sealed for the successor opens for this device: not yet, or
-    /// not for it. Or the successor changes the account's recovery key, which
-    /// isn't followed here. Whether the device was removed is the read's
-    /// `removed`.
+    /// not for it. Or the successor changes the account's recovery code, which
+    /// `FleetSuccession::follow` doesn't follow. Whether the device was
+    /// removed is the read's `removed`.
     #[error("the fleet document's successor doesn't open for this device")]
     FleetSuccessorNotOpened,
+    /// The account's recovery code was changed without the old one, and the
+    /// user hasn't said yes to it on this device, or not to any change
+    /// waiting here.
+    #[error("the change of the recovery code waits for the user's yes")]
+    FleetSuccessorNeedsYes,
     /// This device's statement sequences in the document are used up.
     #[error("this device's sequences in the document are used up")]
     FleetSequencesUsedUp,
@@ -231,7 +236,8 @@ pub enum AccountFfiError {
     RemovalVaultGivenTwice,
     /// Lost or Stolen: the recovery code isn't this account's (check it
     /// first with [`PairingAccountKeys::check_recovery_code`]), or the new
-    /// account keys aren't new keys under it.
+    /// account keys aren't new keys under it. Changing the recovery code: the
+    /// old code isn't this account's, or the new one is.
     #[error("the recovery code isn't this account's")]
     RemovalNotTheRecoveryKey,
     /// Lost or Stolen with the recovery code: the backup key given doesn't

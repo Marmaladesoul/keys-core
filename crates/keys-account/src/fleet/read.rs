@@ -112,6 +112,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use keys_pairing::FleetKey;
+use keys_pairing::backup::BackupKeyBinding;
 use keys_pairing::fleet_key::ENTRY_KEY_BYTES;
 use keys_pairing::hybrid::{KeyId, KeyRole};
 use keys_pairing::keys::{
@@ -921,7 +922,8 @@ pub struct FleetView {
     /// entry, as [`FleetRead::kept`] keeps), in ascending order of device id:
     /// the devices a replacement can name as remaining.
     pub enrolled: Vec<DeviceEnrolment>,
-    /// Every record the account identity key made that a reader keeps, a
+    /// Every record the account made that a reader keeps
+    /// ([`FleetRecord::is_the_accounts`]), a
     /// removed device's enrolment included: what a device replacing the
     /// document copies into the new one.
     pub account_records: Vec<FleetRecord>,
@@ -1202,6 +1204,17 @@ impl FleetView {
                 })
             })
             .ok_or(SuccessorRefused::NothingOpens)
+    }
+
+    /// The account's backup key under the recovery code it changed to on its
+    /// way to this document, if the record is here: what a device that
+    /// followed that change keeps in place of its own.
+    #[must_use]
+    pub fn backup_key(&self) -> Option<&BackupKeyBinding> {
+        self.account_records.iter().find_map(|record| match record {
+            FleetRecord::BackupKey(binding) => Some(&**binding),
+            _ => None,
+        })
     }
 
     /// The changes of the recovery key leaving this document that wait for
@@ -1669,6 +1682,11 @@ fn open_all(
                 if !replacement.is_authorised(&account.identity, &account.recovery) =>
             {
                 refused.push(refusal(&entry, FleetRefused::ReplacementNotAuthorised));
+            }
+            Ok((_, FleetRecord::BackupKey(binding)))
+                if !binding.is_signed_by(&account.recovery) =>
+            {
+                refused.push(refusal(&entry, RecordError::NotAccountSigned.into()));
             }
             Ok((statement, record)) => opened.push(Opened {
                 entry,

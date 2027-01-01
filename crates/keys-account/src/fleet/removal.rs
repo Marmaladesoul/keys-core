@@ -443,7 +443,7 @@ pub fn plan_removal(
     let another = |device: &DeviceId| remains(device) && *device != by.enrolment.device_id();
 
     // The new document: the successor that names it, the account's own
-    // records (all but older successors, the epochs being replaced, what is
+    // records (all but older successors, a backup key, the epochs being replaced, what is
     // of a device no longer here, and the ends of invites nothing could bring
     // back), the tombstone, which a device
     // that follows copies into the old document if it isn't there yet, the
@@ -458,6 +458,7 @@ pub fn plan_removal(
             .filter(|record| match record {
                 FleetRecord::FleetSuccessor(_)
                 | FleetRecord::AccountReplacement(_)
+                | FleetRecord::BackupKey(_)
                 | FleetRecord::Tombstone(_)
                 | FleetRecord::PersonRemoved(_) => false,
                 FleetRecord::Enrolment(enrolment) => {
