@@ -23,7 +23,7 @@ use keys_pairing::AccountKeys;
 use keys_pairing::FleetKey;
 use keys_sync::state_file::{Loaded, load, store};
 use keys_sync::{
-    AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, LostOrStolen,
+    AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, KeysReplacedBy, LostOrStolen,
     MAX_BYTES_BY_OTHERS, MAX_BYTES_PER_KNOWN_WRITER, MAX_BYTES_PER_READ,
     MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, MAX_WRITERS_TAKEN_FIRST, NodeId, RemoveDevice,
     RemoveDeviceError, RoundEnd, SyncHint, TakePart, Tunables, VerbError,
@@ -150,6 +150,18 @@ impl Fleet {
         new_account: &Arc<AccountKeys>,
         with_recovery: bool,
     ) -> Result<FleetMove, RemoveDeviceError> {
+        let signed = common::replaced_by(with_recovery, self.account.recovery_secret());
+        self.replace_keys(by, survivors, new_account, signed).await
+    }
+
+    /// [`Self::lost_or_stolen`], signed by `signed`.
+    async fn replace_keys(
+        &self,
+        by: usize,
+        survivors: &[usize],
+        new_account: &Arc<AccountKeys>,
+        signed: KeysReplacedBy,
+    ) -> Result<FleetMove, RemoveDeviceError> {
         self.peers[by]
             .service
             .lost_or_stolen(LostOrStolen {
@@ -159,7 +171,7 @@ impl Fleet {
                     .collect(),
                 account: self.account.keys(),
                 new_account: Arc::clone(new_account),
-                recovery: with_recovery.then(|| common::by_code(self.account.recovery_secret())),
+                by: signed,
                 my_enrolment: self.devices[by].enrolment.clone(),
                 rekeyed: Vec::new(),
             })
@@ -1296,6 +1308,61 @@ async fn lost_or_stolen_cut_short_finishes_on_the_same_new_document_when_asked_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_code_the_old_one_signed_is_followed_and_named_with_its_recovery_key() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, b, c) = (&fleet.peers[0], &fleet.peers[1], &fleet.peers[2]);
+    let (keys, new_code) = AccountKeys::generate().expect("rng");
+    let (keys, recovery) = (Arc::new(keys), new_code.public_key());
+    let signed = KeysReplacedBy::NewCode {
+        old: fleet.account.recovery_secret(),
+        new: Arc::new(new_code),
+    };
+    let moved = fleet
+        .replace_keys(0, &[1], &keys, signed)
+        .await
+        .expect("replaced");
+
+    until("b to follow without a question", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &moved))
+    })
+    .await;
+    assert!(waiting_move(c).is_none());
+    let followed = waiting_move(b).expect("waits");
+    for m in [&moved, &followed] {
+        assert_eq!(m.new_recovery(), Some(recovery));
+        let backup_key = m.new_backup_key.as_ref().expect("the new code's");
+        assert_eq!(backup_key.identity(), keys.identity_public_key());
+    }
+
+    for peer in [a, b] {
+        // Never on to the new document trusting the old code.
+        let under_old_code = fleet.config_of(&moved);
+        assert_eq!(
+            peer.service.set_account(Some(under_old_code.clone())).await,
+            Err(VerbError::MoveInFlight)
+        );
+        assert!(waiting_move(peer).is_some_and(|m| same_move(&m, &moved)));
+        peer.service
+            .set_account(Some(AccountConfig {
+                recovery,
+                ..under_old_code
+            }))
+            .await
+            .expect("named");
+        until("the new document to be read", || {
+            waiting_move(peer).is_none()
+                && peer.service.account_status().read.is_some_and(|r| {
+                    r.view.doc_id == moved.doc.0
+                        && r.view.epoch == Some(moved.epoch)
+                        && r.view.devices.len() == 2
+                })
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_or_stolen_under_another_devices_enrolment_is_refused() {
     let net = FakeNet::default();
     let fleet = Fleet::of(&net, 2).await;
@@ -1306,7 +1373,7 @@ async fn lost_or_stolen_under_another_devices_enrolment_is_refused() {
             survivors: Vec::new(),
             account: fleet.account.keys(),
             new_account: replaced(&fleet),
-            recovery: Some(common::by_code(fleet.account.recovery_secret())),
+            by: common::replaced_by(true, fleet.account.recovery_secret()),
             my_enrolment: fleet.devices[1].enrolment.clone(),
             rekeyed: Vec::new(),
         })
@@ -1524,7 +1591,7 @@ async fn lost_or_stolen_keeping_a_tombstoned_survivor_runs_past_a_flood() {
                 survivors: vec![survivor.fleet_id()],
                 account: fleet.account.keys(),
                 new_account: Arc::clone(&new_account),
-                recovery: Some(common::by_code(fleet.account.recovery_secret())),
+                by: common::replaced_by(true, fleet.account.recovery_secret()),
                 my_enrolment: fleet.devices[0].enrolment.clone(),
                 rekeyed: Vec::new(),
             })
@@ -1827,7 +1894,7 @@ async fn lost_or_stolen_under_account_keys_already_replaced_is_refused() {
                 survivors: vec![fleet.devices[0].fleet_id()],
                 account: fleet.account.keys(),
                 new_account: replaced(&fleet),
-                recovery: with_recovery.then(|| common::by_code(fleet.account.recovery_secret())),
+                by: common::replaced_by(with_recovery, fleet.account.recovery_secret()),
                 my_enrolment: fleet.devices[1].enrolment.clone(),
                 rekeyed: Vec::new(),
             })
@@ -2110,7 +2177,7 @@ async fn lost_or_stolen_keeping_a_device_whose_enrolment_it_never_read_is_refuse
             survivors: vec![unread.fleet_id()],
             account: fleet.account.keys(),
             new_account,
-            recovery: Some(common::by_code(fleet.account.recovery_secret())),
+            by: common::replaced_by(true, fleet.account.recovery_secret()),
             my_enrolment: fleet.devices[0].enrolment.clone(),
             rekeyed: Vec::new(),
         })

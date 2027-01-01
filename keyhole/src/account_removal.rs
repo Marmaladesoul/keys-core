@@ -1146,7 +1146,7 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
 
 /// Makes a new recovery code, leaves it on `paper` and types it back from
 /// there, as the person changing the code does.
-fn write_down(who: &str, paper: &Path) -> Result<Arc<CheckedRecoveryCode>> {
+pub(crate) fn write_down(who: &str, paper: &Path) -> Result<Arc<CheckedRecoveryCode>> {
     let new = NewRecoveryCode::make()?;
     let (Some(dir), Some(name)) = (paper.parent(), paper.file_name().and_then(|n| n.to_str()))
     else {

@@ -23,6 +23,11 @@
 //! the new account keys and keeps them (`account.keys.new`) before calling,
 //! as a client does, so a run asked again carries on with the same keys.
 //!
+//! With `--new-recovery-code` too, it changes the account's recovery code:
+//! it makes the new one, leaves it in that file and types it back from there
+//! before calling, and the new account keys are the ones made with it. A run
+//! asked again reads the code back from the file.
+//!
 //! Every run takes up a move the service reports, as a client does: a
 //! move run here, or one another device ran that the service followed on
 //! its own. It names the new fleet key and document (and, after Lost or
@@ -48,8 +53,9 @@ use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 
 use keys_ffi::{
-    DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetVaultHere, PairingAccountKeys, SyncAccount,
-    SyncFleetMove, SyncRekeyedVault, SyncRemovalRefused, SyncService, SyncVerbError,
+    CheckedRecoveryCode, DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetVaultHere,
+    PairingAccountKeys, SyncAccount, SyncFleetMove, SyncRekeyedVault, SyncRemovalRefused,
+    SyncService, SyncVerbError,
 };
 
 use crate::account::{
@@ -277,6 +283,8 @@ pub struct LostOrStolenArgs {
     pub keep: Vec<PathBuf>,
     /// The file holding the account's recovery code, if the user has it.
     pub recovery_code: Option<PathBuf>,
+    /// The file to leave a new recovery code in, if the code changes.
+    pub new_recovery_code: Option<PathBuf>,
     /// Re-key the vault the account indexes, for this device and those kept
     /// but for `leave_out`.
     pub rekey: bool,
@@ -287,10 +295,11 @@ pub struct LostOrStolenArgs {
 
 /// Says which vaults and which People Lost or Stolen would leave out, as a
 /// client does before it starts, and how many of the devices that stay hold
-/// each vault.
+/// each vault. `account` is the keys the account is left with.
 async fn print_left_out(
     service: &SyncService,
     dir: &Path,
+    account: Arc<PairingAccountKeys>,
     vault: &str,
     rekeyed: Option<&Vec<u8>>,
     survivors: &[Vec<u8>],
@@ -323,7 +332,7 @@ async fn print_left_out(
     }
     let people = fleet.succession.people_left_out(
         DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?,
-        PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?,
+        account,
         survivors.to_vec(),
     )?;
     for person in people {
@@ -352,18 +361,20 @@ pub async fn lost_or_stolen(
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let listed: Vec<Vec<u8>> = survivors.iter().cloned().chain([me]).collect();
     wait_until_listed(service, &listed, args.recovery_code.is_some(), deadline).await?;
-    print_left_out(service, dir, vault, rekeyed.as_ref(), &survivors).await?;
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let (new_account, new_code) = new_keys(dir, &account, args.new_recovery_code.as_deref())?;
+    print_left_out(
+        service,
+        dir,
+        Arc::clone(&new_account),
+        vault,
+        rekeyed.as_ref(),
+        &survivors,
+    )
+    .await?;
     let rekeyed = RekeyedTo {
         vault_id: rekeyed,
         new_password: None,
-    };
-    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    let new_account = if dir.join(NEW_ACCOUNT_FILE).exists() {
-        PairingAccountKeys::from_stored(read(dir, NEW_ACCOUNT_FILE)?)?
-    } else {
-        let replaced = account.replaced()?;
-        write_secret(dir, NEW_ACCOUNT_FILE, &replaced.stored_form())?;
-        replaced
     };
     let recovery_code = args
         .recovery_code
@@ -384,18 +395,33 @@ pub async fn lost_or_stolen(
     // Minted once, so asking again finishes the same replacement.
     let keyfile = new_keyfile()?;
     loop {
-        match service
-            .lost_or_stolen(
-                survivors.clone(),
-                Arc::clone(&account),
-                Arc::clone(&new_account),
-                recovery_code.clone(),
-                backup_key.clone(),
-                my_enrolment.clone(),
-                rekeyed_vaults(&rekeyed, &keyfile, &members),
-            )
-            .await
-        {
+        let (survivors, account) = (survivors.clone(), Arc::clone(&account));
+        let (enrolment, rekeyed) = (
+            my_enrolment.clone(),
+            rekeyed_vaults(&rekeyed, &keyfile, &members),
+        );
+        let ran = if let Some(new_code) = &new_code {
+            let old_code = recovery_code
+                .clone()
+                .context("a new recovery code without the old one")?;
+            let new_code = Arc::clone(new_code);
+            service
+                .change_recovery_code(survivors, account, old_code, new_code, enrolment, rekeyed)
+                .await
+        } else {
+            service
+                .lost_or_stolen(
+                    survivors,
+                    account,
+                    Arc::clone(&new_account),
+                    recovery_code.clone(),
+                    backup_key.clone(),
+                    enrolment,
+                    rekeyed,
+                )
+                .await
+        };
+        match ran {
             Ok(moved) => {
                 println!(
                     "serve: lost or stolen epoch={} with-code={}",
@@ -410,6 +436,34 @@ pub async fn lost_or_stolen(
             Err(error) => bail!("lost or stolen refused ({error:?})"),
         }
     }
+}
+
+/// The keys to replace `account` with, kept in `dir` from before the call,
+/// and the new recovery code they are under, left in `paper`, if it changes.
+fn new_keys(
+    dir: &Path,
+    account: &PairingAccountKeys,
+    paper: Option<&Path>,
+) -> Result<(Arc<PairingAccountKeys>, Option<Arc<CheckedRecoveryCode>>)> {
+    if dir.join(NEW_ACCOUNT_FILE).exists() {
+        let kept = PairingAccountKeys::from_stored(read(dir, NEW_ACCOUNT_FILE)?)?;
+        let code = paper
+            .map(|paper| {
+                let typed = crate::backup::read_code(paper)?;
+                anyhow::Ok(CheckedRecoveryCode::again(Arc::clone(&kept), typed)?)
+            })
+            .transpose()?;
+        return Ok((kept, code));
+    }
+    let code = paper
+        .map(|paper| crate::account_removal::write_down("serve", paper))
+        .transpose()?;
+    let keys = match &code {
+        Some(code) => code.new_account(),
+        None => account.replaced()?,
+    };
+    write_secret(dir, NEW_ACCOUNT_FILE, &keys.stored_form())?;
+    Ok((keys, code))
 }
 
 /// A move that replaced the account's keys, named, whose account keys this
@@ -456,12 +510,15 @@ pub async fn take_up_move(
         return Ok(false);
     };
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    let recovery = account.public_keys().recovery;
+    let old_recovery = account.public_keys().recovery;
     // Stored before the move is named: only until then is a device that
     // stops handed the replacement again.
-    if let Some(replacement) = &moved.replacement {
-        crate::backup::carry(dir, "serve", replacement, &recovery)?;
+    if let Some(key) = &moved.new_backup_key {
+        crate::backup::renew(dir, "serve", key)?;
+    } else if let Some(replacement) = &moved.replacement {
+        crate::backup::carry(dir, "serve", replacement, &old_recovery)?;
     }
+    let recovery = moved.new_recovery.clone().unwrap_or(old_recovery);
     let identity = moved
         .new_identity
         .clone()
@@ -479,6 +536,9 @@ pub async fn take_up_move(
         moved.epoch,
         hex(&moved.doc_id)
     );
+    if moved.new_recovery.is_some() {
+        println!("serve: follows a new recovery code");
+    }
     if moved.new_identity.is_none() {
         store_move(dir, &moved.fleet_key, &moved.doc_id)?;
         return Ok(true);

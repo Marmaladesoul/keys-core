@@ -134,7 +134,8 @@ pub use status::{
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
 };
 pub use succession::{
-    ByCode, FleetMove, LostOrStolen, RekeyedVaultInput, RemoveDevice, RemoveDeviceError,
+    ByCode, FleetMove, KeysReplacedBy, LostOrStolen, RekeyedVaultInput, RemoveDevice,
+    RemoveDeviceError,
 };
 pub use switch::{
     SwitchOffRefused, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused,

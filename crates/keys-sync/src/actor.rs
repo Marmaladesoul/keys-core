@@ -2150,16 +2150,21 @@ impl<B: TransportBinder> Actor<B> {
                 return Err(VerbError::DocInUse);
             }
         }
-        // The move waiting for the client, named: it is taken up.
+        // The move waiting for the client, named: it is taken up. One to a
+        // new recovery code named under the old would leave this device
+        // trusting a code the account has left.
         let taken_up = match (&self.account, account) {
-            (Some(slot), Some(config)) if config.recovery == slot.config.recovery => {
-                match &slot.moving {
-                    Moving::Ready(moved) if moved.moved.named_by(config, &slot.config.identity) => {
-                        Some(((**moved).clone(), slot.config.doc))
-                    }
-                    _ => None,
+            (Some(slot), Some(config)) => match &slot.moving {
+                Moving::Ready(moved) if moved.moved.named_by(config, &slot.config) => {
+                    Some(((**moved).clone(), slot.config.doc))
                 }
-            }
+                Moving::Ready(moved)
+                    if moved.moved.new_recovery().is_some() && config.doc == moved.moved.doc =>
+                {
+                    return Err(VerbError::MoveInFlight);
+                }
+                _ => None,
+            },
             _ => None,
         };
         let same = match (&mut self.account, account) {

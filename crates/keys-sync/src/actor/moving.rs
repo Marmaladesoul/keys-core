@@ -704,9 +704,12 @@ impl<B: TransportBinder> Actor<B> {
         else {
             return;
         };
-        let Ok(followed) = read.view.open_successor(
+        // A new recovery code the old one signed is followed as any other
+        // move; one that waits for the user's yes isn't.
+        let Ok(followed) = read.view.open_move(
             succession::epoch_at(&read.view, accepted),
             &ctx.device,
+            None,
             |ticket| ctx.transport.write_access(ticket),
         ) else {
             return;

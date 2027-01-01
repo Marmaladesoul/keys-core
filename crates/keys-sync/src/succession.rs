@@ -31,6 +31,12 @@
 //! the read's, which the old identity key can make clash. The move it
 //! returns carries the new identity.
 //!
+//! **A new recovery code** is the same run, with the old code's signature and
+//! the new one's ([`KeysReplacedBy::NewCode`]): the new keys are under the
+//! new recovery key, and the move carries it and the backup key that starts
+//! again under it. The other devices follow it as they follow any
+//! replacement the recovery key signed.
+//!
 //! # Following
 //!
 //! A read of the fleet document that names a successor this device opens
@@ -47,9 +53,11 @@
 //! Either way the move ends as a [`FleetMove`] in the account's status: the
 //! new document, its key, its epoch, and under Lost or Stolen the
 //! replacement of the account's keys, with the new identity key. The client
-//! first carries its backup key past that replacement and stores it, then
+//! first carries its backup key past that replacement and stores it (or
+//! stores the move's, under a new recovery code), then
 //! names the move ([`crate::SyncService::set_account`]
-//! with the new document, key and identity), and only once that returns
+//! with the new document, key and identity, and the new recovery key if it
+//! has one), and only once that returns
 //! `Ok` stores them in place of the old ones. Naming the very move is what
 //! makes the core take it up, accepting its epoch, and the call returns
 //! only once that is on disk. Until the client has stored the move it still
@@ -68,11 +76,13 @@ use std::time::Duration;
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
     AccountReplacement, CodeAuthority, DeviceId as FleetDeviceId, FleetRead,
-    FleetRecord as AccountRecord, FleetView, FollowedSuccessor, LeftOutVault, MovedFrom,
-    NewAccount, NewFleet, RekeyedVault, RemovalRefused, Remover, ReplacementAuthority,
-    VaultId as FleetVaultId, carry_over, plan_lost_or_stolen, plan_removal,
+    FleetRecord as AccountRecord, FleetView, FollowedSuccessor, LeftOutVault, LostOrStolenPlan,
+    MovedFrom, NewAccount, NewFleet, NewRecovery, RekeyedVault, RemovalRefused, Remover,
+    ReplacementAuthority, VaultId as FleetVaultId, carry_over, plan_lost_or_stolen,
+    plan_recovery_change, plan_removal,
 };
-use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
+use keys_pairing::backup::BackupKeyBinding;
+use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, PasswordKey, VaultFactors};
 use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey, RecoverySecret};
 use zeroize::Zeroizing;
@@ -100,6 +110,10 @@ pub struct FleetMove {
     /// keys sealed to this device there hold exactly its keys, and it is
     /// what the client carries its backup key past.
     pub replacement: Option<Arc<AccountReplacement>>,
+    /// The account's backup key under its new recovery code, if the move
+    /// changes the code: what the client stores in place of its own, which
+    /// goes no further than the old code.
+    pub new_backup_key: Option<Arc<BackupKeyBinding>>,
 }
 
 impl fmt::Debug for FleetMove {
@@ -113,25 +127,48 @@ impl fmt::Debug for FleetMove {
 }
 
 impl FleetMove {
-    /// Whether `config` names this move: its document, under its key, as
-    /// its identity (`identity` when the move keeps the account's).
-    pub(crate) fn named_by(
-        &self,
-        config: &AccountConfig,
-        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
-    ) -> bool {
+    /// Whether `config` names this move, waiting for the account `from`: its
+    /// document, under its key, as its identity and its recovery key
+    /// (`from`'s where the move keeps them).
+    pub(crate) fn named_by(&self, config: &AccountConfig, from: &AccountConfig) -> bool {
         // One document has one key: the key's check of the document tells
         // two keys apart without comparing secrets.
         config.doc == self.doc
             && config.fleet_key.successor_check(&self.doc.0)
                 == self.fleet_key.successor_check(&self.doc.0)
-            && config.identity == self.new_identity().unwrap_or(*identity)
+            && config.identity == self.new_identity().unwrap_or(from.identity)
+            && config.recovery == self.new_recovery().unwrap_or(from.recovery)
     }
 
     /// The account's new identity public key, if Lost or Stolen replaced it.
     #[must_use]
     pub fn new_identity(&self) -> Option<[u8; SIGNING_PUBLIC_KEY_BYTES]> {
         self.replacement.as_ref().map(|keys| keys.identity())
+    }
+
+    /// The account's new recovery public key, if the move changes its
+    /// recovery code.
+    #[must_use]
+    pub fn new_recovery(&self) -> Option<[u8; RECOVERY_PUBLIC_KEY_BYTES]> {
+        self.replacement.as_ref()?.new_recovery()
+    }
+}
+
+/// The account as named once it has moved from `from` to the document `doc`
+/// under `fleet_key`, by `replacement` if that replaced its keys.
+fn moved_config(
+    from: &AccountConfig,
+    replacement: Option<&AccountReplacement>,
+    fleet_key: FleetKey,
+    doc: DocId,
+) -> AccountConfig {
+    AccountConfig {
+        identity: replacement.map_or(from.identity, AccountReplacement::identity),
+        recovery: replacement
+            .and_then(AccountReplacement::new_recovery)
+            .unwrap_or(from.recovery),
+        fleet_key: Arc::new(fleet_key),
+        doc,
     }
 }
 
@@ -195,21 +232,45 @@ impl ByCode {
     }
 }
 
-/// What Lost or Stolen takes: the devices the user chose to remain (this
-/// one remains whether named or not), the account's keys and their
-/// replacement, the recovery key from the code the user typed with the
-/// generation it raises (`None` for a user without it), this device's own
+/// What signs a replacement of the account's keys.
+pub enum KeysReplacedBy {
+    /// The keys being replaced, for a user without the recovery code.
+    AccountKeys,
+    /// The recovery code, which stays the account's.
+    Code(ByCode),
+    /// The recovery code `old`, which the code `new` takes the place of: the
+    /// account's new keys are under it. The caller has had `new` typed back.
+    NewCode {
+        old: Arc<RecoverySecret>,
+        new: Arc<RecoverySecret>,
+    },
+}
+
+impl KeysReplacedBy {
+    /// Whether the account's recovery code signs it.
+    fn recovery_key(&self) -> bool {
+        match self {
+            Self::AccountKeys => false,
+            Self::Code(_) | Self::NewCode { .. } => true,
+        }
+    }
+}
+
+/// What Lost or Stolen and a new recovery code take: the devices the user
+/// chose to remain (this one remains whether named or not), the account's
+/// keys and their replacement, what signs that, this device's own
 /// enrolment as it stored it when it paired (a user-present act, so the app
 /// is unlocked), and the vaults it re-keys. Every other vault is left out of
 /// the account's new document.
 pub struct LostOrStolen {
     pub survivors: Vec<FleetDeviceId>,
     pub account: Arc<AccountKeys>,
-    /// The account's new keys (`AccountKeys::replaced`), stored by the
+    /// The account's new keys (`AccountKeys::replaced`, or those made with a
+    /// new recovery code), stored by the
     /// client before calling: asking again with the same keys finishes the
     /// same replacement.
     pub new_account: Arc<AccountKeys>,
-    pub recovery: Option<ByCode>,
+    pub by: KeysReplacedBy,
     pub my_enrolment: DeviceEnrolment,
     /// Every vault this device holds and can open. One the old document
     /// doesn't let it re-key is left out like one it doesn't hold.
@@ -220,7 +281,7 @@ impl fmt::Debug for LostOrStolen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LostOrStolen")
             .field("survivors", &self.survivors.len())
-            .field("recovery", &self.recovery.is_some())
+            .field("recovery", &self.by.recovery_key())
             .field("rekeyed", &self.rekeyed.len())
             .finish_non_exhaustive()
     }
@@ -381,7 +442,7 @@ impl Asked {
             Self::LostOrStolen(request) => MoveKind::LostOrStolen {
                 identity: Box::new(request.new_account.identity_public_key()),
                 survivors: request.survivors.iter().copied().collect(),
-                with_recovery: request.recovery.is_some(),
+                with_recovery: request.by.recovery_key(),
             },
         };
         MoveKey {
@@ -717,8 +778,23 @@ struct MovePlan {
     replacement: Option<Arc<AccountReplacement>>,
     old_doc: Vec<AccountRecord>,
     new_doc: Vec<AccountRecord>,
+    /// The backup key under a new recovery code.
+    new_backup_key: Option<Arc<BackupKeyBinding>>,
     /// The vaults it leaves out, under Lost or Stolen.
     left_out: Vec<LeftOutVault>,
+}
+
+impl From<LostOrStolenPlan> for MovePlan {
+    fn from(plan: LostOrStolenPlan) -> Self {
+        Self {
+            epoch: plan.epoch,
+            replacement: Some(Arc::new(plan.replacement)),
+            old_doc: plan.old_doc,
+            new_doc: plan.new_doc,
+            new_backup_key: plan.new_backup_key.map(Arc::new),
+            left_out: plan.left_out,
+        }
+    }
 }
 
 /// A move planned: the new fleet document, the plan, the new key and the
@@ -896,32 +972,49 @@ fn plan_asked(
                 replacement: None,
                 old_doc: plan.old_doc,
                 new_doc: plan.new_doc,
+                new_backup_key: None,
                 left_out: Vec::new(),
             }
         }
         Asked::LostOrStolen(request) => {
-            let plan = plan_lost_or_stolen(
+            let remover = Remover {
+                account: &request.account,
+                enrolment: me,
+            };
+            let ordinary = |recovery| NewAccount {
+                keys: &request.new_account,
+                recovery,
+            };
+            let replacing = match &request.by {
+                KeysReplacedBy::AccountKeys => ordinary(None),
+                KeysReplacedBy::Code(code) => ordinary(Some(code.authority())),
+                KeysReplacedBy::NewCode { old: old_code, new } => {
+                    let plan = plan_recovery_change(
+                        &old.view,
+                        &remover,
+                        &NewRecovery {
+                            keys: &request.new_account,
+                            new_code: new,
+                            old_code: Some(old_code),
+                        },
+                        &request.survivors,
+                        new_fleet,
+                        rekeyed,
+                        write_access,
+                    )?;
+                    return Ok(plan.into());
+                }
+            };
+            plan_lost_or_stolen(
                 &old.view,
-                &Remover {
-                    account: &request.account,
-                    enrolment: me,
-                },
-                &NewAccount {
-                    keys: &request.new_account,
-                    recovery: request.recovery.as_ref().map(ByCode::authority),
-                },
+                &remover,
+                &replacing,
                 &request.survivors,
                 new_fleet,
                 rekeyed,
                 write_access,
-            )?;
-            MovePlan {
-                epoch: plan.epoch,
-                replacement: Some(Arc::new(plan.replacement)),
-                old_doc: plan.old_doc,
-                new_doc: plan.new_doc,
-                left_out: plan.left_out,
-            }
+            )?
+            .into()
         }
     })
 }
@@ -972,15 +1065,7 @@ async fn fill_new_doc<T: Transport>(
         key: new_key,
         vault_docs,
     } = planned;
-    let config = AccountConfig {
-        identity: plan
-            .replacement
-            .as_ref()
-            .map_or(old_config.identity, |replacement| replacement.identity()),
-        recovery: old_config.recovery,
-        fleet_key: Arc::new(new_key),
-        doc: new_doc,
-    };
+    let config = moved_config(&old_config, plan.replacement.as_deref(), new_key, new_doc);
     let last = ctx.write(&config, &plan.new_doc, None).await?;
     let known = known_writers(ctx, &old);
     let new = ctx
@@ -1000,6 +1085,7 @@ async fn fill_new_doc<T: Transport>(
                 fleet_key: config.fleet_key,
                 epoch: plan.epoch,
                 replacement: plan.replacement,
+                new_backup_key: plan.new_backup_key,
             },
             last_sequence: last,
         },
@@ -1011,7 +1097,8 @@ async fn fill_new_doc<T: Transport>(
 
 /// Follows a successor this device opened in `old`, read as `old_config`
 /// names the account: joins the new document, reads it until it is at the
-/// successor's epoch with this device current there, and writes this
+/// successor's epoch with this device current there (and the new recovery
+/// code's backup key is there, if it follows to one), and writes this
 /// device's own word into it (`me`, its enrolment).
 pub(crate) async fn follow<T: Transport>(
     ctx: &Ctx<T>,
@@ -1037,14 +1124,10 @@ pub(crate) async fn follow<T: Transport>(
     if doc.0 != doc_id {
         return Err(VerbError::Transport(TransportError::InvalidTicket));
     }
-    let config = AccountConfig {
-        identity: replacement
-            .as_ref()
-            .map_or(old_config.identity, |replacement| replacement.identity()),
-        recovery: old_config.recovery,
-        fleet_key: Arc::new(key),
-        doc,
-    };
+    let config = moved_config(old_config, replacement.as_deref(), key, doc);
+    let new_code = replacement
+        .as_ref()
+        .is_some_and(|replacement| replacement.new_recovery().is_some());
     let me_id = me.device_id();
     let known = known_writers(ctx, old);
     let new = ctx
@@ -1055,8 +1138,14 @@ pub(crate) async fn follow<T: Transport>(
                     .devices
                     .iter()
                     .any(|device| device.enrolment.device_id() == me_id)
+                && (!new_code || read.view.backup_key().is_some())
         })
         .await?;
+    let new_backup_key = new
+        .view
+        .backup_key()
+        .filter(|_| new_code)
+        .map(|key| Arc::new(key.clone()));
     // Of this device's word, only what is newer than its own copy here is
     // carried (see `carry_over`), so following again never buries what it
     // has said here since. Its writes here go above what it has written
@@ -1086,6 +1175,7 @@ pub(crate) async fn follow<T: Transport>(
                 fleet_key: config.fleet_key,
                 epoch,
                 replacement: replacement.map(Arc::from),
+                new_backup_key,
             },
             last_sequence: last,
         },

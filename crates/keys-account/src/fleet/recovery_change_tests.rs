@@ -397,6 +397,11 @@ fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
     for begun_with in [None, Some(&w.recovery)] {
         let (begun, _) = w.changed(&keys, &code, begun_with);
         assert!(w.plan_change(&begun, &keys, &code, begun_with).is_ok());
+        // The old code turning up part way is no other change.
+        assert!(
+            w.plan_change(&begun, &keys, &code, Some(&w.recovery))
+                .is_ok()
+        );
         for old_code in [None, Some(&w.recovery)] {
             assert_eq!(elsewhere(&begun, old_code), Err(RemovalRefused::MovedOn));
             assert_eq!(

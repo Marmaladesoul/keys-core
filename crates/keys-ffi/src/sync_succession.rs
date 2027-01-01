@@ -62,6 +62,13 @@
 //! calling. The move carries the new identity: name the account with it,
 //! then store it and the new account keys in place of the old ones.
 //!
+//! **A new recovery code** ([`SyncService::change_recovery_code`]) is the
+//! same again, with a new code the user has typed back
+//! ([`CheckedRecoveryCode`]) beside the old one: the move carries the new
+//! recovery key, to name the account with and store beside the new identity,
+//! and the backup key that starts again under the new code. Every other
+//! device that stays follows it by itself.
+//!
 //! **Following a key replacement** works as any follow, locked or not; the
 //! move names the new identity. Once the app is unlocked, the replacement
 //! account keys sealed to this device are in the new document's read
@@ -80,12 +87,14 @@
 use std::sync::Arc;
 
 use keys_account::fleet::{DeviceId, RemovalRefused};
+use keys_pairing::RecoverySecret;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_sync as ks;
 
 use crate::account::id32;
 use crate::backup::{AccountKeysReplacement, BackupKey, code_link_generation};
 use crate::fleet::{FleetKey, vault_id};
+use crate::new_recovery_code::CheckedRecoveryCode;
 use crate::pairing::PairingAccountKeys;
 use crate::removal::keyfile_key;
 use crate::sync_service::{SyncIdKind, SyncService, SyncVerbError};
@@ -166,14 +175,29 @@ pub struct SyncFleetMove {
     pub new_encryption: Option<Vec<u8>>,
     /// The replacement itself, beside `new_identity`: carry the backup key
     /// past it ([`AccountKeysReplacement::carry_backup_key`]) and store it
-    /// before naming the move.
+    /// before naming the move, unless there is a `new_backup_key`.
     pub replacement: Option<Arc<AccountKeysReplacement>>,
+    /// The account's new recovery public key, if the move changes its
+    /// recovery code: name the account with it, then store it in place of
+    /// the old one. Named with the old one, the move is refused.
+    #[uniffi(default = None)]
+    pub new_recovery: Option<Vec<u8>>,
+    /// The backup key under the new recovery code, beside `new_recovery`:
+    /// store it in place of this device's own before naming the move,
+    /// instead of carrying that past `replacement`.
+    #[uniffi(default = None)]
+    pub new_backup_key: Option<Arc<BackupKey>>,
 }
 
 impl From<ks::FleetMove> for SyncFleetMove {
     fn from(moved: ks::FleetMove) -> Self {
         Self {
             new_identity: moved.new_identity().map(|key| key.to_vec()),
+            new_recovery: moved.new_recovery().map(|key| key.to_vec()),
+            new_backup_key: moved
+                .new_backup_key
+                .as_deref()
+                .map(|key| BackupKey::wrap(key.clone().into())),
             new_encryption: moved
                 .replacement
                 .as_ref()
@@ -497,39 +521,61 @@ impl SyncService {
         my_enrolment: Vec<u8>,
         rekeyed: Vec<SyncRekeyedVault>,
     ) -> Result<SyncFleetMove, SyncVerbError> {
-        let account_recovery = account.inner.recovery_public_key();
-        let refused = |reason| SyncVerbError::RemovalRefused { reason };
-        let recovery = recovery_code
-            .map(|code| {
-                let code = zeroize::Zeroizing::new(code);
-                let secret = keys_account::check_recovery_code(&code, &account_recovery)
-                    .map_err(|_| refused(SyncRemovalRefused::NotTheRecoveryKey))?;
-                let generation = code_link_generation(backup_key.as_deref(), &account)
-                    .map_err(|_| refused(SyncRemovalRefused::BackupKeyNotVouched))?;
-                Ok::<_, SyncVerbError>(ks::ByCode {
-                    secret: Arc::new(secret),
-                    generation,
-                })
-            })
-            .transpose()?;
-        // Whether it is this device's is the service's to check.
-        let my_enrolment = keys_account::DeviceEnrolment::open(
-            &my_enrolment,
-            &account.inner.identity_public_key(),
-        )
-        .map_err(|_| SyncVerbError::NotEnrolled)?;
-        let request = ks::LostOrStolen {
-            survivors: device_ids(&survivors)?,
-            account: Arc::clone(&account.inner),
-            new_account: Arc::clone(&new_account.inner),
-            recovery,
-            my_enrolment,
-            rekeyed: rekeyed
-                .into_iter()
-                .map(SyncRekeyedVault::into_sync)
-                .collect::<Result<_, _>>()?,
+        let by = match recovery_code {
+            None => ks::KeysReplacedBy::AccountKeys,
+            Some(code) => ks::KeysReplacedBy::Code(ks::ByCode {
+                secret: accounts_recovery_secret(&account, code)?,
+                generation: code_link_generation(backup_key.as_deref(), &account).map_err(
+                    |_| SyncVerbError::RemovalRefused {
+                        reason: SyncRemovalRefused::BackupKeyNotVouched,
+                    },
+                )?,
+            }),
         };
-        Ok(self.inner.lost_or_stolen(request).await?.into())
+        self.replace_keys(by, survivors, account, new_account, my_enrolment, rekeyed)
+            .await
+    }
+
+    /// Changes the account's recovery code to `new_code`, which the user has
+    /// typed back, replacing the account's keys (`account`) with the ones
+    /// made with it ([`CheckedRecoveryCode::new_account`], kept by the client
+    /// before calling) as [`Self::lost_or_stolen`] does, `survivors`,
+    /// `my_enrolment` and `rekeyed` as there. `old_code`, which the user
+    /// typed, signs it, so every other device that stays follows by itself.
+    /// A user-present act: `account` is the account's keys.
+    ///
+    /// What [`Self::lost_or_stolen`] leaves out, this does, and everyone the
+    /// account verified too, to be verified again: show
+    /// [`crate::removal::FleetSuccession::people_left_out`] of the new
+    /// account first. Backups written before open with the old code only.
+    ///
+    /// On `Ok` the move also carries the new recovery key and backup key:
+    /// store the backup key, name the move, then store the rest. Asked again
+    /// within this run it finishes the same change. After a restart, type
+    /// the new code again ([`CheckedRecoveryCode::again`] with the keys
+    /// kept), unless a move is waiting: the change had got far enough, and
+    /// this device follows it as the others do.
+    ///
+    /// # Errors
+    /// As [`Self::lost_or_stolen`], but never for a backup key;
+    /// [`SyncRemovalRefused::NotTheRecoveryKey`] also if `new_code` is the
+    /// account's recovery code already.
+    pub async fn change_recovery_code(
+        &self,
+        survivors: Vec<Vec<u8>>,
+        account: Arc<PairingAccountKeys>,
+        old_code: String,
+        new_code: Arc<CheckedRecoveryCode>,
+        my_enrolment: Vec<u8>,
+        rekeyed: Vec<SyncRekeyedVault>,
+    ) -> Result<SyncFleetMove, SyncVerbError> {
+        let by = ks::KeysReplacedBy::NewCode {
+            old: accounts_recovery_secret(&account, old_code)?,
+            new: Arc::clone(new_code.secret()),
+        };
+        let new_account = new_code.new_account();
+        self.replace_keys(by, survivors, account, new_account, my_enrolment, rekeyed)
+            .await
     }
 
     /// Forgets the account on this device: unnames it, deletes the fleet
@@ -555,5 +601,50 @@ impl SyncService {
     /// the author couldn't be replaced, or [`SyncVerbError::ShutDown`].
     pub async fn forget_account(&self) -> Result<(), SyncVerbError> {
         Ok(self.inner.forget_account().await?)
+    }
+}
+
+/// The account's recovery secret, from `code` as the user typed it.
+fn accounts_recovery_secret(
+    account: &PairingAccountKeys,
+    code: String,
+) -> Result<Arc<RecoverySecret>, SyncVerbError> {
+    keys_account::check_recovery_code(&Zeroizing::new(code), &account.inner.recovery_public_key())
+        .map(Arc::new)
+        .map_err(|_| SyncVerbError::RemovalRefused {
+            reason: SyncRemovalRefused::NotTheRecoveryKey,
+        })
+}
+
+impl SyncService {
+    /// Runs the replacement of the account's keys `account` by `new_account`
+    /// that `by` signs.
+    async fn replace_keys(
+        &self,
+        by: ks::KeysReplacedBy,
+        survivors: Vec<Vec<u8>>,
+        account: Arc<PairingAccountKeys>,
+        new_account: Arc<PairingAccountKeys>,
+        my_enrolment: Vec<u8>,
+        rekeyed: Vec<SyncRekeyedVault>,
+    ) -> Result<SyncFleetMove, SyncVerbError> {
+        // Whether it is this device's is the service's to check.
+        let my_enrolment = keys_account::DeviceEnrolment::open(
+            &my_enrolment,
+            &account.inner.identity_public_key(),
+        )
+        .map_err(|_| SyncVerbError::NotEnrolled)?;
+        let request = ks::LostOrStolen {
+            survivors: device_ids(&survivors)?,
+            account: Arc::clone(&account.inner),
+            new_account: Arc::clone(&new_account.inner),
+            by,
+            my_enrolment,
+            rekeyed: rekeyed
+                .into_iter()
+                .map(SyncRekeyedVault::into_sync)
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(self.inner.lost_or_stolen(request).await?.into())
     }
 }

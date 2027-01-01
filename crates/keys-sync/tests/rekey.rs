@@ -2046,7 +2046,7 @@ fn lost_or_stolen(
         survivors,
         account: p.account.keys(),
         new_account: Arc::clone(new_account),
-        recovery: Some(common::by_code(p.account.recovery_secret())),
+        by: common::replaced_by(true, p.account.recovery_secret()),
         my_enrolment: by.device.enrolment.clone(),
         rekeyed: rekeyed
             .into_iter()
