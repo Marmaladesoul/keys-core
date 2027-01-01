@@ -19,7 +19,9 @@ use zeroize::Zeroizing;
 
 use crate::node::bind_loopback_for_test;
 use crate::sync_transport::{IrohBinder, IrohTransport, end_documents, loopback_binder_for_test};
-use crate::{Identity, IrohNode, NodeConfig};
+use crate::{
+    Identity, IrohNode, NodeConfig, PairingRole, PairingTransportError, PairingTransportKind,
+};
 
 /// Well short of the core's limit on one bind, which is what a bind stuck
 /// on a held store runs into.
@@ -238,13 +240,17 @@ async fn a_node_binds_again_while_the_old_one_shuts_down() {
 }
 
 /// A node whose document engine stops is replaced, with its endpoint still
-/// open, by one that holds the same docs.
+/// open, by one that holds the same docs. A pairing sheet open on the old
+/// node is told it has closed, and one opened next is on the new node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_whose_documents_end_is_bound_again() {
     let dir = tempfile::tempdir().expect("tempdir");
     let service = service(dir.path(), Tunables::default());
     let old = service.node().await.expect("the first node");
     let doc = old.create_doc().await.expect("create");
+    let sheet = (old.node())
+        .pairing_listen(PairingRole::Display, PairingTransportKind::Device)
+        .expect("listen");
     end_documents(&old).await;
     let next = tokio::time::timeout(BINDS_WITHIN, async {
         loop {
@@ -257,6 +263,13 @@ async fn a_node_whose_documents_end_is_bound_again() {
     .await
     .expect("another node");
     assert_eq!(next.list_docs().await, Ok(vec![doc]));
+    let told = tokio::time::timeout(BINDS_WITHIN, sheet.next_link())
+        .await
+        .expect("the open sheet is told");
+    assert_eq!(told.err(), Some(PairingTransportError::Closed));
+    (next.node())
+        .pairing_listen(PairingRole::Display, PairingTransportKind::Device)
+        .expect("a sheet on the new node");
     next.create_doc().await.expect("a working node");
     service.shutdown().await;
 }

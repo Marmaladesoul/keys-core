@@ -16,8 +16,8 @@ use common::{
 };
 use keys_account::fleet::{FleetRecord, Holding, MemberState, Tombstone};
 use keys_sync::{
-    AccountProblem, ContentHash, DocId, MergeStatus, NodeId, Phase, PublishStatus, Removal,
-    VaultId, VerbError,
+    AccountPhase, AccountProblem, ContentHash, DocId, MergeStatus, NodeId, Phase, PublishStatus,
+    Removal, VaultId, VerbError,
 };
 
 /// The account's id for the test vault.
@@ -145,6 +145,35 @@ async fn a_vault_just_indexed_here_can_be_let_go() {
         once_read(|| p.a.service.release_and_remove(v.clone())).await,
         Ok(Removal::Done)
     );
+}
+
+/// A node lost just as a vault is let go: the vault stays gone and its
+/// release stands, and the account syncs on over the node bound next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_lost_as_a_vault_is_let_go_leaves_it_let_go() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
+    indexed(&p, doc, 1).await;
+    assert_eq!(
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
+        Ok(Removal::Done)
+    );
+    net.lose(p.a.node().expect("node"));
+    until("a rebind", || p.a.binds.load(Ordering::SeqCst) == 2).await;
+    until("the account to open again", || {
+        p.a.service.account_status().phase == AccountPhase::Open
+    })
+    .await;
+    assert_eq!(p.a.status(&v).phase, Phase::Off);
+    assert!(!net.in_store(p.a.node().expect("node"), doc));
+    until("b to read a's release", || {
+        state_of(&p.b, &p.da) == Some(MemberState::Released)
+    })
+    .await;
+    // What a writes to the account now reaches b.
+    indexed(&p, net.new_doc(), 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

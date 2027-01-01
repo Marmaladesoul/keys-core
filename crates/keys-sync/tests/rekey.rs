@@ -186,6 +186,35 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
     );
 }
 
+/// A node lost just as a vault moves to its new document: the vault syncs
+/// there over the node bound next, and the old document stays left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_lost_as_a_vault_moves_leaves_it_on_the_new_document() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    let engine_b = unlock_agreeing(&p.b, &v).await;
+    let new_doc = rekey(&p, fleet_vault, &[&p.b]).await;
+    until("b to read its seal", || sealed_to(&p.b, fleet_vault, 1)).await;
+    p.b.keys.change_copy(NEW_KEYFILE_KEY);
+    assert_eq!(
+        once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
+        Ok(new_doc)
+    );
+    net.lose(p.b.node().expect("node"));
+    naming(&p.b, &v, new_doc, fleet_vault).await;
+    until("a rebind", || p.b.binds.load(Ordering::SeqCst) == 2).await;
+    password_agrees(&p.b, &v).await;
+    engine_b.save(b"saved after the loss");
+    p.b.offers(new_doc, b"saved after the loss").await;
+    until("b to let go of the old document", || {
+        !net.is_open(p.b.node().expect("node"), old_doc)
+    })
+    .await;
+    assert!(!net.offers(old_doc, p.db.author, b"saved after the loss"));
+}
+
 /// While the account may be moving to a new fleet document, a re-key isn't
 /// taken up from the old one: what it reads there may not be what the
 /// account keeps the vault at.
