@@ -5,7 +5,7 @@
 #
 # A, B and C sync one throwaway keyfile vault; C is off. A makes a new code
 # and changes to it, keeping B and C and re-keying the vault, without typing
-# the old one. A is killed before it stores anything. B asks for the new
+# the old one. A is killed before it takes the move up. B asks for the new
 # code, publishes nothing and isn't moved; the old code typed there is
 # refused, and so is one of another account's. A, started again, asks too, and
 # with the new code carries on with the keys it kept. Then the new code typed
@@ -28,6 +28,12 @@ start() {
     serve "$who" "$WORK/device-$who" "$WORK/$who.kdbx" --type-new-code "$WORK/$who.typed" "$@"
 }
 
+# How long after A is killed it is started again. B goes on dialling where A
+# was until its connections from before the kill time out: 30 s without a word
+# from A, counted from B's next keep-alive (5 s apart), so 35 s at most. If A
+# is back by then, B may not turn to where A is now. So A stays away longer.
+GONE_SECS=45
+
 # killed <name>: the run is killed outright, with no chance to store anything.
 killed() {
     local pid
@@ -35,6 +41,12 @@ killed() {
     kill -9 "$pid"
     wait "$pid" 2>/dev/null || true
     rm -f "$WORK/$1.pid"
+    killed_at=$SECONDS
+}
+
+# wait_until_gone: until the run last killed has been away for GONE_SECS.
+wait_until_gone() {
+    while [ $((SECONDS - killed_at)) -lt "$GONE_SECS" ]; do sleep 1; done
 }
 
 # typed <name> <code file>: the user types that code where <name> asks.
@@ -68,6 +80,7 @@ never b "^serve: named move"
 echo "ok: B takes no other code for the new one"
 
 # ── A, started again, asks too; then B says yes, and C once both have moved ─
+wait_until_gone
 start a
 await a "$ASKS"
 typed a "$NEW_CODE"
