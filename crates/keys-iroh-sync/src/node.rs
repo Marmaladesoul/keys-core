@@ -4170,6 +4170,108 @@ mod tests {
         node.shutdown().await.expect("shutdown");
     }
 
+    /// A sweep schedule with no pause between sweeps, so writes land in
+    /// every part of one.
+    const BACK_TO_BACK_SWEEPS: Duration = Duration::from_millis(1);
+    /// How many own writes a test makes under back-to-back sweeps: enough
+    /// that many of them land inside a sweep.
+    const WRITES_UNDER_SWEEPS: usize = 3_000;
+    /// How big each is: an account record's size.
+    const RECORD_BYTES: usize = 7_000;
+    /// How long those writes may take, at most.
+    const WRITES_UNDER_SWEEPS_WAIT: Duration = Duration::from_secs(180);
+
+    /// Every own write keeps its content, whatever point of a sweep it
+    /// lands at: the doc names it, and nobody else has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_own_write_made_during_a_sweep_keeps_its_content() {
+        let blob_dir = tempfile::tempdir().expect("blob tempdir");
+        let doc_dir = tempfile::tempdir().expect("doc tempdir");
+        let node = bind_node_in(
+            &blob_dir,
+            &doc_dir,
+            Identity::generate(),
+            BACK_TO_BACK_SWEEPS,
+        )
+        .await;
+        let doc_id = node.create_doc().await.expect("create doc");
+        let written = tokio::time::timeout(WRITES_UNDER_SWEEPS_WAIT, async {
+            let mut written = Vec::with_capacity(WRITES_UNDER_SWEEPS);
+            for n in 0..WRITES_UNDER_SWEEPS {
+                let mut value = vec![0x5a; RECORD_BYTES];
+                value[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                let hash = node
+                    .set_entry(doc_id.clone(), n.to_be_bytes().to_vec(), value)
+                    .await
+                    .expect("write");
+                written.push(hash);
+            }
+            written
+        })
+        .await
+        .expect("the writes finish in time");
+        let mut lost = Vec::new();
+        for (n, hash) in written.iter().enumerate() {
+            if !holds_content(&node, hash).await {
+                lost.push(n);
+            }
+        }
+        node.shutdown().await.expect("shutdown");
+        assert_eq!(
+            lost,
+            Vec::<usize>::new(),
+            "own writes whose content was swept"
+        );
+    }
+
+    /// How many times a test writes a key back to content it replaced.
+    const REWRITES_UNDER_SWEEPS: usize = 1_500;
+
+    /// A write of content the store still holds from a replaced save, which
+    /// nothing refers to any more, keeps it too, whatever point of a sweep
+    /// it lands at.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_own_write_of_content_already_stored_keeps_it() {
+        let blob_dir = tempfile::tempdir().expect("blob tempdir");
+        let doc_dir = tempfile::tempdir().expect("doc tempdir");
+        let node = bind_node_in(
+            &blob_dir,
+            &doc_dir,
+            Identity::generate(),
+            BACK_TO_BACK_SWEEPS,
+        )
+        .await;
+        let doc_id = node.create_doc().await.expect("create doc");
+        let value = |n: usize| {
+            let mut value = vec![0xa5; RECORD_BYTES];
+            value[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            value
+        };
+        let lost = tokio::time::timeout(WRITES_UNDER_SWEEPS_WAIT, async {
+            let mut lost = Vec::new();
+            for n in 0..REWRITES_UNDER_SWEEPS {
+                // Two contents in turn under one key: each write puts back
+                // the one the last write replaced.
+                let hash = node
+                    .set_entry(doc_id.clone(), b"record".to_vec(), value(n % 2))
+                    .await
+                    .expect("write");
+                if !holds_content(&node, &hash).await {
+                    lost.push(n);
+                }
+            }
+            lost
+        })
+        .await
+        .expect("the writes finish in time");
+        node.shutdown().await.expect("shutdown");
+        assert_eq!(
+            lost,
+            Vec::<usize>::new(),
+            "rewrites whose content was swept"
+        );
+    }
+
     /// A doc held in the store but not opened this run (a vault not yet
     /// unlocked, say) still refers to its content, so no sweep may
     /// delete it.
