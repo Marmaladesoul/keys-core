@@ -135,7 +135,10 @@ impl SyncService {
     /// [`SyncVerbError::InvalidId`], [`SyncVerbError::DocInUse`] if the
     /// document is a vault's, [`SyncVerbError::StateUnwritable`] if the
     /// naming couldn't be written down (the account is named regardless:
-    /// name it again), [`SyncVerbError::ShutDown`].
+    /// name it again), [`SyncVerbError::MoveInFlight`] if it is the document
+    /// of a waiting move to a new recovery code, named as anything but that
+    /// move (without its [`crate::SyncFleetMove::new_recovery`], say),
+    /// [`SyncVerbError::ShutDown`].
     pub async fn set_account(&self, account: Option<SyncAccount>) -> Result<(), SyncVerbError> {
         let account = account
             .map(|account| {

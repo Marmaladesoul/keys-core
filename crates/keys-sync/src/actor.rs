@@ -934,6 +934,8 @@ enum FleetPhase {
 /// document.
 struct AccountSlot {
     config: AccountConfig,
+    /// The document the move taken up to get here left. In memory only.
+    moved_from: Option<DocId>,
     phase: FleetPhase,
     /// An open or a read is in flight.
     busy: bool,
@@ -1019,6 +1021,7 @@ impl AccountSlot {
     fn new(config: AccountConfig) -> Self {
         Self {
             config,
+            moved_from: None,
             phase: FleetPhase::Closed,
             busy: false,
             dirty: true,
@@ -2218,9 +2221,7 @@ impl<B: TransportBinder> Actor<B> {
             }
             // Naming another account in place of this one takes none of its
             // friendships along.
-            let another = self.account.as_ref().is_some_and(|slot| {
-                account.is_some_and(|config| config.recovery != slot.config.recovery)
-            });
+            let another = account.is_some_and(|config| self.is_another_account(config));
             // A move the slot kept, unless it is the one taken up now.
             let move_docs = self
                 .account
@@ -2250,6 +2251,7 @@ impl<B: TransportBinder> Actor<B> {
                     self.start_fleet_record(config.doc, another);
                 }
                 let mut slot = AccountSlot::new(config.clone());
+                slot.moved_from = taken_up.map(|(_, from)| from);
                 slot.generation = self.next_generation();
                 self.account = Some(slot);
             }
@@ -2259,6 +2261,15 @@ impl<B: TransportBinder> Actor<B> {
             self.account_changed();
         }
         Ok(())
+    }
+
+    /// Whether `config` names another account than the one named: under
+    /// another recovery key, and not at the document this one moved from, by
+    /// a client that couldn't store a move to a new recovery code.
+    fn is_another_account(&self, config: &AccountConfig) -> bool {
+        self.account.as_ref().is_some_and(|slot| {
+            config.recovery != slot.config.recovery && slot.moved_from != Some(config.doc)
+        })
     }
 
     /// Starts the record of `doc`, the fleet document named in place of the
