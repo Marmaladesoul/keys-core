@@ -1,0 +1,15 @@
+(* Sanity: the change's world isn't empty. A remaining device does follow
+   it because the old code signed it, and one does on the user's yes; one
+   takes up the new account keys, one it doesn't name concludes it was
+   removed, and the attacker does hold the old account key and the new
+   document's write capability. Every query must be false. *)
+
+query m: spkey; event(FollowedOnOldCode(m)) ==> false.
+query m: spkey; event(FollowedOnYes(m)) ==> false.
+query m: spkey, key: sigkey, enc: kemsk, r: spkey;
+  event(TookUpChange(m, key, enc, r)) ==> false.
+query m: spkey; event(SawLeftOut(m)) ==> false.
+query attacker(ska).
+query attacker(newCap).
+
+process ClassicalIntact | ChangeWorld

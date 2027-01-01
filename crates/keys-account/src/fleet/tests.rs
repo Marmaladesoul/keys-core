@@ -26,8 +26,8 @@ use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::friendship::{FriendshipPlace, MAX_FRIENDSHIP_TICKET_BYTES};
 use crate::statement::{FleetKind, Placement, Statement, StatementError, StatementKind};
 use crate::test_support::{
-    PASSWORD, PASSWORD_KEY, access, checks, code_signs, factors, kat_account, kat_device_sync,
-    left, rekey_proof, seal_secrets, sign_epoch, stand_in_device_id, unhex, usable_ed25519,
+    PASSWORD, PASSWORD_KEY, access, checks, factors, kat_account, kat_device_sync, left,
+    rekey_proof, seal_secrets, sign_epoch, stand_in_device_id, unhex, usable_ed25519,
     usable_signing_key, with_ed25519_half,
 };
 use crate::ticket::WriteAccess;
@@ -1185,20 +1185,26 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
         FleetKind::SealedAccountKeys => FleetRecord::SealedAccountKeys(Box::new(
             SealedAccountKeys::seal(&DOC, &fleet.account, &alice, bob).expect("seals"),
         )),
-        FleetKind::AccountReplacement => FleetRecord::AccountReplacement(Box::new(
-            AccountReplacement::sign(
-                code_signs(recovery, u32::MAX),
-                &fleet.identity(),
-                &fleet.account.recovery_public_key(),
-                &fleet.account.replaced().expect("rng"),
-                &DOC,
-                &fleet.key,
-                &VAULT_DOC,
-                &fleet.alice.enrolment,
-                std::iter::once(alice).chain((1..MAX_SURVIVORS).map(|_| stand_in_device_id())),
-            )
-            .expect("signs"),
-        )),
+        FleetKind::AccountReplacement => {
+            let new_code = RecoverySecret::generate().expect("rng");
+            FleetRecord::AccountReplacement(Box::new(
+                AccountReplacement::sign(
+                    ReplacementSigner::Change {
+                        by: ChangeSigner::Recovery(recovery),
+                        new_code: &new_code,
+                    },
+                    &fleet.identity(),
+                    &fleet.account.recovery_public_key(),
+                    &AccountKeys::replaced_under(&new_code).expect("rng"),
+                    &DOC,
+                    &fleet.key,
+                    &VAULT_DOC,
+                    &fleet.alice.enrolment,
+                    std::iter::once(alice).chain((1..MAX_SURVIVORS).map(|_| stand_in_device_id())),
+                )
+                .expect("signs"),
+            ))
+        }
         FleetKind::SwitchIntent => FleetRecord::SwitchIntent(SwitchIntent {
             vault_id: VAULT,
             device_id: alice,

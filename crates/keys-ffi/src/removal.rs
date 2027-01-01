@@ -126,7 +126,10 @@ impl From<SuccessorRefused> for AccountFfiError {
         match refused {
             SuccessorRefused::NoSuccessor => Self::FleetSuccessorNone,
             SuccessorRefused::Stale { .. } => Self::FleetSuccessorStale,
-            SuccessorRefused::NothingOpens => Self::FleetSuccessorNotOpened,
+            // A change of the recovery key isn't followed over this seam.
+            SuccessorRefused::NothingOpens
+            | SuccessorRefused::ChangesRecoveryKey
+            | SuccessorRefused::NeedsYes => Self::FleetSuccessorNotOpened,
         }
     }
 }

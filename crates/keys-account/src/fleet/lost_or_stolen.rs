@@ -47,14 +47,21 @@
 //! word there ([`super::removal::carry_over`]), and takes up the new account
 //! keys once the app is next unlocked on it.
 //!
+//! **A new recovery code** ([`plan_recovery_change`]) is the same move, with
+//! the account's new keys under a new recovery key, which the replacement
+//! names. With the old code every other device follows by itself; without it
+//! each waits for the user's yes there. The People the account verified are
+//! all left out: a device's word on them is signed over the recovery key it
+//! was given under.
+//!
 //! What it can't do: reach a device that already followed a successor the
 //! old identity key signed (the thief chose who got that document's key; it
 //! pairs again); see the crate's known security limitations.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use keys_pairing::AccountKeys;
 use keys_pairing::keys::RECOVERY_PUBLIC_KEY_BYTES;
+use keys_pairing::{AccountKeys, RecoverySecret};
 
 use super::limits::MAX_PEOPLE_ENTRIES;
 use super::people::PersonId;
@@ -65,8 +72,8 @@ use super::removal::{
     removals_kept, settable,
 };
 use super::replacement::{
-    AccountReplacement, CodeAuthority, REPLACEMENT_EPOCH, ReplacementAuthority, ReplacementSigner,
-    SealedAccountKeys,
+    AccountReplacement, ChangeSigner, CodeAuthority, REPLACEMENT_EPOCH, ReplacementRank,
+    ReplacementSigner, SealedAccountKeys,
 };
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::DeviceEnrolment;
@@ -79,9 +86,20 @@ pub struct NewAccount<'a> {
     /// The recovery key, from the recovery code the user enters, with the
     /// backup generation it raises the account to; `None` for a user
     /// without it, and the identity key being replaced signs
-    /// ([`ReplacementAuthority::AccountKey`]). A run planned again signs
+    /// ([`super::ReplacementAuthority::AccountKey`]). A run planned again signs
     /// the generation its first plan signed, whatever this says.
     pub recovery: Option<CodeAuthority<'a>>,
+}
+
+/// The account's new keys under a new recovery code.
+pub struct NewRecovery<'a> {
+    /// New account keys under `new_code`'s recovery key
+    /// ([`AccountKeys::replaced_under`]).
+    pub keys: &'a AccountKeys,
+    pub new_code: &'a RecoverySecret,
+    /// The recovery code being replaced; `None` for a user without it, and
+    /// the identity key being replaced signs.
+    pub old_code: Option<&'a RecoverySecret>,
 }
 
 /// What Lost or Stolen writes: into the old document, and into the new one,
@@ -141,12 +159,86 @@ pub fn plan_lost_or_stolen(
     rekeyed: &[RekeyedVault<'_>],
     write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<LostOrStolenPlan, RemovalRefused> {
+    let signer = signer(old, by, new_account, new_fleet)?;
+    plan_replacement(
+        old,
+        by,
+        new_account.keys,
+        signer,
+        survivors,
+        new_fleet,
+        rekeyed,
+        write_access,
+    )
+}
+
+/// As [`plan_lost_or_stolen`], with the account's recovery key changed to
+/// `new_recovery`'s too. Planned again with the same inputs it is the same
+/// change, but for fresh envelopes and signatures.
+///
+/// # Errors
+/// As [`plan_lost_or_stolen`]; [`RemovalRefused::NotTheRecoveryKey`] if the
+/// old code isn't the account's, the new one is, or the new keys aren't new
+/// keys under the new one.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_recovery_change(
+    old: &FleetView,
+    by: &Remover<'_>,
+    new_recovery: &NewRecovery<'_>,
+    survivors: &[DeviceId],
+    new_fleet: &NewFleet<'_>,
+    rekeyed: &[RekeyedVault<'_>],
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
+) -> Result<LostOrStolenPlan, RemovalRefused> {
+    let recovery = by.account.recovery_public_key();
+    let new_public = new_recovery.new_code.public_key();
+    if new_recovery
+        .old_code
+        .is_some_and(|code| code.public_key() != recovery)
+        || new_public == recovery
+        || new_recovery.keys.recovery_public_key() != new_public
+        || new_recovery.keys.identity_public_key() == by.account.identity_public_key()
+    {
+        return Err(RemovalRefused::NotTheRecoveryKey);
+    }
+    let signer = ReplacementSigner::Change {
+        by: match new_recovery.old_code {
+            Some(code) => ChangeSigner::Recovery(code),
+            None => ChangeSigner::AccountKey(by.account),
+        },
+        new_code: new_recovery.new_code,
+    };
+    plan_replacement(
+        old,
+        by,
+        new_recovery.keys,
+        signer,
+        survivors,
+        new_fleet,
+        rekeyed,
+        write_access,
+    )
+}
+
+/// The plan of a replacement of the account's keys by `new_keys`, signed by
+/// `signer`.
+#[allow(clippy::too_many_arguments)]
+fn plan_replacement(
+    old: &FleetView,
+    by: &Remover<'_>,
+    new_keys: &AccountKeys,
+    signer: ReplacementSigner<'_>,
+    survivors: &[DeviceId],
+    new_fleet: &NewFleet<'_>,
+    rekeyed: &[RekeyedVault<'_>],
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
+) -> Result<LostOrStolenPlan, RemovalRefused> {
     let old_identity = by.account.identity_public_key();
     if DeviceEnrolment::open(&by.enrolment.to_bytes(), &old_identity).is_err() {
         return Err(RemovalRefused::NotTheAccount);
     }
     let recovery = by.account.recovery_public_key();
-    let signer = signer(old, by, new_account, survivors, new_fleet)?;
+    check_standing(old, by, signer.rank(), survivors, new_fleet)?;
     check_new_document(old, new_fleet, &write_access)?;
 
     let remaining = remaining(old, by.enrolment, survivors)?;
@@ -156,7 +248,7 @@ pub fn plan_lost_or_stolen(
         signer,
         &old_identity,
         &recovery,
-        new_account.keys,
+        new_keys,
         &old.doc_id,
         new_fleet.key,
         &new_fleet.doc_id,
@@ -209,7 +301,7 @@ pub fn plan_lost_or_stolen(
     let new_doc = new_document(
         old,
         by,
-        new_account.keys,
+        new_keys,
         &remaining,
         &successor,
         &new_fleet.doc_id,
@@ -222,14 +314,14 @@ pub fn plan_lost_or_stolen(
         old_doc,
         new_doc,
         left_out: vaults_left_out(old, &asked, &survivor_ids),
-        people_left_out: people_left_out(old, &recovery, &survivor_ids),
+        people_left_out: people_left_out(old, &new_keys.recovery_public_key(), &survivor_ids),
     })
 }
 
 /// The People of `old` with a pin that a replacement which keeps the devices
 /// `kept` leaves out, in ascending order of id: nobody kept has verified
-/// them. For a client to name before it starts. `recovery` is the account's
-/// recovery key.
+/// them. For a client to name before it starts. `recovery` is the recovery
+/// key the account goes on with: under a new one, nobody's word counts.
 #[must_use]
 pub fn people_left_out(
     old: &FleetView,
@@ -383,13 +475,12 @@ pub fn vaults_left_out(
     left_out
 }
 
-/// What signs the replacement: the recovery key, or without it the old
-/// identity key, which then can't reinstate a removed remover or survivor.
+/// What signs an ordinary replacement: the recovery key, or without it the
+/// old identity key.
 fn signer<'a>(
     old: &FleetView,
     by: &Remover<'a>,
     new_account: &NewAccount<'a>,
-    survivors: &[DeviceId],
     new_fleet: &NewFleet<'_>,
 ) -> Result<ReplacementSigner<'a>, RemovalRefused> {
     let old_identity = by.account.identity_public_key();
@@ -402,35 +493,46 @@ fn signer<'a>(
     {
         return Err(RemovalRefused::NotTheRecoveryKey);
     }
-    // A replacement naming this one's document is its own, from a write
-    // that stopped part way. The device's backup key may have been set up
-    // again since, so signing that replacement's generation again keeps the
-    // old document to one replacement rather than two that tie.
-    let own = old
-        .replacing
-        .as_deref()
-        .filter(|r| r.successor().names(new_fleet.key, &new_fleet.doc_id));
-    let signer = match new_account.recovery {
+    // The device's backup key may have been set up again since a write that
+    // stopped part way, so signing that replacement's generation again keeps
+    // the old document to one replacement rather than two that tie.
+    Ok(match new_account.recovery {
         Some(code) => ReplacementSigner::Recovery(CodeAuthority {
-            generation: own
+            generation: own(old, new_fleet)
                 .and_then(AccountReplacement::generation)
                 .unwrap_or(code.generation),
             ..code
         }),
         None => ReplacementSigner::AccountKey(by.account),
-    };
+    })
+}
+
+/// The replacement `old` shows that names `new_fleet`'s document: this
+/// one's own, from a write that stopped part way.
+fn own<'a>(old: &'a FleetView, new_fleet: &NewFleet<'_>) -> Option<&'a AccountReplacement> {
+    old.replacing
+        .as_deref()
+        .filter(|r| r.successor().names(new_fleet.key, &new_fleet.doc_id))
+}
+
+/// Refuses a replacement of rank `rank` that the account has moved on past,
+/// or, without the recovery key, which then can't reinstate anybody, one
+/// whose remover or a survivor was removed.
+fn check_standing(
+    old: &FleetView,
+    by: &Remover<'_>,
+    rank: ReplacementRank,
+    survivors: &[DeviceId],
+    new_fleet: &NewFleet<'_>,
+) -> Result<(), RemovalRefused> {
     // Any other replacement as high has moved the account on already. One
-    // the old identity key signed is outranked by the recovery key's.
-    if own.is_none()
-        && old
-            .replacing
-            .as_ref()
-            .is_some_and(|r| r.authority() >= signer.authority())
-    {
+    // the old identity key signed is outranked by the recovery key's, and a
+    // change of the recovery key waiting for a yes by either's ordinary one.
+    if own(old, new_fleet).is_none() && old.replacing.as_ref().is_some_and(|r| r.rank() >= rank) {
         return Err(RemovalRefused::MovedOn);
     }
     let by_id = by.enrolment.device_id();
-    let reinstates = signer.authority() == ReplacementAuthority::Recovery;
+    let reinstates = rank == ReplacementRank::Recovery;
     // Without the recovery key the remover's secrets count only as a plain
     // successor's do: from a current device.
     if !reinstates && !old.devices.iter().any(|d| d.enrolment.device_id() == by_id) {
@@ -442,7 +544,7 @@ fn signer<'a>(
     {
         return Err(RemovalRefused::SurvivorRemoved(*removed));
     }
-    Ok(signer)
+    Ok(())
 }
 
 /// The new document's records, all of them the new account's or this

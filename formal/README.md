@@ -351,7 +351,7 @@ A re-key proves its move from the last few documents the vault left, not only th
 
 ### Weakened bindings
 
-`binding-current.pvl` is the removal as built. Besides `nsproof`, `proofnocommit` and `keyonly` above, two weakened ones show what each part carries (two more, `oldkey` and `noself`, are Lost or Stolen's, below):
+`binding-current.pvl` is the removal as built. Besides `nsproof`, `proofnocommit` and `keyonly` above, two weakened ones show what each part carries (three more are below: `oldkey` and `noself` are Lost or Stolen's, `noyes` a new recovery code's):
 
 - **`ratchet`, the new fleet key derived from the old.** The new key is the removed device's: it held the old one. The new document's id and ticket stay secret, as they are sealed and only checked. A fresh key per epoch is what keeps a removed device out.
 - **`nocheck`, no successor check.** Authenticity fails. Anyone can seal a member a key and ticket, and a record needs only a current device's signature, which the thief of a remaining device's sync keys has. The account-signed check is what keeps a follower on the removal's own document.
@@ -398,6 +398,25 @@ Assumed or argued, not proven:
 - **Fields left out.** The modelled replacement signs the document it leaves, the epoch, the check, the new identity and encryption keys, the remover's enrolment and the devices that remain. The code's also signs a version, the old identity key and which key authorised it, and carries the successor the new identity key signed, which the model has no counterpart of; the authority is the signing key here, and the rest only narrows what a reader takes or is carried for People, so leaving it out accepts more, not less.
 - **One replacement.** Two from one document under the same authority: the highest epoch and check wins for every reader, and each seals to the devices the other removes, as two removals split the account. Under different authorities the recovery key's wins whatever its epoch, which is how the recovery code answers a thief's old-key replacement, for the devices still reading that document. Each sits in a slot of its own (all of it but its signature), so a copy of any part of one can't put that one out of what a reader keeps.
 - **The take-up world against a lost device.** `LostRekeyWorld` is the take-up before a member has followed the replacement, reading epochs under the old identity key, which the attacker holds: the worst case. After it follows, epochs count under the new identity.
+
+## A new recovery code, as modelled
+
+A replacement can change the account's recovery key as well. It then names the new one, and two keys sign all of it, each under a label of its own: the new recovery key, and the authority, which is the old recovery key or, for a user without the old code, the old account key. A device follows one the old recovery key signed by itself. One only the old account key signed it follows on the user's word, given on that device: the new recovery code typed there, which must be the code of the recovery key the change names.
+
+The world (`ChangeWorld` in `protocol.pvl`): the attacker has the old account key and all a lost device held, as in Lost or Stolen's, and what a device the user keeps holds after the change too: the new fleet key, the new document's write ticket and the new account keys. It makes changes of its own, under recovery keys of its own, and copies any part of the user's. The old and the new recovery code are the user's alone.
+
+| Model | What it shows | Result |
+| --- | --- | --- |
+| `change-authenticity.pv` | A remaining device follows a change only to the key, ticket, identity, encryption key and recovery key of the one the user made, by the old code or on a yes, and takes up only those account keys, under that recovery key; and a device the change names never concludes that it was removed | holds |
+| `change-witness.pv` | Sanity: a device does follow on the old code, and one on a yes; one takes up the new keys, one the change leaves out concludes it was removed, and the attacker does hold the old account key and the new document's ticket | fails, as it must |
+
+`noyes` follows a change the old account key signed without the user's word. The first two queries fail: the attacker names a recovery key of its own, and remaining devices follow it to an account only the attacker can recover. The third still holds, as only the old recovery key's signature on a change says that anyone was removed.
+
+Assumed or argued, not proven:
+
+- **The user types the new code they were given**, and not one somebody else hands them. The yes is as good as that.
+- **Ranking.** A change waiting for a yes ranks below every other replacement, and one it is refused for can be answered with any of those; the fleet read's rule, tested in `keys-account`.
+- **The classical break** isn't asked about separately: nothing here rests on a document's secret, which the attacker has, and no signature falls to it.
 
 ## The backup, as modelled
 
@@ -515,8 +534,8 @@ The header's fields beside the offer's hash (friendship, accounts, share, vault)
 | `removal/expected.txt` | The removal suite's manifest |
 | `removal/primitives.pvl` | X-Wing, signatures, HPKE's base-mode key schedule and AEAD, the fleet key's MAC, the keyfile commitment and the move proof's fields, write tickets, a document's namespace-secret signatures, the signed formats and the classical break |
 | `removal/transport-fleet.pvl` | The fleet document, which the attacker reads and writes |
-| `removal/binding-*.pvl` | The removal, Lost or Stolen and the move proof as built (`current`) and seven weakenings; exactly one is loaded |
-| `removal/protocol.pvl` | The removal, the remaining devices, following, the removed device's two phases and the world; Lost or Stolen's world; taking up a re-key in its two steps, with its move proof and commitment; catching up after a missed re-key; the take-up against a lost device; the break worlds |
+| `removal/binding-*.pvl` | The removal, Lost or Stolen and the move proof as built (`current`) and eight weakenings; exactly one is loaded |
+| `removal/protocol.pvl` | The removal, the remaining devices, following, the removed device's two phases and the world; Lost or Stolen's world; a new recovery code's; taking up a re-key in its two steps, with its move proof and commitment; catching up after a missed re-key; the take-up against a lost device; the break worlds |
 | `removal/*.pv` | One group of queries each |
 | `backup/expected.txt` | The backup suite's manifest |
 | `backup/primitives.pvl` | Signatures (the identity keys' composite, Ed25519 for the weakenings, and the recovery key's SLH-DSA), the recovery secret's derivations, the backup KEM (X-Wing, and X25519 alone for the witness), HPKE's export and the chunk's AEAD, the file's and record's formats, generations and the classical break |

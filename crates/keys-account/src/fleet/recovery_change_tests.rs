@@ -1,0 +1,431 @@
+//! Tests of a replacement that changes the account's recovery key: signed by
+//! the old code or only by the account's keys, the user's yes, and a thief
+//! holding the account's keys.
+
+use super::*;
+
+impl World {
+    /// Alice's change of the recovery code to `new_code` and the account
+    /// keys to `keys`, signed by `old_code` or without it: Bob remains, Carol
+    /// goes.
+    fn plan_change(
+        &self,
+        old: &[FleetEntry],
+        keys: &AccountKeys,
+        new_code: &RecoverySecret,
+        old_code: Option<&RecoverySecret>,
+    ) -> Result<LostOrStolenPlan, RemovalRefused> {
+        plan_recovery_change(
+            &self.read_old(old).view,
+            &self.remover(),
+            &NewRecovery {
+                keys,
+                new_code,
+                old_code,
+            },
+            &[self.bob.id()],
+            &self.new_fleet(),
+            &[self.rekeyed_shared(), self.rekeyed_mine()],
+            write_access,
+        )
+    }
+
+    /// The documents before, with that change written into them.
+    fn changed(
+        &self,
+        keys: &AccountKeys,
+        new_code: &RecoverySecret,
+        old_code: Option<&RecoverySecret>,
+    ) -> (Vec<FleetEntry>, Vec<FleetEntry>) {
+        let mut old = self.before();
+        let plan = self
+            .plan_change(&old, keys, new_code, old_code)
+            .expect("plans");
+        old.extend(plan.old_doc.iter().map(|r| self.old(&self.alice, r)));
+        let new = plan
+            .new_doc
+            .iter()
+            .map(|r| self.new_doc(&self.alice, r))
+            .collect();
+        (old, new)
+    }
+
+    fn open(
+        &self,
+        old: &[FleetEntry],
+        me: &Device,
+        yes: Option<&RecoveryChangeYes>,
+    ) -> Result<FollowedSuccessor, SuccessorRefused> {
+        self.read_old(old)
+            .view
+            .open_move(0, me.keys.sync_keys(), yes, write_access)
+    }
+
+    /// The change `new_code` made, signed by Carol with the account's keys:
+    /// it copies `like`'s document, check and remover, and is sent to her
+    /// own account keys.
+    fn thiefs_twin(&self, like: &AccountReplacement) -> (AccountReplacement, RecoverySecret) {
+        let code = RecoverySecret::generate().expect("rng");
+        // Its check is the same, so the new identity decides which is higher.
+        let keys = std::iter::repeat_with(|| AccountKeys::replaced_under(&code).expect("rng"))
+            .find(|keys| keys.identity_public_key() > like.identity())
+            .expect("one that ranks higher");
+        let twin = AccountReplacement::sign(
+            by_account_key(&self.account, &code),
+            &self.identity(),
+            &self.account.recovery_public_key(),
+            &keys,
+            &OLD_DOC,
+            &self.new_key,
+            &NEW_DOC,
+            like.remover(),
+            like.survivors().iter().copied(),
+        )
+        .expect("signs");
+        (twin, code)
+    }
+}
+
+fn by_account_key<'a>(
+    account: &'a AccountKeys,
+    new_code: &'a RecoverySecret,
+) -> ReplacementSigner<'a> {
+    ReplacementSigner::Change {
+        by: ChangeSigner::AccountKey(account),
+        new_code,
+    }
+}
+
+fn new_recovery() -> (AccountKeys, RecoverySecret) {
+    let code = RecoverySecret::generate().expect("rng");
+    (AccountKeys::replaced_under(&code).expect("rng"), code)
+}
+
+/// Checks the device that opened `opened` ends up on the new document with
+/// `keys`, under their recovery key.
+fn assert_followed(w: &World, new: Vec<FleetEntry>, opened: FollowedSuccessor, keys: &AccountKeys) {
+    assert_eq!((opened.epoch, opened.doc_id), (1, NEW_DOC));
+    let change = opened.replacement.expect("a replacement");
+    let recovery = change.new_recovery().expect("a new recovery key");
+    let expected = AccountPublicKeys {
+        identity: change.identity(),
+        recovery,
+        encryption: change.encryption().clone(),
+    };
+    let followed = Followed {
+        new_anchor: AccountAnchor {
+            identity: change.identity(),
+            recovery,
+        },
+        key: opened.key,
+        expected,
+    };
+    assert_moved(w, new, &followed, keys);
+}
+
+#[test]
+fn a_change_the_old_code_signed_is_followed_without_a_yes() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    let (old, new) = w.changed(&keys, &code, Some(&w.recovery));
+    let view = w.read_old(&old).view;
+    let change = view.replacing.as_ref().expect("replaced");
+    assert_eq!(change.authority(), ReplacementAuthority::Recovery);
+    assert!(!change.needs_yes());
+    assert!(view.is_removed(&w.carol.id()));
+    // A caller that keeps to the recovery key it knows holds.
+    assert_eq!(
+        view.open_successor(0, w.bob.keys.sync_keys(), write_access)
+            .unwrap_err(),
+        SuccessorRefused::ChangesRecoveryKey
+    );
+    for device in [&w.alice, &w.bob] {
+        let opened = w.open(&old, device, None).expect("follows");
+        assert_followed(&w, new.clone(), opened, &keys);
+    }
+}
+
+#[test]
+fn a_change_without_the_old_code_waits_for_a_yes_and_removes_nobody() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    let (old, new) = w.changed(&keys, &code, None);
+    let view = w.read_old(&old).view;
+    assert!(view.replacing.as_ref().is_some_and(|r| r.needs_yes()));
+    // It is where the account may be going, so a device writes no more
+    // here, but everyone is still in the account.
+    assert!(view.successor.is_some());
+    assert!(view.removed.is_empty());
+    assert_eq!(view.devices.len(), 3);
+
+    let refused = |yes: Option<RecoveryChangeYes>| w.open(&old, &w.bob, yes.as_ref()).unwrap_err();
+    assert_eq!(refused(None), SuccessorRefused::NeedsYes);
+    for another in [&RecoverySecret::generate().expect("rng"), &w.recovery] {
+        assert_eq!(
+            refused(Some(RecoveryChangeYes::by_new_code(another))),
+            SuccessorRefused::NeedsYes
+        );
+    }
+    let yes = RecoveryChangeYes::by_new_code(&code);
+    let opened = w.open(&old, &w.bob, Some(&yes)).expect("follows");
+    assert_followed(&w, new, opened, &keys);
+    // One it leaves out can't follow it even so.
+    assert_eq!(
+        w.open(&old, &w.carol, Some(&yes)).unwrap_err(),
+        SuccessorRefused::NothingOpens
+    );
+}
+
+/// Carol, holding the account's keys, copies the document, check and remover
+/// of Alice's change, so what Alice sealed fits hers too, and hers ranks
+/// higher. The code Alice's user types still reaches only Alice's.
+#[test]
+fn a_yes_by_the_new_code_reaches_only_the_change_that_code_made() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    let (mut old, new) = w.changed(&keys, &code, None);
+    let alices = w.read_old(&old).view.replacing.expect("replaced");
+    let (twin, thiefs_code) = w.thiefs_twin(&alices);
+    old.push(w.old(
+        &w.carol,
+        &FleetRecord::AccountReplacement(Box::new(twin.clone())),
+    ));
+    let highest = w.read_old(&old).view.replacing.expect("replaced");
+    assert!(highest.is_same_as(&twin));
+
+    let yes = RecoveryChangeYes::by_new_code(&code);
+    let opened = w.open(&old, &w.bob, Some(&yes)).expect("follows");
+    assert_followed(&w, new, opened, &keys);
+    // The twin does open, for its own code: the sealing proves no maker.
+    let thiefs = RecoveryChangeYes::by_new_code(&thiefs_code);
+    assert!(w.open(&old, &w.bob, Some(&thiefs)).is_ok());
+    assert!(!yes.is_to(&twin));
+}
+
+#[test]
+fn an_ordinary_replacement_outranks_a_change_that_waits() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    for recovery in [None, Some(&w.recovery)] {
+        let (mut old, _) = w.changed(&keys, &code, None);
+        // Another document: the same one would be the same move.
+        let new_key = FleetKey::generate().expect("rng");
+        let replaced = w.account.replaced().expect("rng");
+        let plan = plan_lost_or_stolen(
+            &w.read_old(&old).view,
+            &Remover {
+                account: &w.account,
+                enrolment: &w.bob.enrolment,
+            },
+            &NewAccount {
+                keys: &replaced,
+                recovery: recovery.map(|secret| super::code(secret, FIRST_CODE_GENERATION)),
+            },
+            &[w.alice.id()],
+            &NewFleet {
+                key: &new_key,
+                doc_id: THIRD_DOC,
+                ticket: THIRD_FLEET_TICKET,
+            },
+            &[],
+            write_access,
+        )
+        .expect("plans past the change");
+        old.extend(plan.old_doc.iter().map(|r| w.old(&w.bob, r)));
+        // Even a yes doesn't bring the change back.
+        for yes in [None, Some(RecoveryChangeYes::by_new_code(&code))] {
+            let opened = w.open(&old, &w.alice, yes.as_ref()).expect("follows");
+            assert_eq!(opened.doc_id, THIRD_DOC);
+            assert_eq!(
+                opened.replacement.expect("a replacement").identity(),
+                replaced.identity_public_key()
+            );
+        }
+    }
+}
+
+/// Carol's change leaves Alice out. Until somebody says yes to it Alice is
+/// in the account, and can answer without the recovery code.
+#[test]
+fn a_change_that_waits_cant_stop_a_device_it_leaves_out() {
+    let w = World::new();
+    let mut old = w.before();
+    let (keys, code) = new_recovery();
+    let change = AccountReplacement::sign(
+        by_account_key(&w.account, &code),
+        &w.identity(),
+        &w.account.recovery_public_key(),
+        &keys,
+        &OLD_DOC,
+        &FleetKey::generate().expect("rng"),
+        &ROGUE_DOC,
+        &w.carol.enrolment,
+        [w.carol.id(), w.bob.id()],
+    )
+    .expect("signs");
+    old.push(w.old(&w.carol, &FleetRecord::AccountReplacement(Box::new(change))));
+    let replaced = w.account.replaced().expect("rng");
+    let plan = w.plan_lost_with(&old, &replaced, None).expect("plans");
+    old.extend(plan.old_doc.iter().map(|r| w.old(&w.alice, r)));
+    w.follow(&old, &w.bob, &replaced);
+}
+
+#[test]
+fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    let before = w.before();
+    let refused = |keys, new_code, old_code| {
+        w.plan_change(&before, keys, new_code, old_code)
+            .unwrap_err()
+    };
+    let (other_keys, other_code) = new_recovery();
+    for (keys, new_code, old_code) in [
+        // The old code isn't the account's.
+        (&keys, &code, Some(&other_code)),
+        // The new keys are under another new code.
+        (&other_keys, &code, None),
+        // The new code is the old one.
+        (&w.account, &w.recovery, Some(&w.recovery)),
+    ] {
+        assert_eq!(
+            refused(keys, new_code, old_code),
+            RemovalRefused::NotTheRecoveryKey
+        );
+    }
+
+    // Past any replacement ranked as high, and not past a higher one.
+    let replaced = w.account.replaced().expect("rng");
+    let third_key = FleetKey::generate().expect("rng");
+    let elsewhere = |old: &[FleetEntry], old_code| {
+        plan_recovery_change(
+            &w.read_old(old).view,
+            &w.remover(),
+            &NewRecovery {
+                keys: &keys,
+                new_code: &code,
+                old_code,
+            },
+            &[w.bob.id()],
+            &NewFleet {
+                key: &third_key,
+                doc_id: THIRD_DOC,
+                ticket: THIRD_FLEET_TICKET,
+            },
+            &[],
+            write_access,
+        )
+        .map(|_| ())
+    };
+    let (waiting, _) = w.changed(&other_keys, &other_code, None);
+    let (by_key, _) = w.lost_with(w.before(), &replaced, None);
+    let (by_code, _) = w.lost(w.before(), &replaced);
+    for old in [&waiting, &by_key, &by_code] {
+        assert_eq!(elsewhere(old, None), Err(RemovalRefused::MovedOn));
+    }
+    assert_eq!(
+        elsewhere(&by_code, Some(&w.recovery)),
+        Err(RemovalRefused::MovedOn)
+    );
+    for old in [&waiting, &by_key] {
+        assert_eq!(elsewhere(old, Some(&w.recovery)), Ok(()));
+    }
+}
+
+#[test]
+fn a_change_has_one_byte_form_and_counts_only_with_both_signatures() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    let (identity, recovery) = (w.identity(), w.account.recovery_public_key());
+    let sign = |signer| {
+        AccountReplacement::sign(
+            signer,
+            &identity,
+            &recovery,
+            &keys,
+            &OLD_DOC,
+            &w.new_key,
+            &NEW_DOC,
+            &w.alice.enrolment,
+            [w.alice.id()],
+        )
+        .expect("signs")
+    };
+    let by_old_code = || ReplacementSigner::Change {
+        by: ChangeSigner::Recovery(&w.recovery),
+        new_code: &code,
+    };
+    let changes = [sign(by_old_code()), sign(by_account_key(&w.account, &code))];
+    // The authority is part of what a change is; a hedged signature isn't.
+    assert!(!changes[0].is_same_as(&changes[1]));
+    assert!(changes[0].is_same_as(&sign(by_old_code())));
+    for change in changes {
+        assert!(change.is_authorised(&identity, &recovery));
+        assert_eq!(change.generation(), None);
+        // Not from another account, nor to the recovery key it has.
+        assert!(!change.is_authorised(&usable_signing_key(), &recovery));
+        assert!(!change.is_authorised(&identity, &code.public_key()));
+        let record = FleetRecord::AccountReplacement(Box::new(change));
+        let bytes = record.encode().expect("encodes");
+        let decode =
+            |bytes: &[u8]| FleetRecord::decode(FleetKind::AccountReplacement, bytes, &identity);
+        assert_eq!(decode(&bytes), Ok(record));
+        // Any byte of the new recovery key or of either signature changed,
+        // or the change passed off as an ordinary replacement, is refused.
+        let authority_at =
+            SIGNING_PUBLIC_KEY_BYTES + KEM_PUBLIC_BYTES + crate::enrolment::ENROLMENT_BYTES;
+        let survivors_at = bytes.len() - crate::fleet::successor::SUCCESSOR_BYTES - 2 - 32;
+        let authorised = |bytes: &[u8]| match decode(bytes) {
+            Ok(FleetRecord::AccountReplacement(read)) => read.is_authorised(&identity, &recovery),
+            _ => false,
+        };
+        assert!(authorised(&bytes));
+        for at in [
+            authority_at,
+            authority_at + 1,
+            authority_at + 1 + 32,
+            survivors_at - 1,
+        ] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            assert!(!authorised(&changed), "byte {at}");
+        }
+    }
+}
+
+/// A device's word on a Person is signed over the recovery key it was given
+/// under, so under a new one everyone is left out, and named.
+#[test]
+fn a_change_leaves_out_everyone_the_account_verified() {
+    let w = World::new();
+    let friend = verified(1);
+    let mut old = w.before();
+    old.push(w.old(&w.bob, &pin(&w, &w.bob, &friend)));
+    old.push(w.old(&w.bob, &link(&w, &w.bob, friend.person_id())));
+    let (keys, code) = new_recovery();
+    let plan = w
+        .plan_change(&old, &keys, &code, Some(&w.recovery))
+        .expect("plans");
+    assert_eq!(plan.people_left_out, [friend.person_id()]);
+    assert!(!plan.new_doc.iter().any(|record| matches!(
+        record,
+        FleetRecord::PersonPin(_) | FleetRecord::FriendshipLink(_)
+    )));
+}
+
+/// A backup key record is under one recovery key for its life.
+#[test]
+fn a_backup_key_isnt_carried_past_a_change() {
+    let w = World::new();
+    let record =
+        crate::backup::BackupKeyRecord::set_up(&w.recovery, &w.account, None).expect("sets up");
+    let (keys, code) = new_recovery();
+    for old_code in [None, Some(&w.recovery)] {
+        let (old, _) = w.changed(&keys, &code, old_code);
+        let change = w.read_old(&old).view.replacing.expect("replaced");
+        assert_eq!(
+            record.carried_past(&change, &w.account.recovery_public_key()),
+            Err(crate::backup::BackupKeyError::NotVouched)
+        );
+    }
+}

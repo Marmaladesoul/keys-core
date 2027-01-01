@@ -32,6 +32,22 @@
 //! that key too, it can race one of its own, which only the recovery code
 //! then outranks.
 //!
+//! **A replacement can change the recovery key too**
+//! ([`ReplacementSigner::Change`]):
+//! it then names the new one, signed by the new recovery key itself, so
+//! whoever made it holds the new code, beside its authority's signature.
+//! Both are under labels of their own, over every field and the new recovery
+//! key, so an ordinary replacement never reads as a change, nor a change as
+//! an ordinary one. It raises no backup generation: the backup key starts
+//! again under the new recovery key. One the recovery key being replaced
+//! signed ranks and counts as any other it signed. One only the old identity
+//! key signed waits for the user's word on each device
+//! ([`AccountReplacement::needs_yes`], [`RecoveryChangeYes`]), as every
+//! device holds that key and the change ends the one thing that outranks it:
+//! until then a device holds where it is, and the change removes nobody. It
+//! ranks below an ordinary replacement that key signed, so a user who says no
+//! can answer with one, with the recovery code or without.
+//!
 //! **A replacement starts the account's fleet epochs again**
 //! ([`REPLACEMENT_EPOCH`]). Epochs order the moves one identity key signs,
 //! and a replacement is the last thing that key's account reads: it names
@@ -55,8 +71,7 @@
 //! is only the record's signature. So a member takes up what opens only if
 //! it is exactly the account the followed replacement's authority signed,
 //! its identity and encryption keys, under the recovery key the member
-//! already holds: the recovery key is the account's, and no replacement
-//! changes it.
+//! already holds, or the new one a followed change names.
 //!
 //! The byte form: `identity ‖ member ‖ sealed`, the member a device id, the
 //! sealed field an envelope of an account's stored
@@ -95,6 +110,14 @@ pub(crate) const AUTHORITY_BYTES: usize = 1;
 const AUTHORITY_RECOVERY: u8 = 1;
 /// The byte form of [`ReplacementAuthority::AccountKey`].
 const AUTHORITY_ACCOUNT_KEY: u8 = 2;
+/// The byte form of a change of the recovery key signed by
+/// [`ReplacementAuthority::Recovery`].
+const AUTHORITY_RECOVERY_CHANGE: u8 = 3;
+/// The byte form of a change of the recovery key signed by
+/// [`ReplacementAuthority::AccountKey`].
+const AUTHORITY_ACCOUNT_KEY_CHANGE: u8 = 4;
+/// The version of the fields a change of the recovery key signs.
+const CHANGE_FIELDS_VERSION: u8 = 1;
 /// The recovery key's authorisation: the generation it raises the account
 /// to and its SLH-DSA signature.
 pub(crate) const RECOVERY_AUTHORISATION_BYTES: usize = GENERATION_BYTES + RECOVERY_SIGNATURE_BYTES;
@@ -124,10 +147,19 @@ pub const MAX_SURVIVORS: usize = 15;
 /// The fleet epoch of the document a replacement moves the account to: the
 /// first one a move leads to. No replacement has another.
 pub const REPLACEMENT_EPOCH: u64 = 1;
-/// The longest replacement: one the recovery key signed, naming the most
+/// The longest replacement that keeps the recovery key, the only kind a
+/// backup's chain carries: one the recovery key signed, naming the most
 /// survivors.
 pub(crate) const MAX_REPLACEMENT_BYTES: usize =
     REPLACEMENT_FIXED_BYTES + MAX_SURVIVORS * KEY_ID_BYTES;
+
+/// What a change of the recovery key adds to the longest replacement: the
+/// new recovery key and its signature, in place of the backup generation.
+const CHANGE_EXTRA_BYTES: usize =
+    RECOVERY_PUBLIC_KEY_BYTES + RECOVERY_SIGNATURE_BYTES - GENERATION_BYTES;
+/// The longest record of a replacement: a change of the recovery key, signed
+/// by the one it replaces and naming the most survivors.
+pub(crate) const MAX_REPLACEMENT_RECORD_BYTES: usize = MAX_REPLACEMENT_BYTES + CHANGE_EXTRA_BYTES;
 
 /// Labels the associated data, so it reads as nothing else.
 const BINDING_LABEL: &[u8] = b"keys sealed account keys binding";
@@ -272,6 +304,55 @@ pub enum ReplacementAuthority {
     Recovery,
 }
 
+/// Where a replacement ranks among those leaving one document, the lowest
+/// first. Within a rank, the higher check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReplacementRank {
+    /// A change of the recovery key only the old identity key signed.
+    NeedsYes,
+    /// An ordinary one the old identity key signed.
+    AccountKey,
+    /// Any the recovery key being left signed, a change of it or not.
+    Recovery,
+}
+
+impl ReplacementRank {
+    fn of(authority: ReplacementAuthority, changes_recovery: bool) -> Self {
+        match (authority, changes_recovery) {
+            (ReplacementAuthority::Recovery, _) => Self::Recovery,
+            (ReplacementAuthority::AccountKey, false) => Self::AccountKey,
+            (ReplacementAuthority::AccountKey, true) => Self::NeedsYes,
+        }
+    }
+}
+
+/// The user's word, given on this device, that a change of the recovery key
+/// is their own: the new recovery code, typed here. The new recovery key
+/// signed the whole change, so the code proves which change is meant, and a
+/// change made by anyone without it can't be said yes to. This is the one
+/// place that decides what a yes has to prove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryChangeYes {
+    recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES],
+}
+
+impl RecoveryChangeYes {
+    /// A yes by the new recovery code, as typed on this device.
+    #[must_use]
+    pub fn by_new_code(typed: &RecoverySecret) -> Self {
+        Self {
+            recovery: typed.public_key(),
+        }
+    }
+
+    /// Whether it says yes to `change`, already found authorised
+    /// ([`AccountReplacement::is_authorised`]).
+    #[must_use]
+    pub fn is_to(&self, change: &AccountReplacement) -> bool {
+        change.new_recovery() == Some(self.recovery)
+    }
+}
+
 /// A replacement's authority with what it signed into the replacement and
 /// its signature, which is as long as that authority's signatures are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +367,28 @@ enum Authorisation {
     /// is, so neither kind leaves the space of the other's signature
     /// unwritten.
     AccountKey(Signature),
+    /// Either's, over a new recovery key too.
+    Change(Box<RecoveryChange>),
+}
+
+/// A change of the recovery key, as a replacement carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoveryChange {
+    /// The new recovery key.
+    recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES],
+    /// The authority's signature.
+    signature: ChangeSignature,
+    /// The new recovery key's own.
+    by_new_code: Box<[u8; RECOVERY_SIGNATURE_BYTES]>,
+}
+
+/// The signature of a change's authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChangeSignature {
+    /// The recovery key it replaces.
+    Recovery(Box<[u8; RECOVERY_SIGNATURE_BYTES]>),
+    /// The identity key it replaces.
+    AccountKey(Signature),
 }
 
 impl Authorisation {
@@ -293,24 +396,44 @@ impl Authorisation {
         match self {
             Self::Recovery { .. } => ReplacementAuthority::Recovery,
             Self::AccountKey(_) => ReplacementAuthority::AccountKey,
+            Self::Change(change) => match change.signature {
+                ChangeSignature::Recovery(_) => ReplacementAuthority::Recovery,
+                ChangeSignature::AccountKey(_) => ReplacementAuthority::AccountKey,
+            },
+        }
+    }
+
+    fn new_recovery(&self) -> Option<[u8; RECOVERY_PUBLIC_KEY_BYTES]> {
+        match self {
+            Self::Recovery { .. } | Self::AccountKey(_) => None,
+            Self::Change(change) => Some(change.recovery),
         }
     }
 
     fn generation(&self) -> Option<u32> {
         match self {
             Self::Recovery { generation, .. } => Some(*generation),
-            Self::AccountKey(_) => None,
+            Self::AccountKey(_) | Self::Change(_) => None,
         }
     }
 
-    fn signature(&self) -> &[u8] {
+    /// The authority's signature, then, in a change, the new recovery key's.
+    fn encode_signatures(&self, out: &mut Vec<u8>) {
         match self {
-            Self::Recovery { signature, .. } => &signature[..],
-            Self::AccountKey(signature) => &signature[..],
+            Self::Recovery { signature, .. } => out.extend_from_slice(&signature[..]),
+            Self::AccountKey(signature) => out.extend_from_slice(&signature[..]),
+            Self::Change(change) => {
+                match &change.signature {
+                    ChangeSignature::Recovery(signature) => out.extend_from_slice(&signature[..]),
+                    ChangeSignature::AccountKey(signature) => out.extend_from_slice(&signature[..]),
+                }
+                out.extend_from_slice(&change.by_new_code[..]);
+            }
         }
     }
 
-    /// The authority byte, then, for the recovery key, the generation.
+    /// The authority byte, then the generation (an ordinary replacement the
+    /// recovery key signed) or the new recovery key (a change of it).
     fn encode_signed(&self, out: &mut Vec<u8>) {
         match self {
             Self::Recovery { generation, .. } => {
@@ -318,11 +441,17 @@ impl Authorisation {
                 out.extend_from_slice(&generation.to_be_bytes());
             }
             Self::AccountKey(_) => out.push(AUTHORITY_ACCOUNT_KEY),
+            Self::Change(change) => {
+                out.push(match change.signature {
+                    ChangeSignature::Recovery(_) => AUTHORITY_RECOVERY_CHANGE,
+                    ChangeSignature::AccountKey(_) => AUTHORITY_ACCOUNT_KEY_CHANGE,
+                });
+                out.extend_from_slice(&change.recovery);
+            }
         }
     }
 
-    /// Reads [`Self::encode_signed`], then a signature of its authority's
-    /// length.
+    /// Reads [`Self::encode_signed`], then [`Self::encode_signatures`].
     fn decode(reader: &mut Reader<'_>) -> Result<Self, RecordError> {
         Ok(match reader.array::<1>()?[0] {
             AUTHORITY_RECOVERY => Self::Recovery {
@@ -330,6 +459,16 @@ impl Authorisation {
                 signature: Box::new(reader.array()?),
             },
             AUTHORITY_ACCOUNT_KEY => Self::AccountKey(reader.array()?.into()),
+            AUTHORITY_RECOVERY_CHANGE => Self::Change(Box::new(RecoveryChange {
+                recovery: reader.array()?,
+                signature: ChangeSignature::Recovery(Box::new(reader.array()?)),
+                by_new_code: Box::new(reader.array()?),
+            })),
+            AUTHORITY_ACCOUNT_KEY_CHANGE => Self::Change(Box::new(RecoveryChange {
+                recovery: reader.array()?,
+                signature: ChangeSignature::AccountKey(reader.array()?.into()),
+                by_new_code: Box::new(reader.array()?),
+            })),
             _ => return Err(RecordError::Malformed),
         })
     }
@@ -352,6 +491,22 @@ pub enum ReplacementSigner<'a> {
     Recovery(CodeAuthority<'a>),
     /// The account keys being replaced.
     AccountKey(&'a AccountKeys),
+    /// A change of the recovery key to `new_code`'s, signed by it and by
+    /// the key `by`.
+    Change {
+        by: ChangeSigner<'a>,
+        new_code: &'a RecoverySecret,
+    },
+}
+
+/// The key that authorises a change of the recovery key.
+#[derive(Clone, Copy)]
+pub enum ChangeSigner<'a> {
+    /// The recovery key being replaced.
+    Recovery(&'a RecoverySecret),
+    /// The account keys being replaced, for a user without the old code:
+    /// each other device waits for the user's yes.
+    AccountKey(&'a AccountKeys),
 }
 
 impl ReplacementSigner<'_> {
@@ -359,9 +514,23 @@ impl ReplacementSigner<'_> {
     #[must_use]
     pub fn authority(self) -> ReplacementAuthority {
         match self {
-            Self::Recovery(_) => ReplacementAuthority::Recovery,
-            Self::AccountKey(_) => ReplacementAuthority::AccountKey,
+            Self::Recovery(_)
+            | Self::Change {
+                by: ChangeSigner::Recovery(_),
+                ..
+            } => ReplacementAuthority::Recovery,
+            Self::AccountKey(_)
+            | Self::Change {
+                by: ChangeSigner::AccountKey(_),
+                ..
+            } => ReplacementAuthority::AccountKey,
         }
+    }
+
+    /// Where a replacement it signs ranks.
+    #[must_use]
+    pub fn rank(self) -> ReplacementRank {
+        ReplacementRank::of(self.authority(), matches!(self, Self::Change { .. }))
     }
 
     /// The backup generation a replacement it signs raises the account to:
@@ -369,8 +538,70 @@ impl ReplacementSigner<'_> {
     fn generation(self) -> Option<u32> {
         match self {
             Self::Recovery(code) => Some(code.generation),
-            Self::AccountKey(_) => None,
+            Self::AccountKey(_) | Self::Change { .. } => None,
         }
+    }
+
+    /// The recovery key a change it signs names.
+    fn new_recovery(self) -> Option<[u8; RECOVERY_PUBLIC_KEY_BYTES]> {
+        match self {
+            Self::Recovery(_) | Self::AccountKey(_) => None,
+            Self::Change { new_code, .. } => Some(new_code.public_key()),
+        }
+    }
+
+    /// Whether it is the key of the account with this identity key and
+    /// recovery key.
+    fn is_the_accounts(
+        self,
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
+    ) -> bool {
+        match self {
+            Self::Recovery(CodeAuthority { secret, .. })
+            | Self::Change {
+                by: ChangeSigner::Recovery(secret),
+                ..
+            } => secret.public_key() == *recovery,
+            Self::AccountKey(keys)
+            | Self::Change {
+                by: ChangeSigner::AccountKey(keys),
+                ..
+            } => keys.identity_public_key() == *identity,
+        }
+    }
+
+    /// Signs `fields`, a replacement's.
+    fn sign(self, fields: &[&[u8]]) -> Result<Authorisation, SealError> {
+        let by_code = |secret: &RecoverySecret, statement| {
+            secret
+                .sign_statement(statement, fields)
+                .map_err(|_| SealError::Random)
+        };
+        Ok(match self {
+            Self::Recovery(code) => Authorisation::Recovery {
+                generation: code.generation,
+                signature: by_code(code.secret, RecoveryStatement::AccountReplaced)?,
+            },
+            Self::AccountKey(keys) => Authorisation::AccountKey(
+                keys.sign_statement(SignedStatement::AccountReplaced, fields)
+                    .into(),
+            ),
+            Self::Change { by, new_code } => Authorisation::Change(Box::new(RecoveryChange {
+                recovery: new_code.public_key(),
+                signature: match by {
+                    ChangeSigner::Recovery(secret) => ChangeSignature::Recovery(by_code(
+                        secret,
+                        RecoveryStatement::RecoveryKeyReplaced,
+                    )?),
+                    ChangeSigner::AccountKey(keys) => ChangeSignature::AccountKey(
+                        keys.sign_statement(SignedStatement::RecoveryKeyReplaced, fields)
+                            .into(),
+                    ),
+                },
+                by_new_code: by_code(new_code, RecoveryStatement::NewRecoveryKey)?,
+            })),
+        })
     }
 }
 
@@ -398,7 +629,8 @@ impl AccountReplacement {
     /// # Errors
     /// [`SealError::Record`] with [`RecordError::Invalid`] if `signer` isn't
     /// the account's recovery key or identity key, `new` isn't under
-    /// `recovery` or has the identity key it replaces, `remover` isn't
+    /// `recovery` (in a change, under the new code's recovery key, another
+    /// than `recovery`) or has the identity key it replaces, `remover` isn't
     /// enrolled under `old_identity`, the survivors aren't one to
     /// [`MAX_SURVIVORS`] device ids with `remover` among them, or the
     /// successor can't be signed ([`FleetSuccessor::sign`]);
@@ -420,12 +652,10 @@ impl AccountReplacement {
         survivors.sort_unstable();
         survivors.dedup();
         let public = new.public_keys();
-        let signer_is_the_accounts = match signer {
-            ReplacementSigner::Recovery(code) => code.secret.public_key() == *recovery,
-            ReplacementSigner::AccountKey(keys) => keys.identity_public_key() == *old_identity,
-        };
-        if !signer_is_the_accounts
-            || public.recovery != *recovery
+        let new_recovery = signer.new_recovery();
+        if !signer.is_the_accounts(old_identity, recovery)
+            || new_recovery == Some(*recovery)
+            || public.recovery != new_recovery.unwrap_or(*recovery)
             || public.identity == *old_identity
             || DeviceEnrolment::open(&remover.to_bytes(), old_identity).is_err()
             || !survivors_are_canonical(&survivors, &remover.device_id())
@@ -445,26 +675,15 @@ impl AccountReplacement {
         replacement.authorisation = replacement.with_signed_fields(
             old_identity,
             signer.generation(),
-            |fields| match signer {
-                ReplacementSigner::Recovery(code) => code
-                    .secret
-                    .sign_statement(RecoveryStatement::AccountReplaced, fields)
-                    .map(|signature| Authorisation::Recovery {
-                        generation: code.generation,
-                        signature,
-                    })
-                    .map_err(|_| SealError::Random),
-                ReplacementSigner::AccountKey(keys) => Ok(Authorisation::AccountKey(
-                    keys.sign_statement(SignedStatement::AccountReplaced, fields)
-                        .into(),
-                )),
-            },
+            new_recovery.as_ref(),
+            |fields| signer.sign(fields),
         )?;
         Ok(replacement)
     }
 
     /// Whether its authority signed this replacement of the account whose
-    /// identity key is `old_identity` and recovery key `recovery`.
+    /// identity key is `old_identity` and recovery key `recovery`, and, in a
+    /// change of the recovery key, the new one did too.
     #[must_use]
     pub fn is_authorised(
         &self,
@@ -472,7 +691,8 @@ impl AccountReplacement {
         recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
     ) -> bool {
         let generation = self.authorisation.generation();
-        self.with_signed_fields(old_identity, generation, |fields| {
+        let new_recovery = self.new_recovery();
+        self.with_signed_fields(old_identity, generation, new_recovery.as_ref(), |fields| {
             match &self.authorisation {
                 Authorisation::Recovery { signature, .. } => {
                     RecoveryStatement::AccountReplaced.verify(recovery, fields, signature)
@@ -480,14 +700,36 @@ impl AccountReplacement {
                 Authorisation::AccountKey(signature) => {
                     SignedStatement::AccountReplaced.verify(old_identity, fields, signature)
                 }
+                Authorisation::Change(change) => {
+                    let by_authority = match &change.signature {
+                        ChangeSignature::Recovery(signature) => {
+                            RecoveryStatement::RecoveryKeyReplaced
+                                .verify(recovery, fields, signature)
+                        }
+                        ChangeSignature::AccountKey(signature) => {
+                            SignedStatement::RecoveryKeyReplaced.verify(
+                                old_identity,
+                                fields,
+                                signature,
+                            )
+                        }
+                    };
+                    by_authority
+                        && change.recovery != *recovery
+                        && RecoveryStatement::NewRecoveryKey.verify(
+                            &change.recovery,
+                            fields,
+                            &change.by_new_code,
+                        )
+                }
             }
         })
     }
 
     /// Whether `other` is this replacement, whatever its authority's
-    /// signature's bytes: the same byte form with that signature left out,
-    /// under the same authority. The recovery key signs hedged, so one
-    /// replacement signed twice (a Lost or Stolen run again after it
+    /// signature's bytes (or a new recovery key's): the same byte form with
+    /// those signatures left out, under the same authority. The recovery key
+    /// signs hedged, so one replacement signed twice (a Lost or Stolen run again after it
     /// stopped part way) has two signatures; both are this replacement. The
     /// signatures it still compares (the remover's enrolment, the
     /// successor's) are deterministic as our keys sign them. A key holder's
@@ -500,12 +742,14 @@ impl AccountReplacement {
         self.subject() == other.subject()
     }
 
-    /// The fields its authority signs, the backup `generation` it raises
-    /// the account to last (the recovery key's only).
+    /// The fields its authority signs, last the backup `generation` it
+    /// raises the account to (the recovery key's only) or, in a change, the
+    /// new recovery key.
     fn with_signed_fields<T>(
         &self,
         old_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
         generation: Option<u32>,
+        new_recovery: Option<&[u8; RECOVERY_PUBLIC_KEY_BYTES]>,
         with: impl FnOnce(&[&[u8]]) -> T,
     ) -> T {
         let epoch = self.successor.epoch().to_be_bytes();
@@ -514,8 +758,13 @@ impl AccountReplacement {
         let survivors = concat_ids(&self.survivors);
         let remover = self.remover.to_bytes();
         let generation = generation.map(u32::to_be_bytes);
+        let version = [if new_recovery.is_some() {
+            CHANGE_FIELDS_VERSION
+        } else {
+            REPLACEMENT_FIELDS_VERSION
+        }];
         let mut fields: Vec<&[u8]> = vec![
-            &[REPLACEMENT_FIELDS_VERSION],
+            &version,
             old_identity,
             &self.identity,
             self.encryption.as_bytes(),
@@ -526,6 +775,7 @@ impl AccountReplacement {
             &survivors,
         ];
         fields.extend(generation.as_ref().map(<[u8; GENERATION_BYTES]>::as_slice));
+        fields.extend(new_recovery.map(<[u8; RECOVERY_PUBLIC_KEY_BYTES]>::as_slice));
         with(&fields)
     }
 
@@ -535,9 +785,30 @@ impl AccountReplacement {
         self.authorisation.authority()
     }
 
+    /// The new recovery key, if it changes the account's.
+    #[must_use]
+    pub fn new_recovery(&self) -> Option<[u8; RECOVERY_PUBLIC_KEY_BYTES]> {
+        self.authorisation.new_recovery()
+    }
+
+    /// Where it ranks among the replacements leaving its document.
+    #[must_use]
+    pub fn rank(&self) -> ReplacementRank {
+        ReplacementRank::of(self.authority(), self.new_recovery().is_some())
+    }
+
+    /// Whether a device follows it only on the user's yes there
+    /// ([`RecoveryChangeYes`]), and it removes nobody until then: a change
+    /// of the recovery key that the one it replaces didn't sign.
+    #[must_use]
+    pub fn needs_yes(&self) -> bool {
+        self.rank() == ReplacementRank::NeedsYes
+    }
+
     /// The backup generation the recovery key signed into it, the one it
     /// raises the account to; `None` for one the old identity key signed,
-    /// which raises none.
+    /// which raises none, and for a change of the recovery key, under which
+    /// the backup key starts again.
     #[must_use]
     pub fn generation(&self) -> Option<u32> {
         self.authorisation.generation()
@@ -631,13 +902,14 @@ impl AccountReplacement {
         out.extend_from_slice(self.encryption.as_bytes());
         out.extend_from_slice(&self.remover.to_bytes());
         self.authorisation.encode_signed(out);
-        out.extend_from_slice(self.authorisation.signature());
+        self.authorisation.encode_signatures(out);
         push_field(out, &concat_ids(&self.survivors));
         self.successor.encode(out);
         Ok(())
     }
 
-    /// The record's byte form without its signature, in a fixed order.
+    /// The record's byte form without its authority's signature, or a new
+    /// recovery key's, in a fixed order.
     fn encode_unsigned(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.identity);
         out.extend_from_slice(self.encryption.as_bytes());

@@ -1,0 +1,15 @@
+(* A new recovery code, against an attacker holding the old account identity
+   key and everything a lost device and a kept one hold, the new account
+   keys among it: a remaining device follows a change of the recovery key
+   only to what the user's own change named, the new recovery key included,
+   whether the old code signed it or the user said yes to it there, and takes
+   up only those account keys under that recovery key. And a device the
+   change names never concludes that it was removed. *)
+
+query m: spkey, e: bitstring, k: bitstring, t: bitstring, i: spkey, x: kempk, r: spkey;
+  event(FollowedChange(m, e, k, t, i, x, r)) ==> event(Changed(e, k, t, i, x, r)).
+query m: spkey, key: sigkey, enc: kemsk, r: spkey;
+  event(TookUpChange(m, key, enc, r)) ==> event(NewAccountUnder(key, enc, r)).
+query event(SawLeftOut(spk(keptDevice))).
+
+process ClassicalIntact | ChangeWorld

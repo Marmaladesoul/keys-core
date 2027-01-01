@@ -21,7 +21,8 @@
 # `nsproof` proves a vault's move with a signature under the old document's
 # namespace secret, as it once was; `proofnocommit` leaves the commitment
 # out of the move proof; `keyonly` makes it under the keyfile key alone,
-# without the old document's secret.
+# without the old document's secret; `noyes` follows a change of the
+# recovery key the old account key signed without the user's word.
 #
 # Each model runs one world, which its last line names: no break, the
 # classical break after everything (harvest, lost-harvest), or the
@@ -87,6 +88,15 @@ lost-secrecy       fleet noself     - false false false false false
 # account keys it sealed. The recovery key's signature is what it can't
 # make, which is why a recovery-signed replacement outranks.
 lost-authenticity  fleet oldkey     - false false false
+
+# A new recovery code (ChangeWorld): the attacker holds the old account key,
+# as a lost device does, and the new fleet key and account keys, as a kept
+# one does. Without the user's word it moves remaining devices to an account
+# under a recovery key of its own; it still tells no device it was removed,
+# which takes the old code.
+change-authenticity  fleet current - true true true
+change-witness       fleet current - false false false false false false
+change-authenticity  fleet noyes   - false false true
 
 # Taking up a re-key (RekeyWorld): the attacker signs as the account, as a
 # current device that never held the vault does, and seals a member

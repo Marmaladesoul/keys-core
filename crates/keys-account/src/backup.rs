@@ -365,9 +365,9 @@ impl BackupKeyRecord {
     ///
     /// # Errors
     /// [`BackupKeyError::NotVouched`] if the binding isn't `recovery`'s, a
-    /// link isn't authorised, a recovery-signed link signed a generation no
-    /// higher than the chain's before it, or a link returns to an identity
-    /// key the chain has already passed.
+    /// link isn't authorised or changes the recovery key, a recovery-signed
+    /// link signed a generation no higher than the chain's before it, or a
+    /// link returns to an identity key the chain has already passed.
     pub fn chain(
         &self,
         recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
@@ -383,7 +383,12 @@ impl BackupKeyRecord {
         };
         let mut passed = vec![chain.writer];
         for link in &self.chain {
-            if !link.is_authorised(&chain.writer, recovery) || passed.contains(&link.identity()) {
+            // Under a changed recovery key the backup key starts again: a
+            // change is no link of a chain.
+            if link.new_recovery().is_some()
+                || !link.is_authorised(&chain.writer, recovery)
+                || passed.contains(&link.identity())
+            {
                 return Err(BackupKeyError::NotVouched);
             }
             passed.push(link.identity());

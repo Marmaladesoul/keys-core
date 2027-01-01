@@ -150,6 +150,13 @@ const nothingBound: bitstring.
    remaining. *)
 fun replacement(bitstring, bitstring, bitstring, spkey, kempk, bitstring, bitstring): bitstring
   [data].
+(* A replacement that changes the recovery key: its fields and the new
+   recovery key. Its authority and the new recovery key each sign all of it,
+   under a label of their own, so neither signature stands for the other,
+   nor an ordinary replacement's for either. *)
+fun recoveryChange(bitstring, spkey): bitstring [data].
+fun byAuthority(bitstring): bitstring [data].
+fun byNewCode(bitstring): bitstring [data].
 (* The devices a replacement names as remaining, by id: two, the remover
    and one more. *)
 fun remaining(bitstring, bitstring): bitstring [data].

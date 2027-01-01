@@ -134,7 +134,7 @@ use keys_pairing::{AccountPublicKeys, DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
 use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
-use super::replacement::{AccountReplacement, SealedAccountKeys};
+use super::replacement::{AccountReplacement, RecoveryChangeYes, SealedAccountKeys};
 use super::secrets::{EpochBinding, EpochChecks, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::enrolment::DeviceEnrolment;
@@ -900,13 +900,16 @@ pub struct FleetView {
     pub successor: Option<Box<FleetSuccessor>>,
     /// The secrets for that successor, by the device that sealed them,
     /// ascending by sealer then member: each current device's, or for a
-    /// replacement, its remover's for the devices it names.
+    /// replacement, its remover's for the devices it names. Where that
+    /// replacement needs the user's yes, every waiting change's remover's.
     pub successor_secrets: Vec<(DeviceId, SuccessorSecrets)>,
     /// The account's keys replaced from this document, if they have been:
     /// the highest-ranked authorised replacement, recovery-signed before
     /// old-key-signed. A device a recovery-signed one names follows it even
     /// if the old identity key has tombstoned it; an old-key one reinstates
-    /// nobody.
+    /// nobody. One that needs the user's yes
+    /// ([`AccountReplacement::needs_yes`]) is only offered: it removes
+    /// nobody either.
     ///
     /// Boxed so that `None` is a null pointer: held inline, the unwritten
     /// space a `None` leaves would be copied from the stack, with whatever
@@ -925,7 +928,8 @@ pub struct FleetView {
     /// Current devices, in ascending order of device id.
     pub devices: Vec<FleetDevice>,
     /// Removed devices' ids, ascending: those with a tombstone, and, with
-    /// [`Self::replacing`], every device enrolled here that it doesn't name.
+    /// [`Self::replacing`] (but not one that waits for a yes), every device
+    /// enrolled here that it doesn't name.
     /// A device it names under the recovery key isn't removed, tombstone or
     /// not.
     pub removed: Vec<DeviceId>,
@@ -1006,6 +1010,14 @@ pub enum SuccessorRefused {
     /// successor names.
     #[error("nothing sealed for this device opens to the successor")]
     NothingOpens,
+    /// The successor changes the account's recovery key, which only
+    /// [`FleetView::open_move`] follows.
+    #[error("the account's recovery key was changed")]
+    ChangesRecoveryKey,
+    /// Only the account's own keys signed the change of its recovery key,
+    /// and no yes to it was given on this device.
+    #[error("the change of the account's recovery key waits for the user's yes")]
+    NeedsYes,
 }
 
 /// The account's new fleet document, as a device follows it: its epoch, its
@@ -1092,29 +1104,73 @@ impl FleetView {
             .collect()
     }
 
-    /// The account's new fleet document for this device, `me`, which has
-    /// accepted fleet epochs up to `accepted_epoch`: from the first of its
-    /// successor secrets (from current devices) that opens to a key and a
-    /// write ticket, as `write_access` reads a ticket (the document it
-    /// gives write access to, if any), that the successor names together.
+    /// As [`Self::open_move`], for a caller that keeps to the recovery key it
+    /// knows.
     ///
     /// # Errors
-    /// [`SuccessorRefused::NoSuccessor`] if there is none,
-    /// [`SuccessorRefused::Stale`] if it is no replacement and its epoch
-    /// isn't above `accepted_epoch`, [`SuccessorRefused::NothingOpens`] if nothing
-    /// sealed for `me` opens to what it names.
+    /// [`SuccessorRefused::ChangesRecoveryKey`] for a change of the recovery
+    /// key, so such a caller holds where it is; otherwise as
+    /// [`Self::open_move`].
     pub fn open_successor(
         &self,
         accepted_epoch: u64,
         me: &DeviceSyncKeys,
         write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
     ) -> Result<FollowedSuccessor, SuccessorRefused> {
-        let successor = self
-            .successor
-            .as_deref()
-            .ok_or(SuccessorRefused::NoSuccessor)?;
+        if self
+            .replacing
+            .as_ref()
+            .is_some_and(|replacement| replacement.new_recovery().is_some())
+        {
+            return Err(SuccessorRefused::ChangesRecoveryKey);
+        }
+        self.open_move(accepted_epoch, me, None, write_access)
+    }
+
+    /// The account's new fleet document for this device, `me`, which has
+    /// accepted fleet epochs up to `accepted_epoch`: from the first of its
+    /// successor secrets (from current devices) that opens to a key and a
+    /// write ticket, as `write_access` reads a ticket (the document it
+    /// gives write access to, if any), that the successor names together.
+    ///
+    /// Where the successor is a change of the recovery key that waits for
+    /// the user's word, `yes` picks the change it is to, whichever of those
+    /// waiting ranks highest: the account's keys can put any number there.
+    /// Anything that outranks a waiting change is followed without one.
+    ///
+    /// # Errors
+    /// [`SuccessorRefused::NeedsYes`] if the successor waits for a yes and
+    /// `yes` is to none of those waiting,
+    /// [`SuccessorRefused::NoSuccessor`] if there is none,
+    /// [`SuccessorRefused::Stale`] if it is no replacement and its epoch
+    /// isn't above `accepted_epoch`, [`SuccessorRefused::NothingOpens`] if nothing
+    /// sealed for `me` opens to what it names.
+    pub fn open_move(
+        &self,
+        accepted_epoch: u64,
+        me: &DeviceSyncKeys,
+        yes: Option<&RecoveryChangeYes>,
+        write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
+    ) -> Result<FollowedSuccessor, SuccessorRefused> {
+        let replacing = match self.replacing.as_deref() {
+            Some(waiting) if waiting.needs_yes() => {
+                let said_yes = self
+                    .waiting_changes()
+                    .filter(|change| yes.is_some_and(|yes| yes.is_to(change)));
+                Some(highest_replacement(said_yes).ok_or(SuccessorRefused::NeedsYes)?)
+            }
+            replacing => replacing.cloned(),
+        };
+        let successor = match &replacing {
+            Some(replacement) => replacement.successor(),
+            None => self
+                .successor
+                .as_deref()
+                .cloned()
+                .ok_or(SuccessorRefused::NoSuccessor)?,
+        };
         // A replacement starts the epochs again, whatever was accepted.
-        if self.replacing.is_none() && successor.epoch() <= accepted_epoch {
+        if replacing.is_none() && successor.epoch() <= accepted_epoch {
             return Err(SuccessorRefused::Stale {
                 epoch: successor.epoch(),
                 accepted: accepted_epoch,
@@ -1125,7 +1181,7 @@ impl FleetView {
             .find_map(|(sealer, secrets)| {
                 // A replacement's secrets are the remover's; others, a
                 // current device's.
-                let sealer = match &self.replacing {
+                let sealer = match &replacing {
                     Some(replacement) => replacement.remover().device_id(),
                     None => self
                         .devices
@@ -1133,17 +1189,32 @@ impl FleetView {
                         .any(|device| device.enrolment.device_id() == *sealer)
                         .then_some(*sealer)?,
                 };
-                let (key, ticket) = secrets.open(&self.doc_id, successor, me, &sealer)?;
+                let (key, ticket) = secrets.open(&self.doc_id, &successor, me, &sealer)?;
                 let doc_id = write_access(&ticket)?.doc_id;
                 successor.names(&key, &doc_id).then_some(FollowedSuccessor {
                     epoch: successor.epoch(),
                     doc_id,
                     key,
                     ticket,
-                    replacement: self.replacing.clone(),
+                    replacement: replacing.clone().map(Box::new),
                 })
             })
             .ok_or(SuccessorRefused::NothingOpens)
+    }
+
+    /// The changes of the recovery key leaving this document that wait for
+    /// the user's yes, in no particular order.
+    fn waiting_changes(&self) -> impl Iterator<Item = &AccountReplacement> {
+        self.account_records
+            .iter()
+            .filter_map(|record| match record {
+                FleetRecord::AccountReplacement(change)
+                    if change.needs_yes() && change.successor().leaves(&self.doc_id) =>
+                {
+                    Some(&**change)
+                }
+                _ => None,
+            })
     }
 }
 
@@ -1456,18 +1527,18 @@ fn settle(
         // Removed: whoever has a tombstone, and, once the account's keys are
         // replaced from here, every device enrolled that the replacement
         // doesn't name. One it does name under the recovery key isn't,
-        // whatever tombstone the old identity key signed.
+        // whatever tombstone the old identity key signed. One that waits for
+        // the user's yes says nothing of who remains: whoever holds the old
+        // identity key could otherwise remove the device it is refused on.
         let replacing = replacing(&opened, doc_id);
+        let settled = replacing.as_ref().filter(|r| !r.needs_yes());
         let removed: BTreeSet<DeviceId> = opened
             .iter()
             .filter_map(|o| match &o.record {
-                FleetRecord::Tombstone(tombstone) => Some(tombstone.device_id()).filter(|device| {
-                    !replacing
-                        .as_ref()
-                        .is_some_and(|r| r.reinstates_device(device))
-                }),
+                FleetRecord::Tombstone(tombstone) => Some(tombstone.device_id())
+                    .filter(|device| !settled.is_some_and(|r| r.reinstates_device(device))),
                 FleetRecord::Enrolment(enrolment) => Some(enrolment.device_id())
-                    .filter(|device| replacing.as_ref().is_some_and(|r| !r.names(device))),
+                    .filter(|device| settled.is_some_and(|r| !r.names(device))),
                 _ => None,
             })
             .collect();
@@ -1509,7 +1580,7 @@ fn settle(
         let mut counting = Vec::new();
         let mut round_refused = Vec::new();
         for o in &opened {
-            let counted = counts(o, &roster_devices, &removed, &clashing, replacing.as_ref())
+            let counted = counts(o, &roster_devices, &removed, &clashing, settled)
                 .and_then(|()| made_by_its_device(&o.record, &roster_devices, recovery));
             match counted {
                 Ok(()) => counting.push(o.clone()),
@@ -2104,8 +2175,8 @@ struct Successors {
 }
 
 /// The account's keys replaced from document `doc_id`, if they have been:
-/// the highest of the authorised replacements leaving it, recovery-signed
-/// above signed by the old identity key, then by check, then subject
+/// the highest of the authorised replacements leaving it, by rank
+/// ([`AccountReplacement::rank`]), then by check, then subject
 /// (so a twin, the same successor signed again, can't flap). Its
 /// remover's enrolment travels in it, so it counts for following the
 /// replacement even if the old identity key signed an enrolment clashing
@@ -2132,7 +2203,7 @@ pub(super) fn highest_replacement<'a>(
     replacements
         .max_by_key(|replacement| {
             (
-                replacement.authority(),
+                replacement.rank(),
                 replacement.successor().check(),
                 replacement.subject(),
             )
@@ -2207,9 +2278,22 @@ fn successor_view(
             .filter(|successor| successor.leaves(doc_id))
             .max_by_key(|successor| (successor.epoch(), successor.check()))
     });
+    // Of changes that wait for a yes, which one the user means isn't known
+    // here: every one's are shown.
+    let sealed_for_a_waiting_change = |sealer: &DeviceId, secrets: &SuccessorSecrets| {
+        kept.iter().any(|o| {
+            matches!(&o.record, FleetRecord::AccountReplacement(change)
+                if change.needs_yes()
+                    && change.successor().leaves(doc_id)
+                    && change.sealed_by_remover(sealer, secrets))
+        })
+    };
     let counts_for =
         |sealer: &DeviceId, secrets: &SuccessorSecrets, successor: &FleetSuccessor| match replacing
         {
+            Some(r) if r.needs_yes() => {
+                sealed_for_a_waiting_change(sealer, secrets) && roster_devices.contains_key(sealer)
+            }
             Some(r) => {
                 r.reinstates(sealer, secrets)
                     || (r.sealed_by_remover(sealer, secrets) && roster_devices.contains_key(sealer))
