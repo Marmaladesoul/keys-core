@@ -8,7 +8,7 @@ account-heads.sh 72
 account-identity-at-rest.sh 2
 account-last-copy.sh 5
 account-lost-or-stolen.sh 291
-account-new-recovery-code.sh 29
+account-new-recovery-code.sh 150
 account-people.sh 29
 account-recovery-code.sh 3
 account-remove-device.sh 341
@@ -197,6 +197,7 @@ sync-lifecycle-lost-or-stolen-replacing.sh 133
 sync-lifecycle-lost-or-stolen-unserved.sh 223
 sync-lifecycle-lost-or-stolen.sh 117
 sync-lifecycle-merge-killed.sh 44
+sync-lifecycle-new-recovery-code.sh 141
 sync-lifecycle-put-back-password.sh 139
 sync-lifecycle-put-back-twice-at-once.sh 205
 sync-lifecycle-put-back-unticked.sh 206
