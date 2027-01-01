@@ -41,6 +41,11 @@
 //!    Record the document it returns in the list, as for
 //!    [`SyncService::join`], then [`SyncService::take_part`].
 //!
+//! A client may do this unasked only where every device that gave the vault
+//! is one it knows from outside the fleet and this device never had it, and
+//! checks that again between joining and taking part
+//! (KNOWN-SECURITY-LIMITATIONS.md §5). Otherwise it asks the user first.
+//!
 //! The copy this device had and the copies on the document are merged as
 //! any sync round merges them: switching on combines two copies of one
 //! vault, it doesn't choose between them. A device with no copy takes one
@@ -479,6 +484,12 @@ impl SyncService {
     /// beside it. Record the document it returns in the list, as for
     /// [`Self::join`], then [`Self::take_part`]. Asked again once the vault
     /// syncs, it is refused [`SyncTakeUpRefused::AlreadySynced`].
+    ///
+    /// This works from the latest read, which can be newer than the status a
+    /// client last saw. A client that takes a vault up unasked, going by who
+    /// sealed it, checks that again once this returns, from a fresh status
+    /// and for the document returned, before [`Self::take_part`]
+    /// (KNOWN-SECURITY-LIMITATIONS.md §5).
     ///
     /// # Errors
     /// [`SyncVerbError::TakeUpRefused`] with the reason
