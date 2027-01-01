@@ -70,6 +70,20 @@ fn reopen_kdbx(path: &std::path::Path) -> Kdbx<Unlocked> {
         .expect("unlock kdbx")
 }
 
+/// Reopen `path` in an app whose clock stands at `now`.
+fn reopen_kdbx_at(path: &std::path::Path, now: chrono::DateTime<chrono::Utc>) -> Kdbx<Unlocked> {
+    Kdbx::open(path)
+        .expect("open kdbx")
+        .read_header()
+        .expect("read header")
+        .unlock_with_clock_and_protector(
+            &composite(),
+            Box::new(keepass_core::model::FixedClock(now)),
+            Some(protector()),
+        )
+        .expect("unlock kdbx")
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     kdbx_path: std::path::PathBuf,
@@ -381,7 +395,8 @@ fn a_peer_cannot_take_the_vault_files_owner_id() {
 /// the reconcile is `NoChange` (loop-safe — nothing advanced ⇒ nothing to
 /// save). The peer's tag does NOT silently appear on the local entry; it
 /// surfaces through the resolver's "theirs" instead. A re-reconcile stays a
-/// stable no-op.
+/// stable no-op. The disk's edit is the later one, so its tag order would be
+/// the one to take if the tags had settled.
 #[test]
 fn park_conflicts_held_entry_does_not_fold_peer_tag() {
     let mut f = fixture();
@@ -404,7 +419,8 @@ fn park_conflicts_held_entry_does_not_fold_peer_tag() {
 
     // Disk: rename the SAME entry's title differently (→ Conflict) AND add a
     // tag local doesn't have.
-    let mut external = reopen_kdbx(&f.kdbx_path);
+    let later = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let mut external = reopen_kdbx_at(&f.kdbx_path, later);
     external
         .edit_entry(
             keepass_core::model::EntryId(seed_uuid),
@@ -2831,4 +2847,92 @@ fn two_devices_with_different_icons_stop_writing_one_file() {
             }
         }
     }
+}
+
+/// What a later copy of an entry changes beside its title.
+#[derive(Debug, Clone, Copy)]
+enum Beside {
+    Nothing,
+    Tag,
+    Color,
+}
+
+/// A peer's edit, and how many seconds after this device's it came.
+type PeerEdit = (Beside, i64);
+
+/// This device's renamed entry, and a copy for each of `peers`, edited from
+/// the same version. Each copy is taken once for each unlock, as an unsettled
+/// one is offered. Says of each time whether it owed a save.
+fn saves_owed_for_copies_offered_again(peers: &[PeerEdit]) -> Vec<bool> {
+    const UNLOCKS: usize = 3;
+    let mut f = fixture();
+    let seed = f
+        .engine
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid;
+    f.engine
+        .update_entry(
+            seed,
+            keys_engine::EntryUpdate {
+                title: Some("local-rename".into()),
+                ..Default::default()
+            },
+        )
+        .expect("local edit");
+    let edited = chrono::Utc::now();
+    let mut copies = Vec::new();
+    for (n, (beside, seconds)) in peers.iter().enumerate() {
+        let later = edited + chrono::Duration::seconds(*seconds);
+        let mut peer = reopen_kdbx_at(&f.kdbx_path, later);
+        peer.edit_entry(
+            keepass_core::model::EntryId(seed),
+            keepass_core::model::HistoryPolicy::Snapshot,
+            |e| {
+                e.set_title(format!("title-{n}"));
+                match beside {
+                    Beside::Nothing => {}
+                    Beside::Tag => e.add_tag(format!("tag-{n}")),
+                    Beside::Color => e.set_foreground_color(format!("#00000{n}")),
+                }
+            },
+        )
+        .expect("peer edit");
+        let path = f.kdbx_path.with_file_name(format!("peer-{n}.kdbx"));
+        std::fs::write(&path, peer.save_to_bytes().expect("bytes")).expect("write");
+        copies.push((format!("peer-{n}"), path));
+    }
+    let mut owed = Vec::new();
+    for _ in 0..UNLOCKS {
+        for (owner, path) in &copies {
+            let pulled = f
+                .engine
+                .ingest_peer_from_kdbx(path, &composite(), owner)
+                .expect("pull");
+            owed.push(!matches!(pulled.result, ParkConflictsResult::NoChange));
+        }
+    }
+    owed
+}
+
+/// A copy whose conflict is held is offered again after each unlock. A value
+/// that merges meanwhile owes a save when it first comes, and no copy owes one
+/// again, with one other device or two.
+#[test]
+fn a_held_copy_offered_again_owes_no_save() {
+    use Beside::{Color, Nothing, Tag};
+    let cases: [(&[PeerEdit], &[bool]); 5] = [
+        (&[(Tag, 60)], &[false; 3]),
+        (&[(Color, 60)], &[true, false, false]),
+        (&[(Color, 0)], &[true, false, false]),
+        (&[(Nothing, 60), (Nothing, 120)], &[false; 6]),
+        (&[(Tag, 60), (Tag, 120)], &[false; 6]),
+    ];
+    let wrong: Vec<String> = cases
+        .iter()
+        .map(|(peers, expected)| (peers, saves_owed_for_copies_offered_again(peers), expected))
+        .filter(|(_, owed, expected)| owed != *expected)
+        .map(|(peers, owed, expected)| format!("{peers:?}: {owed:?}, not {expected:?}"))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

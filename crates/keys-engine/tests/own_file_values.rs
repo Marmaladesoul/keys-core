@@ -20,8 +20,8 @@ use keepass_core::model::{
 };
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, EntryUpdate, GroupUpdate, IconRef, KeyProvider, KeyProviderError,
-    NewEntryFields, ParkConflictsResult,
+    ConflictResolution, ConflictSide, DbKey, Engine, EntryUpdate, GroupUpdate, IconRef,
+    KeyProvider, KeyProviderError, NewEntryFields, ParkConflictsResult,
 };
 use uuid::Uuid;
 
@@ -785,6 +785,40 @@ fn pull_both_ways(a: &mut Device, b: &mut Device) {
     let (of_a, of_b) = (a.saved(), b.saved());
     b.engine.ingest_peer("a", &of_a).expect("pull");
     a.engine.ingest_peer("b", &of_b).expect("pull");
+}
+
+/// A count of uses that comes while the entry is held in conflict outlives the
+/// choice of this device's version, on both devices.
+#[test]
+fn a_usage_count_that_comes_during_a_conflict_is_kept() {
+    const USES: u64 = 9;
+    let (vault, _) = plain_and_set();
+    let [mut a, mut b] = devices_holding(&vault, username("by a"), username("by b"));
+    let mut used = b.saved();
+    used.root.groups[0].entries[0].times.usage_count = USES;
+    write(&b.file, &used);
+    b.reconcile();
+    a.engine.ingest_peer("b", &b.saved()).expect("pull");
+
+    let shown = a
+        .engine
+        .held_conflict_payload(&a.file, &composite(), None)
+        .expect("held payload")
+        .expect("a conflict is held");
+    let mut ours = ConflictResolution::default();
+    ours.entry_field_choices.insert(
+        entry(&vault).id,
+        [("UserName".to_owned(), ConflictSide::Local)].into(),
+    );
+    a.engine
+        .apply_conflict_resolution(shown.id, &ours)
+        .expect("resolve");
+    b.engine.ingest_peer("a", &a.saved()).expect("pull");
+    for device in [&mut a, &mut b] {
+        let saved = device.saved();
+        assert_eq!(entry(&saved).username, "by a");
+        assert_eq!(entry(&saved).times.usage_count, USES);
+    }
 }
 
 fn held(device: &Device) -> usize {

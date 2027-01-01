@@ -1278,9 +1278,8 @@ pub(crate) fn ingest_peer(
         // too. The entry takes the later time once its fields have settled: a
         // held conflict leaves that until it resolves, and a clash our side
         // settled until the peer has pulled that.
-        let rebuilt = matches!(history_base, HistoryBase::AutoMerged(_) | HistoryBase::Peer);
-        let quiet_changed = merge_quiet(&tx, local_entry, peer_entry, owner, rebuilt)?;
-        let time_changed = !matches!(history_base, HistoryBase::Held | HistoryBase::Untouched)
+        let quiet_changed = merge_quiet(&tx, local_entry, peer_entry, owner, &history_base)?;
+        let time_changed = history_base.fields_settled()
             && take_later_modified_time(&tx, local_entry, peer_entry)?;
         if (quiet_changed || time_changed) && !outcome.auto_merged.contains(&uuid) {
             outcome.auto_merged.push(uuid);
@@ -2780,8 +2779,9 @@ pub(crate) fn rebind_attachments(
 
 /// Merge what the field merge doesn't compare of `local` and `peer`, one
 /// entry's two copies as they were before this pass, into the mirror (see
-/// [`Quiet::merged_with`]). `rebuilt`: the verdict arm wrote the entry anew,
-/// so the mirror's may be neither's.
+/// [`Quiet::merged_with`]). `base` is what the verdict arm left: an entry it
+/// wrote anew may have neither's. The tag order goes with the tags, so it waits
+/// until the fields have settled.
 ///
 /// Another app may have edited the vault's own file, and it records nothing
 /// (see [`Quiet::with_app_edit`]).
@@ -2792,22 +2792,23 @@ fn merge_quiet(
     local: &Entry,
     peer: &Entry,
     owner: Owner<'_>,
-    rebuilt: bool,
+    base: &HistoryBase,
 ) -> Result<bool, EngineError> {
+    let rebuilt = matches!(base, HistoryBase::AutoMerged(_) | HistoryBase::Peer);
     let uuid_str = local.id.0.to_string();
     let modified = |e: &Entry| facets::whole_seconds(dt_to_ms(e.times.last_modification_time));
-    let peer_is_later = modified(peer) > modified(local);
+    let takes_order = base.fields_settled() && modified(peer) > modified(local);
     let (ours, theirs) = (Quiet::of(local), Quiet::of(peer));
     let mut merged = ours.clone();
     if owner == Owner::File {
-        let base = version_in_file(local, peer).map(Quiet::of);
-        merged = ours.with_app_edit(&theirs, base.as_ref())?;
+        let in_file = version_in_file(local, peer).map(Quiet::of);
+        merged = ours.with_app_edit(&theirs, in_file.as_ref())?;
     }
     merged = merged.merged_with(&theirs)?;
     let held = facets::read_entry_facets(tx, &uuid_str)?;
     let facets = held
         .clone()
-        .with_use_and_order_of(theirs.facets(), peer_is_later)
+        .with_use_and_order_of(theirs.facets(), takes_order)
         .with_content_of(merged.facets());
     if !rebuilt && merged == ours && facets == held {
         return Ok(false);
@@ -2887,6 +2888,13 @@ enum HistoryBase {
     /// The conflict adopt-peer arm rebuilt the entry from the peer's copy:
     /// the peer's history, folded with local's.
     Peer,
+}
+
+impl HistoryBase {
+    /// Are the entry's fields decided, here and for the peer?
+    fn fields_settled(&self) -> bool {
+        !matches!(self, Self::Held | Self::Untouched)
+    }
 }
 
 /// What reconciling one entry's history did.
