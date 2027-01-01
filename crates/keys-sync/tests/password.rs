@@ -12,15 +12,19 @@ use common::index::{
 use common::rekey::{
     MoveProof, NEW_KEYFILE_KEY, rekey_with_password, rekeyed, sealed_to, vouched, word_for,
 };
-use common::{FakeNet, Pair, Peer, lock, pair, syncing, tunables, until, vault, wanted};
+use common::{
+    FakeNet, Pair, Peer, SETTLE, config, lock, pair, syncing, tunables, until, vault, wanted,
+};
 use keys_account::fleet::{
-    IndexRefused, MemberState, SwitchIntent, SwitchRefused, VaultId as FleetVaultId,
-    VaultRekeyRefused,
+    CurrentPassword, IndexRefused, MemberState, PasswordRefused, SwitchIntent, SwitchRefused,
+    VaultId as FleetVaultId, VaultRekeyRefused,
 };
 use keys_sync::{
-    DocId, IndexOutcome, IndexVaultError, KeyError, RekeyRefused, RekeyVault, RekeyVaultError,
-    RekeyedVaultIs, Removal, SealedFactors, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault,
-    TakeUpRefused, TakenPart, VaultId, VaultSyncWanted, VerbError,
+    AccountProblem, AuthorId, ChangePassword, DocId, IndexOutcome, IndexVaultError, IngestError,
+    IngestOutcome, KeyError, PasswordError, PublishStatus, RekeyRefused, RekeyVault,
+    RekeyVaultError, RekeyedVaultInput, RekeyedVaultIs, Removal, RemoveDevice, RemoveDeviceError,
+    SealedFactors, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakePart, TakeUpRefused,
+    TakenPart, Tunables, VaultId, VaultSyncWanted, VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -355,6 +359,7 @@ async fn rekey_for_a(p: &Pair, v: &VaultId) -> Result<(), RekeyVaultError> {
             account: p.account.keys(),
             vault_key: p.da.vault_key(),
             members: vec![p.da.fleet_id()],
+            new_password: None,
             vault_is: RekeyedVaultIs::Indexed,
         })
     })
@@ -415,4 +420,337 @@ async fn a_shut_vault_waits_until_it_is_opened() {
             fleet_vault,
         }]))
     );
+}
+
+async fn change(peer: &Peer, v: &VaultId, new: &[u8]) -> Result<(), PasswordError> {
+    once_read(|| {
+        peer.service.change_password(ChangePassword {
+            vault: v.clone(),
+            vault_key: peer.device.vault_key(),
+            new_password: Zeroizing::new(new.to_vec()),
+        })
+    })
+    .await
+}
+
+async fn current(peer: &Peer, v: &VaultId) -> Result<CurrentPassword, PasswordError> {
+    once_read(|| {
+        peer.service
+            .current_password(v.clone(), peer.device.vault_key())
+    })
+    .await
+}
+
+/// Whether `peer` finds `v`'s password isn't the account's, as it takes its
+/// part.
+async fn differs(peer: &Peer, v: &VaultId) -> bool {
+    let part = once_read(|| {
+        peer.service.take_part(TakePart {
+            vault_key: peer.device.vault_key(),
+        })
+    });
+    part.await.expect("takes part").password_differs.contains(v)
+}
+
+/// A device that changed the password publishes nothing more until its own
+/// copy has changed, and one following it nothing until its has; the copies
+/// that wouldn't open meanwhile are then merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_password_reaches_the_other_device() {
+    let net = FakeNet::default();
+    // b can find its password agrees before it hears of the change, and then
+    // tries a's copy once more than it otherwise would.
+    let p = pair(
+        &net,
+        Tunables {
+            derive_burst: 10,
+            ..tunables()
+        },
+    )
+    .await;
+    let v = vault("v");
+    let (doc, _) = indexed_on_both(&p, &v).await;
+    let (on_a, on_b) = (p.a.unlock(&v).await, p.b.unlock(&v).await);
+    let holds_back = |peer: &Peer| peer.status(&v).publish == PublishStatus::PasswordDiffers;
+
+    assert_eq!(change(&p.a, &v, ANOTHER).await, Ok(()));
+    on_a.save(b"under the old password");
+    until("a to hold its copy back", || holds_back(&p.a)).await;
+    // Asked again, its answer lost, and what a stop before its copy changed
+    // leaves it to ask.
+    assert_eq!(change(&p.a, &v, ANOTHER).await, Ok(()));
+    let own = current(&p.a, &v).await.expect("reads it");
+    assert_eq!(own.password.as_deref().map(Vec::as_slice), Some(ANOTHER));
+    assert_eq!(own.had_by, [p.da.fleet_id()]);
+    assert!(!net.offers(doc, p.da.author, b"under the old password"));
+
+    let b_opens = std::sync::Arc::clone(&p.b.keys);
+    on_b.script(move |copy| {
+        if copy == b"under the new password" && *lock(&b_opens.password) != ANOTHER {
+            return Err(IngestError::VaultKeyRefused);
+        }
+        Ok(IngestOutcome::Merged)
+    });
+    // As a client does: its copy changes, and then it asks.
+    opens_with(&p.a, ANOTHER);
+    on_a.save(b"under the new password");
+    assert!(!differs(&p.a, &v).await);
+    p.a.offers(doc, b"under the new password").await;
+
+    let mut found = None;
+    for _ in 0..100 {
+        found = current(&p.b, &v).await.expect("reads it").password;
+        if found.is_some() {
+            break;
+        }
+        tokio::time::sleep(SETTLE / 10).await;
+    }
+    let found = found.expect("b never read the change");
+    on_b.save(b"b's under the old password");
+    until("b to hold its copy back", || holds_back(&p.b)).await;
+    // Asking wrote nothing, so a stop there leaves it as it was.
+    let again = current(&p.b, &v).await.expect("reads it");
+    assert_eq!(again.had_by, [p.da.fleet_id()]);
+    assert_eq!(change(&p.b, &v, &found).await, Ok(()));
+    let followed = current(&p.b, &v).await.expect("reads it");
+    assert_eq!(
+        followed.password.as_deref().map(Vec::as_slice),
+        Some(ANOTHER)
+    );
+    assert!(followed.had_by.contains(&p.db.fleet_id()));
+    let merged = on_b.ingest_count();
+    opens_with(&p.b, ANOTHER);
+    on_b.save(b"b's under the new password");
+    assert!(!differs(&p.b, &v).await);
+    until("b to try a's copy again and publish", || {
+        on_b.ingest_count() > merged && !holds_back(&p.b)
+    })
+    .await;
+    assert!(!net.offers(doc, p.da.author, b"under the old password"));
+    assert!(!net.offers(doc, p.db.author, b"b's under the old password"));
+}
+
+/// Until a run has found that the vault opens with the account's password,
+/// it publishes no new file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_new_is_published_before_the_password_is_known_to_agree() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    p.a.service.shutdown().await;
+    let a = p.a.relaunch();
+    a.service
+        .set_account(Some(config(&p.account, &p.key, p.fleet)))
+        .await
+        .expect("account");
+    naming(&a, &v, doc, fleet_vault).await;
+    opens_with(&a, ANOTHER);
+    a.unlock(&v).await.save(b"under another password");
+    let publish = |status| {
+        let (a, v) = (&a, &v);
+        until("a to hold its copy back", move || {
+            a.status(v).publish == status
+        })
+    };
+    publish(PublishStatus::WaitingForUnlock).await;
+    assert!(differs(&a, &v).await);
+    publish(PublishStatus::PasswordDiffers).await;
+    assert!(!net.offers(doc, p.da.author, b"under another password"));
+}
+
+/// What was found of the password holds for one opening of the vault: one
+/// changed by something else while it was shut isn't published, nor spread by
+/// a removal, though the two agreed before in the same run. What was owed
+/// when it was shut still goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_password_changed_while_the_vault_was_shut_stays_on_the_device() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    let engine = p.a.unlock(&v).await;
+    assert!(!differs(&p.a, &v).await);
+    engine.save(b"saved, then shut");
+    p.a.service.detach_engine(v.clone());
+    p.a.offers(doc, b"saved, then shut").await;
+
+    // Asked while it is shut with the password it had, as after an unlock
+    // that failed.
+    let asked = current(&p.a, &v).await.expect("reads it");
+    assert!(asked.password.is_none());
+    opens_with(&p.a, ANOTHER);
+    let removed = || async {
+        once_read(|| p.a.service.remove_device(removing_b(&p, fleet_vault, None)))
+            .await
+            .map(drop)
+    };
+    let refused = Err(RemoveDeviceError::PasswordDiffers(fleet_vault));
+    assert_eq!(removed().await, refused);
+    p.a.unlock(&v).await.save(b"under another password");
+    until("a to wait for its part", || {
+        p.a.status(&v).publish == PublishStatus::WaitingForUnlock
+    })
+    .await;
+    assert_eq!(removed().await, refused);
+    assert!(differs(&p.a, &v).await);
+    assert!(!net.offers(doc, p.da.author, b"under another password"));
+}
+
+/// Neither following a change nor making one waits for a device that is
+/// away, whose entry nobody can serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_password_changes_while_the_account_is_read_in_part() {
+    const UNSERVED: AuthorId = AuthorId([0x5a; 32]);
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    indexed_on_both(&p, &v).await;
+    let hash = net.write(p.fleet, UNSERVED, b"unserved", b"unserved".repeat(4));
+    net.hang_fetch(hash);
+    for peer in [&p.a, &p.b] {
+        until("each read to miss entries", || {
+            let problems = peer.service.account_status().problems;
+            problems.contains(&AccountProblem::Incomplete)
+        })
+        .await;
+    }
+    assert_eq!(change(&p.a, &v, ANOTHER).await, Ok(()));
+    let mut given = None;
+    for _ in 0..100 {
+        given = current(&p.b, &v).await.expect("reads it").password;
+        if given.is_some() {
+            break;
+        }
+        tokio::time::sleep(SETTLE / 10).await;
+    }
+    assert_eq!(given.as_deref().map(Vec::as_slice), Some(ANOTHER));
+    assert_eq!(change(&p.b, &v, ANOTHER).await, Ok(()));
+    opens_with(&p.b, ANOTHER);
+    assert!(
+        current(&p.b, &v)
+            .await
+            .expect("reads it")
+            .password
+            .is_none()
+    );
+}
+
+/// a removing b, re-keying `fleet_vault` for itself alone.
+fn removing_b(p: &Pair, fleet_vault: FleetVaultId, new: Option<&[u8]>) -> RemoveDevice {
+    RemoveDevice {
+        removed: p.db.fleet_id(),
+        account: p.account.keys(),
+        rekeyed: vec![RekeyedVaultInput {
+            vault_id: fleet_vault,
+            keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+            members: vec![p.da.fleet_id()],
+            new_password: typed(new),
+        }],
+        written_off: Vec::new(),
+    }
+}
+
+/// A removal doesn't re-key a vault with a password that isn't the account's,
+/// unless the user gives it a new one; and one cut short finishes with the
+/// password it was first asked with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_never_spreads_a_password_changed_elsewhere() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    opens_with(&p.a, ANOTHER);
+    assert!(differs(&p.a, &v).await);
+    let remove = |new| {
+        let p = &p;
+        once_read(move || p.a.service.remove_device(removing_b(p, fleet_vault, new)))
+    };
+    assert_eq!(
+        remove(None).await.map(drop),
+        Err(RemoveDeviceError::PasswordDiffers(fleet_vault))
+    );
+    // Nothing lands on the old document.
+    *lock(&p.a.faults().fail_set_entry_in_after) = Some((p.fleet, 0));
+    let cut_short = remove(Some(b"a third")).await;
+    assert!(
+        matches!(
+            cut_short,
+            Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+        ),
+        "{cut_short:?}"
+    );
+    *lock(&p.a.faults().fail_set_entry_in_after) = None;
+    let made = net.docs_made();
+    let moved = remove(Some(b"a fourth")).await.expect("finished");
+    assert_eq!(net.docs_made(), made, "the removal was planned again");
+    let named = config(&p.account, &moved.fleet_key, moved.doc);
+    (p.a.service.set_account(Some(named)).await).expect("named");
+    let brought = once_read(|| p.a.service.rekeyed_factors(rekeyed(&p.a, &v)))
+        .await
+        .expect("a's own re-key");
+    assert_eq!(
+        brought.password.as_deref().map(Vec::as_slice),
+        Some(&b"a third"[..])
+    );
+}
+
+/// Neither call does anything for a vault that is shut, nor changes the
+/// password from one that isn't the account's, but it passes on the one the
+/// vault opens with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_password_changed_elsewhere_can_only_be_passed_on() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    indexed_on_both(&p, &v).await;
+    *lock(&p.a.keys.vault_key_refused) = Some(KeyError::Locked);
+    let shut = Err(VerbError::KeyUnavailable.into());
+    assert_eq!(change(&p.a, &v, ANOTHER).await, shut);
+    assert_eq!(current(&p.a, &v).await.map(|_| ()), shut);
+    *lock(&p.a.keys.vault_key_refused) = None;
+
+    opens_with(&p.a, ANOTHER);
+    assert_eq!(
+        change(&p.a, &v, b"a third").await,
+        Err(PasswordRefused::PasswordDiffers.into())
+    );
+    assert!(differs(&p.a, &v).await);
+    let kept = current(&p.a, &v).await.expect("reads it");
+    assert_eq!(kept.password.as_deref().map(Vec::as_slice), Some(PASSWORD));
+    assert!(kept.had_by.contains(&p.da.fleet_id()));
+    assert_eq!(change(&p.a, &v, ANOTHER).await, Ok(()));
+    let passed_on = current(&p.a, &v).await.expect("reads it");
+    assert!(passed_on.password.is_none());
+    assert!(!differs(&p.a, &v).await);
+}
+
+/// A re-key can change the password on the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rekey_can_bring_a_new_password() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    indexed_on_both(&p, &v).await;
+    let rekeyed_to = once_read(|| {
+        p.a.service.rekey_vault(RekeyVault {
+            vault: v.clone(),
+            account: p.account.keys(),
+            vault_key: p.da.vault_key(),
+            members: vec![p.da.fleet_id(), p.db.fleet_id()],
+            new_password: typed(Some(ANOTHER)),
+            vault_is: RekeyedVaultIs::Indexed,
+        })
+    });
+    assert_eq!(rekeyed_to.await, Ok(()));
+    for peer in [&p.a, &p.b] {
+        until("each to read the vault moved", || {
+            peer.status(&v).publish == PublishStatus::MovedOn
+        })
+        .await;
+        assert_eq!(
+            password_of(once_read(|| peer.service.rekeyed_factors(rekeyed(peer, &v))).await),
+            Ok(Some(ANOTHER.to_vec()))
+        );
+    }
 }

@@ -311,6 +311,10 @@ pub enum SyncMergeStatus {
 pub enum SyncPublishStatus {
     Current,
     Owed,
+    /// The next unlock settles it, as the file changed since the engine last
+    /// vouched for it. Or nothing has said, since the vault was opened,
+    /// whether it opens here with the account's password: the client must ask
+    /// ([`SyncService::current_password`]).
     WaitingForUnlock,
     AwaitingFirstMerge,
     /// Joined to take up a switch-on, or a re-key on the user's word
@@ -360,6 +364,11 @@ pub enum SyncPublishStatus {
     /// published before reports `Current` until its next save. Give the
     /// vault a keyfile: the save that does so publishes.
     KeyfileRequired,
+    /// The vault's password here isn't the account's current one, so its
+    /// newest file isn't published, and this device's last copy stays one the
+    /// other devices can open. Merging goes on. Settle it with
+    /// [`SyncService::current_password`].
+    PasswordDiffers,
 }
 
 /// A peer's copy whose KDF settings wait for the user to adopt or decline.
@@ -692,6 +701,12 @@ pub enum SyncVerbError {
     #[error("re-keying the vault was refused: {reason:?}")]
     RekeyVaultRefused {
         reason: crate::sync_rekey::SyncRekeyVaultRefused,
+    },
+    /// A vault's password can't be changed, or a change taken up, as asked;
+    /// nothing was written.
+    #[error("the vault's password was refused: {reason:?}")]
+    PasswordRefused {
+        reason: crate::sync_password::SyncPasswordRefused,
     },
     /// A vault can't be switched on for a device as asked; nothing was
     /// written.
@@ -1163,6 +1178,11 @@ impl SyncService {
     /// Hands over the vault's unlocked engine, with its file at
     /// `vault_path`. Detach it when the vault locks.
     ///
+    /// A client must then ask [`Self::current_password`], every time: this
+    /// lets go of what was found of the vault's password, and until it is
+    /// found to agree with the account's again, a vault the account indexes
+    /// publishes nothing new, so what is saved here stays on this device.
+    ///
     /// An engine whose mirror predates facet capture is refused, since
     /// the files it reports would be offered to peers
     /// ([`Engine::ensure_facets_captured`]).
@@ -1546,6 +1566,7 @@ impl From<ks::PublishStatus> for SyncPublishStatus {
             ks::PublishStatus::AwaitingFleetRead => Self::AwaitingFleetRead,
             ks::PublishStatus::NotIndexed => Self::NotIndexed,
             ks::PublishStatus::KeyfileRequired => Self::KeyfileRequired,
+            ks::PublishStatus::PasswordDiffers => Self::PasswordDiffers,
         }
     }
 }

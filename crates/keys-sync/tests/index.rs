@@ -6,7 +6,7 @@ mod common;
 
 use common::index::{
     KEYFILE_KEY, index_alone, index_named, index_request, indexed, naming, once_read,
-    switched_on_for_b, take_part_request, taken,
+    password_agrees, switched_on_for_b, take_part_request, taken,
 };
 use common::{
     FakeEngine, FakeNet, Pair, SETTLE, also_syncing, config, pair, syncing, tunables, until, vault,
@@ -721,6 +721,7 @@ async fn a_claim_from_before_the_file_was_replaced_is_taken_back() {
     let engine_a = p.a.unlock(&v).await;
     engine_a.script(|_| Ok(IngestOutcome::NoChange));
     let engine_b = p.b.unlock(&v).await;
+    password_agrees(&p.b, &v).await;
     engine_b.save(b"b's own");
     p.b.offers(doc, b"b's own").await;
     let copy = ContentHash::of(b"one");

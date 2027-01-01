@@ -1,17 +1,17 @@
 //! Helpers for the account's vault index: requests, what vaults open with,
 //! and asking again on an unread fleet.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use keys_account::fleet::{FleetVault, VaultId as FleetVaultId};
+use keys_account::fleet::{FleetVault, PasswordRefused, VaultId as FleetVaultId};
 use keys_pairing::vault_seal::{PasswordKey, VaultFactors};
 use keys_sync::{
-    DocId, IndexOutcome, IndexVault, IndexVaultError, IndexedVault, RekeyVaultError,
+    DocId, IndexOutcome, IndexVault, IndexVaultError, IndexedVault, PasswordError, RekeyVaultError,
     RemoveDeviceError, SwitchOn, SwitchOnError, SwitchedOn, TakePart, TakenPart, VaultId,
     VaultSyncWanted, VerbError,
 };
 
-use super::{Pair, Peer, SETTLE, WAIT_LIMIT, syncing, until, wanted};
+use super::{FakeEngine, Pair, Peer, SETTLE, WAIT_LIMIT, syncing, until, wanted};
 
 pub const KEYFILE_KEY: [u8; 32] = [0x5a; 32];
 
@@ -157,6 +157,12 @@ impl Unread for SwitchOnError {
     }
 }
 
+impl Unread for PasswordError {
+    fn unread(&self) -> bool {
+        *self == PasswordError::Verb(VerbError::FleetUnread)
+    }
+}
+
 impl Unread for IndexVaultError {
     fn unread(&self) -> bool {
         *self == IndexVaultError::Verb(VerbError::FleetUnread)
@@ -208,4 +214,38 @@ pub async fn indexed_on_both(p: &Pair, v: &VaultId) -> (DocId, FleetVaultId) {
         }]))
     );
     (doc, fleet_vault)
+}
+
+/// Has `peer` find that `v` opens there with the account's password, as a
+/// client does on opening it: until then it publishes nothing new. Waits for
+/// its read to index the vault. One the account has no password of, for this
+/// device, has none to differ from.
+pub async fn password_agrees(peer: &Peer, v: &VaultId) {
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    loop {
+        let ask = || {
+            let key = peer.device.vault_key();
+            peer.service.current_password(v.clone(), key)
+        };
+        match once_read(ask).await {
+            Ok(current) => return assert!(current.password.is_none(), "another password"),
+            Err(PasswordError::Refused(
+                PasswordRefused::NotSwitchedOn | PasswordRefused::PasswordUnread,
+            )) => return,
+            Err(PasswordError::Refused(PasswordRefused::NotIndexedHere))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(SETTLE / 10).await;
+            }
+            Err(e) => panic!("no word of the password: {e:?}"),
+        }
+    }
+}
+
+/// Opens `v`, which the account indexes, on `peer` as a client does: engine
+/// attached, then the password asked about.
+pub async fn unlock_agreeing(peer: &Peer, v: &VaultId) -> Arc<FakeEngine> {
+    let engine = peer.unlock(v).await;
+    password_agrees(peer, v).await;
+    engine
 }

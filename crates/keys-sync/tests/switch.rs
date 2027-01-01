@@ -4,7 +4,9 @@
 
 mod common;
 
-use common::index::{KEYFILE_KEY, PASSWORD, index_alone, indexed, naming, once_read, taken};
+use common::index::{
+    KEYFILE_KEY, PASSWORD, index_alone, indexed, naming, once_read, password_agrees, taken,
+};
 use common::rekey::{MoveProof, NEW_KEYFILE_KEY, rekey_by};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -484,6 +486,7 @@ async fn a_vault_taken_up_from_a_switch_on_publishes_only_once_a_copy_from_there
     assert!(!net.offers(doc, p.db.author, b"b's"));
 
     // a's copy merges: the document has shown it holds the vault.
+    password_agrees(&b, &v).await;
     net.withhold(b"one", false);
     until("b to merge a's copy and settle", || {
         b.status(&v).publish == PublishStatus::Current
@@ -758,6 +761,7 @@ async fn a_device_switched_on_with_no_copy_takes_the_newest_copy_that_opens() {
         take(all_but_c).await.map(|c| c.copy),
         Err(FirstCopyRefused::HasCopy.into())
     );
+    password_agrees(&p.b, &v).await;
     until("b to merge a's copy and publish", || {
         p.b.status(&v).publish == PublishStatus::Current
     })

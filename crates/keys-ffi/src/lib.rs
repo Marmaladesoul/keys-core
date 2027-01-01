@@ -35,6 +35,7 @@ mod sync_engine;
 mod sync_first_copy;
 mod sync_friends;
 mod sync_index;
+mod sync_password;
 mod sync_rekey;
 mod sync_service;
 mod sync_succession;
@@ -141,6 +142,7 @@ pub use sync_friends::{
     SyncFriendshipRefused, SyncTended, read_friendship_welcome,
 };
 pub use sync_index::{SyncIndexOutcome, SyncIndexRefused, SyncIndexedVault, SyncTakenPart};
+pub use sync_password::{SyncCurrentPassword, SyncPasswordRefused};
 pub use sync_rekey::{
     SyncOfferedMove, SyncRekeyOffer, SyncRekeyRefused, SyncRekeyVaultRefused, SyncRekeyVouch,
 };

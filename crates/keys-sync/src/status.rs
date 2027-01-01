@@ -91,7 +91,10 @@ pub enum PublishStatus {
     /// It doesn't, and the next round publishes it.
     Owed,
     /// There's nothing vouched to publish yet, or the file changed since it
-    /// was vouched: the next unlock checks it.
+    /// was vouched: the next unlock checks it. Or the account indexes the
+    /// vault, and nothing has said since it was opened whether it does so with
+    /// the account's password: [`crate::SyncService::take_part`], at the next
+    /// unlock, does.
     WaitingForUnlock,
     /// The document was joined, and nothing is published to it until a copy
     /// from another device has merged, which proves the other side holds
@@ -148,6 +151,10 @@ pub enum PublishStatus {
     /// them reports [`Self::Current`] until its next save. The client gives
     /// the vault a keyfile, and the save that does so is published.
     KeyfileRequired,
+    /// The vault's password here isn't the account's current one
+    /// ([`crate::password`]), so its newest file isn't published, and this
+    /// device's last copy stays one the others can open. Merging goes on.
+    PasswordDiffers,
 }
 
 /// A peer's changed KDF settings waiting for the user.

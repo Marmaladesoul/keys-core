@@ -114,6 +114,11 @@ pub struct RekeyVault {
     pub account: Arc<AccountKeys>,
     pub vault_key: Arc<DeviceVaultKey>,
     pub members: Vec<FleetDeviceId>,
+    /// The vault's password from here on, if it changes with the re-key: each
+    /// member, this device included, gets it as it takes the re-key up. The
+    /// one the vault opens with here must be the account's current one all the
+    /// same.
+    pub new_password: Option<Zeroizing<Vec<u8>>>,
     /// Whether the account indexes the vault now.
     pub vault_is: RekeyedVaultIs,
 }

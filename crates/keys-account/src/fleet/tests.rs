@@ -6838,4 +6838,231 @@ mod passwords {
         entries.push(fleet.own(&fleet.alice, 5, &fleet.epoch(3, [0xd4; 32])));
         assert_eq!(opened(&fleet.read(entries)), Some((1, PASSWORD.to_vec())));
     }
+
+    const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
+
+    fn ticket_access(ticket: &[u8]) -> Option<WriteAccess> {
+        (ticket == TICKET).then(|| access(&VAULT_DOC))
+    }
+
+    /// The vault's secrets at epoch 1, as Alice seals them to `member`.
+    fn sealed_to(fleet: &Fleet, member: &Device) -> FleetRecord {
+        let secrets = seal_secrets(
+            &fleet.alice.enrolment.device_id(),
+            &at(1, VAULT_DOC),
+            &checks(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 1),
+            &member.enrolment,
+            TICKET,
+            &KEYFILE_KEY,
+            &[],
+        );
+        FleetRecord::VaultSecrets(secrets.expect("seals"))
+    }
+
+    fn held(password: &[u8]) -> HeldVault<'_> {
+        HeldVault {
+            vault_id: VAULT,
+            ticket: TICKET,
+            keyfile_key: &KEYFILE_KEY,
+            password,
+        }
+    }
+
+    /// The vault indexed by Alice, switched on for Bob, its password PASSWORD.
+    fn shared(fleet: &Fleet) -> Vec<FleetEntry> {
+        let mut entries = indexed(fleet);
+        for (sequence, member) in [(3, &fleet.alice), (4, &fleet.bob)] {
+            entries.push(fleet.own(&fleet.alice, sequence, &sealed_to(fleet, member)));
+        }
+        let first = password(
+            &fleet.alice,
+            PasswordSlot::A,
+            (1, 9),
+            &PASSWORD_KEY,
+            PASSWORD,
+        );
+        entries.push(fleet.own(&fleet.alice, 5, &first));
+        entries
+    }
+
+    fn change(
+        fleet: &Fleet,
+        entries: &[FleetEntry],
+        by: &Device,
+        opens_with: &[u8],
+        new: &[u8],
+    ) -> Result<Vec<FleetRecord>, PasswordRefused> {
+        let view = fleet.read(entries.to_vec()).view;
+        let key = by.keys.vault_key();
+        let vault = held(opens_with);
+        plan_password_change(&view, &by.enrolment, key, &vault, new, ticket_access)
+    }
+
+    fn current(
+        fleet: &Fleet,
+        entries: &[FleetEntry],
+        by: &Device,
+        opens_with: &[u8],
+    ) -> CurrentPassword {
+        let view = fleet.read(entries.to_vec()).view;
+        let key = by.keys.vault_key();
+        current_password(&view, &by.enrolment, key, &held(opens_with), ticket_access)
+            .expect("opens")
+    }
+
+    /// `entries` with `records`, which `by` writes from `sequence` on.
+    fn with(
+        fleet: &Fleet,
+        entries: &[FleetEntry],
+        (by, sequence): (&Device, u64),
+        records: &[FleetRecord],
+    ) -> Vec<FleetEntry> {
+        let written = (sequence..).zip(records);
+        entries
+            .iter()
+            .cloned()
+            .chain(written.map(|(sequence, record)| fleet.own(by, sequence, record)))
+            .collect()
+    }
+
+    #[test]
+    fn a_change_is_one_record_that_the_other_device_follows() {
+        let fleet = Fleet::new();
+        let entries = shared(&fleet);
+        let (alice, bob) = (&fleet.alice, &fleet.bob);
+        let records = change(&fleet, &entries, alice, PASSWORD, HIS).expect("plans");
+        assert_eq!(records.len(), 1);
+        let changed = with(&fleet, &entries, (alice, 6), &records);
+        assert_eq!(
+            opened(&fleet.read(changed.clone())),
+            Some((2, HIS.to_vec()))
+        );
+        // Asked again, nothing more is written.
+        assert_eq!(change(&fleet, &changed, alice, PASSWORD, HIS), Ok(vec![]));
+
+        let hers = current(&fleet, &changed, bob, PASSWORD);
+        assert_eq!(hers.password.as_deref().map(Vec::as_slice), Some(HIS));
+        assert_eq!(hers.had_by, [alice.enrolment.device_id()]);
+        // His own word has it before his file does, at the version it has,
+        // so he can't go back.
+        let records = change(&fleet, &changed, bob, PASSWORD, HIS).expect("plans");
+        assert_eq!(records.len(), 1);
+        let followed = with(&fleet, &changed, (bob, 3), &records);
+        assert_eq!(
+            opened(&fleet.read(followed.clone())),
+            Some((2, HIS.to_vec()))
+        );
+        assert_eq!(change(&fleet, &followed, bob, PASSWORD, HIS), Ok(vec![]));
+        let again = current(&fleet, &followed, bob, PASSWORD);
+        assert_eq!(again.password.as_deref().map(Vec::as_slice), Some(HIS));
+        assert!(again.had_by.contains(&bob.enrolment.device_id()));
+        assert!(current(&fleet, &followed, bob, HIS).password.is_none());
+    }
+
+    #[test]
+    fn of_two_changes_at_once_both_devices_take_the_same_one() {
+        let fleet = Fleet::new();
+        let entries = shared(&fleet);
+        let (alice, bob) = (&fleet.alice, &fleet.bob);
+        let hers = change(&fleet, &entries, alice, PASSWORD, b"hers").expect("plans");
+        let his = change(&fleet, &entries, bob, PASSWORD, HIS).expect("plans");
+        let both = with(&fleet, &entries, (alice, 6), &hers);
+        let both = with(&fleet, &both, (bob, 3), &his);
+        let (version, won) = opened(&fleet.read(both.clone())).expect("opens");
+        assert_eq!(version, 2);
+        let told = [(alice, b"hers".as_slice()), (bob, HIS)].map(|(by, its_own)| {
+            let won = current(&fleet, &both, by, its_own);
+            won.password.map(|password| password.to_vec())
+        });
+        let told: Vec<_> = told.into_iter().flatten().collect();
+        assert_eq!(told, [won], "only the one that lost is told");
+    }
+
+    #[test]
+    fn a_version_copied_onto_another_password_isnt_the_one_it_was_copied_from() {
+        let fleet = Fleet::new();
+        let entries = shared(&fleet);
+        let ids = [&fleet.alice, &fleet.bob].map(|by| by.enrolment.device_id());
+        // The later id is the one of two readers take.
+        let (first, later, last) = if ids[0] < ids[1] {
+            (&fleet.alice, (&fleet.bob, 3), 6)
+        } else {
+            (&fleet.bob, (&fleet.alice, 6), 3)
+        };
+        let word = |by, its: &[u8]| password(by, PasswordSlot::B, (2, 9), &PASSWORD_KEY, its);
+        let both = with(&fleet, &entries, (first, last), &[word(first, b"chosen")]);
+        let both = with(&fleet, &both, later, &[word(later.0, b"copied")]);
+        let won = current(&fleet, &both, first, b"chosen");
+        assert_eq!(
+            won.password.as_deref().map(Vec::as_slice),
+            Some(&b"copied"[..])
+        );
+        assert_eq!(won.had_by, [later.0.enrolment.device_id()]);
+        // Following it puts it in this device's own word.
+        let records = change(&fleet, &both, first, b"chosen", b"copied").expect("plans");
+        assert_eq!(records.len(), 1);
+    }
+
+    #[test]
+    fn a_device_behind_changes_nothing_but_passes_on_what_its_file_opens_with() {
+        let fleet = Fleet::new();
+        let entries = shared(&fleet);
+        let alice = &fleet.alice;
+        assert_eq!(
+            change(&fleet, &entries, alice, b"outside", HIS),
+            Err(PasswordRefused::PasswordDiffers)
+        );
+        let passed_on = change(&fleet, &entries, alice, b"outside", b"outside").expect("plans");
+        let passed_on = with(&fleet, &entries, (alice, 6), &passed_on);
+        assert_eq!(
+            opened(&fleet.read(passed_on)),
+            Some((2, b"outside".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_change_that_cant_be_made_is_refused() {
+        let fleet = Fleet::new();
+        let entries = shared(&fleet);
+        let alice = &fleet.alice;
+        let too_long = [b'x'; MAX_VAULT_PASSWORD_BYTES + 1];
+        assert_eq!(
+            change(&fleet, &entries, alice, PASSWORD, &too_long),
+            Err(PasswordRefused::Seal(SealSecretsError::PasswordTooLong))
+        );
+        // Not switched on for him, or no password there to change.
+        let own = |entries: &[FleetEntry], keep: usize| entries[..keep].to_vec();
+        assert_eq!(
+            change(
+                &fleet,
+                &own(&entries, entries.len() - 2),
+                &fleet.bob,
+                PASSWORD,
+                HIS
+            ),
+            Err(PasswordRefused::NotSwitchedOn)
+        );
+        assert_eq!(
+            change(
+                &fleet,
+                &own(&entries, entries.len() - 1),
+                alice,
+                PASSWORD,
+                HIS
+            ),
+            Err(PasswordRefused::PasswordUnread)
+        );
+        let last = password(
+            alice,
+            PasswordSlot::A,
+            (u64::MAX, 9),
+            &PASSWORD_KEY,
+            PASSWORD,
+        );
+        let last = with(&fleet, &entries, (alice, 6), &[last]);
+        assert_eq!(
+            change(&fleet, &last, alice, PASSWORD, HIS),
+            Err(PasswordRefused::VersionsExhausted)
+        );
+    }
 }

@@ -99,6 +99,8 @@
 //! kept here, its next epoch on a document nobody syncs, with the account
 //! identity key alone and no proof of the move, as whoever holds that key
 //! can: every member then sees the vault moved on.
+//! `--change-password` and the flags beside it change the vault's password, or
+//! follow a change ([`crate::sync_password`]).
 //! `--release` lets the vault go once it runs and the fleet indexes it (with
 //! `--index-vault`, as soon as this run has indexed it, whether or not the
 //! fleet has been read since): it asks the service to release and remove it, which returns only once
@@ -178,7 +180,10 @@ use crate::sync_account::{
     AccountSetup, describe_account, describe_standing, make_device, read_in_full, roster_size,
     set_up as set_up_account,
 };
-use crate::sync_succession;
+use crate::sync_password::{
+    Changed, Changing, PasswordArgs, RekeysPassword, before_rekey, drop_aside, rekeys_password,
+};
+use crate::sync_succession::{self, RekeyedTo};
 
 /// The service's own directories, inside the device's.
 const STATE_DIR: &str = "sync-state";
@@ -192,10 +197,12 @@ const DOC_FILE: &str = "sync.doc";
 /// commitment and holder's proof, a line each.
 const OFFER_FILE: &str = "sync.offer";
 /// The id keyhole gives the one vault a device syncs.
-const VAULT_ID: &str = "keyhole-vault";
+pub(crate) const VAULT_ID: &str = "keyhole-vault";
 /// The vault's id in the account's index, as the client's registry keeps
 /// it beside the vault.
 const FLEET_VAULT_FILE: &str = "sync.fleet-vault";
+/// What a run whose vault has another password than the account's prints.
+const PASSWORD_DIFFERS: &str = "took part (password differs)";
 /// How often a run looks at its sentinel files, saves what is owed and
 /// reports a changed status.
 const TICK: Duration = Duration::from_millis(100);
@@ -327,6 +334,10 @@ pub struct Serve {
     /// taken up on their word that changes it, or a switch-on for a device
     /// that had the vault before.
     pub typed_password: Option<String>,
+    /// What to do about the vault's password.
+    pub changing: PasswordArgs,
+    /// The password a re-key by this run changes the vault to.
+    pub rekey_password: Option<String>,
     /// Print this device's own code.
     pub show_device_code: bool,
     /// Devices whose content the node never fetches.
@@ -475,24 +486,44 @@ pub async fn run(serve: Serve) -> Result<()> {
     if let Some(epoch) = serve.move_vault_unproven {
         move_vault_unproven(&serve, &service, epoch).await?;
     }
+    let mut session = None;
     if let Some(removing) = &serve.remove_device {
-        let rekeyed = moved_vault(device, removing.rekey)?;
-        let mut written_off = written_off_vault(removing.write_off_vault.as_deref())?;
-        written_off.extend(moved_vault(device, removing.write_off)?);
-        written_off.extend(crate::sync_fill::filled_vaults(removing.write_off_filled));
-        sync_succession::remove_device(&service, device, removing, rekeyed, written_off).await?;
+        // A vault is re-keyed only while it is open, its password known to
+        // be the account's.
+        if removing.rekey {
+            session = Some(unlock(&serve, &service, &keys).await?);
+        }
+        remove_device(&serve, &service, removing).await?;
     }
     if let Some(args) = &serve.lost_or_stolen {
         let rekeyed = moved_vault(device, args.rekey)?;
         sync_succession::lost_or_stolen(&service, device, VAULT_ID, args, rekeyed).await?;
     }
     if let Some(args) = &serve.rekey_vault {
-        sync_succession::rekey_vault(&service, device, VAULT_ID, args).await?;
+        let new_password = before_rekey(device, serve.rekey_password.as_ref())?;
+        sync_succession::rekey_vault(&service, device, VAULT_ID, args, new_password).await?;
     }
-    let result = serve_until_stopped(&serve, &service, &keys).await;
+    let result = serve_until_stopped(&serve, &service, &keys, session).await;
     service.shutdown().await;
     println!("serve: stopped");
     result
+}
+
+/// Removes a device as `removing` says.
+async fn remove_device(
+    serve: &Serve,
+    service: &SyncService,
+    removing: &RemoveDevice,
+) -> Result<()> {
+    let device = &serve.device;
+    let rekeyed = RekeyedTo {
+        vault_id: moved_vault(device, removing.rekey)?,
+        new_password: before_rekey(device, serve.rekey_password.as_ref())?,
+    };
+    let mut written_off = written_off_vault(removing.write_off_vault.as_deref())?;
+    written_off.extend(moved_vault(device, removing.write_off)?);
+    written_off.extend(crate::sync_fill::filled_vaults(removing.write_off_filled));
+    sync_succession::remove_device(service, device, removing, rekeyed, written_off).await
 }
 
 /// Makes the vault a document and writes a ticket for it to `ticket_file`;
@@ -732,11 +763,28 @@ fn authors_of(device: &Path, devices: &[PathBuf]) -> Result<BTreeSet<[u8; 32]>> 
         .collect()
 }
 
+/// Opens the vault, and hands the service its engine.
+async fn unlock(serve: &Serve, service: &SyncService, keys: &Keys) -> Result<Session> {
+    let opened = keys.open(&serve.vault).await?;
+    service.attach_engine(
+        VAULT_ID.to_owned(),
+        Arc::clone(&opened.engine),
+        serve.vault.to_string_lossy().into_owned(),
+    )?;
+    println!("serve: unlocked");
+    Ok(opened)
+}
+
 /// The run's loop: follow the lock file, save what the engine owes its
 /// file (the client's save path, which a merge relies on), and report what
 /// changed, until the stop file appears.
-async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) -> Result<()> {
-    let mut session: Option<Session> = None;
+/// `session` is the vault, if it is open already.
+async fn serve_until_stopped(
+    serve: &Serve,
+    service: &SyncService,
+    keys: &Keys,
+    mut session: Option<Session>,
+) -> Result<()> {
     let mut reported = Reported::default();
     let mut last_held = None;
     let mut released = false;
@@ -747,29 +795,16 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut awaited_keys = None;
     let mut held_move = None;
     let mut first_copy = FirstCopy::default();
+    let mut changing = Changing::default();
     while !serve.stop_file.exists() {
-        let lock_asked = || serve.lock_file.as_ref().is_some_and(|f| f.exists());
-        let mut locked = lock_asked();
-        let unsaved = serve.unsaved_while.as_ref().is_some_and(|f| f.exists());
-        if !unsaved {
-            // One file renamed to the other between the two looks is a lock,
-            // not leave to save first.
-            locked = lock_asked();
-        }
+        let (locked, unsaved) = asked_to_lock(serve);
         match (&session, locked) {
             (None, false) if !serve.vault.exists() => {
                 first_copy.take(serve, service).await?;
             }
             (None, false) => {
-                let opened = keys.open(&serve.vault).await?;
-                service.attach_engine(
-                    VAULT_ID.to_owned(),
-                    Arc::clone(&opened.engine),
-                    serve.vault.to_string_lossy().into_owned(),
-                )?;
-                session = Some(opened);
+                session = Some(unlock(serve, service, keys).await?);
                 took_part = false;
-                println!("serve: unlocked");
             }
             (Some(_), true) => {
                 lock(serve, service, session.take(), unsaved).await?;
@@ -812,6 +847,14 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
             took_part = take_part(serve, service, &mut last_part).await?;
             switching = Switching::default(); // taking part again may be at a new epoch
         }
+        if took_part && session.is_some() {
+            let differs = last_part == Some(PASSWORD_DIFFERS);
+            let step = changing.step(serve, (service, keys), &mut session, differs);
+            match step.await? {
+                Changed::TakePartAgain => took_part = false,
+                Changed::Nothing | Changed::AskAgain => {}
+            }
+        }
         if took_part && switching.settle(serve, service, &mut session).await? {
             return Ok(());
         }
@@ -835,6 +878,17 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
         save_owed::settle(&open, None, true).await?;
     }
     Ok(())
+}
+
+/// Whether the run is asked to lock the vault, and to leave what it owes
+/// unsaved.
+fn asked_to_lock(serve: &Serve) -> (bool, bool) {
+    let asked = |file: &Option<PathBuf>| file.as_ref().is_some_and(|file| file.exists());
+    let locked = asked(&serve.lock_file);
+    let unsaved = asked(&serve.unsaved_while);
+    // One file renamed to the other between the two looks is a lock, not
+    // leave to save first.
+    (locked || (!unsaved && asked(&serve.lock_file)), unsaved)
 }
 
 /// Locks the vault: saves what it owes and closes it, and if that's refused,
@@ -1398,7 +1452,7 @@ async fn take_part(
             }
             let not_switched_on = listed(&taken.not_switched_on);
             let part = if listed(&taken.password_differs) {
-                "took part (password differs)"
+                PASSWORD_DIFFERS
             } else if taken.indexed.iter().any(|v| v.vault_id == VAULT_ID) {
                 "took part"
             } else if not_switched_on {
@@ -1622,10 +1676,8 @@ async fn take_up_rekey(
         Err(error) => println!("serve: share refused ({error:?})"),
     }
     let factors = keys.sealed(sealed)?;
+    say_whose_password(serve, service, keys, &factors, Arc::clone(&my_key)).await?;
     if keys.factors() != factors {
-        if keys.factors().password != factors.password {
-            say_whose_password(service, Arc::clone(&my_key)).await?;
-        }
         change_to_rekey(serve, service, keys, session, factors).await?;
     }
     if serve.unjoined {
@@ -1674,9 +1726,27 @@ async fn take_up_rekey(
     }
 }
 
-/// Says which device gave this one a re-key whose password isn't the one its
-/// copy opens with, for the user to be told before that changes.
-async fn say_whose_password(service: &SyncService, my_key: Arc<DeviceVaultKey>) -> Result<()> {
+/// Says which device's password a re-key's `factors` bring, for the user to be
+/// told before the vault here changes to it: where it isn't the one the copy
+/// opens with, unless this device chose it, and where the re-key overtook a
+/// change of this device's.
+async fn say_whose_password(
+    serve: &Serve,
+    service: &SyncService,
+    keys: &Keys,
+    factors: &Factors,
+    my_key: Arc<DeviceVaultKey>,
+) -> Result<()> {
+    match rekeys_password(&serve.device, &factors.password)? {
+        RekeysPassword::ChosenHere => return Ok(()),
+        RekeysPassword::NoChangeHere if keys.factors().password == factors.password => {
+            return Ok(());
+        }
+        RekeysPassword::NoChangeHere => {}
+        RekeysPassword::OvertookAChange => {
+            println!("serve: the new password was overtaken by the re-key");
+        }
+    }
     let offer = service.rekey_offer(VAULT_ID.to_owned(), my_key).await?;
     let from: Vec<String> = offer.device_ids.iter().map(|id| hex(id)).collect();
     println!("serve: the re-key's password is from {}", from.join(","));
@@ -1728,6 +1798,7 @@ async fn keep_rekeyed_doc(serve: &Serve, service: &SyncService, doc: Vec<u8>) ->
         .set_desired(vec![wanted(Some(doc.clone()), named(&serve.device)?)])
         .await?;
     drop_left_keyfiles(serve)?;
+    drop_aside(&serve.device)?;
     println!("serve: took up re-key doc {}", hex(&doc));
     Ok(())
 }
@@ -2423,29 +2494,41 @@ impl SyncVaultFiles for Files {
 
 /// What the vault opens with.
 #[derive(Clone, Default, PartialEq, Eq)]
-struct Factors {
-    password: String,
-    keyfile: Option<Vec<u8>>,
+pub(crate) struct Factors {
+    pub(crate) password: String,
+    pub(crate) keyfile: Option<Vec<u8>>,
 }
 
 /// The vault's key factors, as this process was given them, and as a re-key
 /// or a switch-on it took up changed them.
-struct Keys {
+pub(crate) struct Keys {
     factors: Mutex<Factors>,
 }
 
 impl Keys {
-    fn factors(&self) -> Factors {
+    pub(crate) fn factors(&self) -> Factors {
         self.factors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
+    /// The same factors with another password.
+    pub(crate) fn change_password(&self, password: &str) {
+        self.replace(Factors {
+            password: password.to_owned(),
+            ..self.factors()
+        });
+    }
+
     fn set(&self, factors: Factors) {
         if factors.password != self.factors().password {
             println!("serve: took the password sealed in the account");
         }
+        self.replace(factors);
+    }
+
+    fn replace(&self, factors: Factors) {
         *self
             .factors
             .lock()

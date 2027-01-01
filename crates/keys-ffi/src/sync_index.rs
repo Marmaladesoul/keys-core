@@ -222,8 +222,9 @@ pub struct SyncTakenPart {
     pub keyfile_changed: Vec<String>,
     /// Each of [`Self::indexed`] (by the client's id) whose password here
     /// isn't the account's current one. This device wrote its part but the
-    /// password; indexing the vault again, or switching it on for another
-    /// device, is refused. The user's to see to.
+    /// password, and publishes nothing to the vault; indexing the vault again,
+    /// or switching it on for another device, is refused. Settle it
+    /// first ([`SyncService::current_password`]).
     pub password_differs: Vec<String>,
     /// Each vault (by the client's id) the account indexes and this device
     /// holds, but no member has sealed it the key the vault's password is

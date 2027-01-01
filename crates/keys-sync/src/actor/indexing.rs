@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
@@ -37,17 +38,39 @@ enum ToName {
 /// A held vault to take part in: the document the list syncs it on, that
 /// document's ticket, and what the vault opens with.
 pub(crate) struct HeldToTake {
-    vault: VaultId,
-    doc: DocId,
+    pub(super) vault: VaultId,
+    pub(super) doc: DocId,
     ticket: Zeroizing<String>,
     factors: HeldFactors,
 }
 
 impl HeldToTake {
     /// As the account's vault `vault_id`.
-    fn as_held(&self, vault_id: FleetVaultId) -> HeldVault<'_> {
+    pub(super) fn as_held(&self, vault_id: FleetVaultId) -> HeldVault<'_> {
         held_vault(vault_id, &self.ticket, &self.factors)
     }
+}
+
+/// What `vault` opens with now, from the key provider, and the ticket of the
+/// document `doc` it syncs on, from the node. `None` for a vault that opens
+/// without a keyfile.
+pub(super) async fn held_now<T: Transport>(
+    keys: &KeyfileKeys,
+    transport: &T,
+    timeout: Duration,
+    vault: VaultId,
+    doc: DocId,
+) -> Result<Option<HeldToTake>, VerbError> {
+    let Some(factors) = keys.factors(&vault).await? else {
+        return Ok(None);
+    };
+    let ticket = Zeroizing::new(answer(timeout, transport.share_ticket(doc)).await?);
+    Ok(Some(HeldToTake {
+        vault,
+        doc,
+        ticket,
+        factors,
+    }))
 }
 
 /// The account's vault `vault_id` as this device holds it.
@@ -270,6 +293,8 @@ impl<B: TransportBinder> Actor<B> {
         })();
         match planned {
             Ok((transport, writes)) => {
+                // The plan refuses a vault indexed with another.
+                self.password_found(&request.vault, true);
                 tokio::spawn(async move {
                     let written = put_all(&transport, writes).await;
                     let _ = reply.send(
@@ -339,29 +364,11 @@ impl<B: TransportBinder> Actor<B> {
                 ..TakenPart::default()
             };
             for (vault, doc) in indexed {
-                let factors = match keys.factors(&vault).await {
-                    Ok(Some(factors)) => factors,
+                match held_now(&keys, &*transport, timeout, vault.clone(), doc).await {
+                    Ok(Some(now)) => held.push(now),
                     // Indexed, so the keyfile sealed for it is gone here.
-                    Ok(None) => {
-                        left_out.keyfile_changed.push(vault);
-                        continue;
-                    }
-                    Err(VerbError::KeyFactorsUnusable) => {
-                        left_out.unusable.push(vault);
-                        continue;
-                    }
-                    Err(_) => {
-                        left_out.later.push(vault);
-                        continue;
-                    }
-                };
-                match answer(timeout, transport.share_ticket(doc)).await {
-                    Ok(ticket) => held.push(HeldToTake {
-                        vault,
-                        doc,
-                        ticket: Zeroizing::new(ticket),
-                        factors,
-                    }),
+                    Ok(None) => left_out.keyfile_changed.push(vault),
+                    Err(VerbError::KeyFactorsUnusable) => left_out.unusable.push(vault),
                     Err(_) => left_out.later.push(vault),
                 }
             }
@@ -470,6 +477,12 @@ impl<B: TransportBinder> Actor<B> {
         })();
         match planned {
             Ok((transport, writes, dropped, taken)) => {
+                // A vault whose keyfile changed was never compared.
+                let compared = (taken.indexed.iter().map(|indexed| &indexed.vault))
+                    .chain(&taken.not_switched_on);
+                for vault in compared {
+                    self.password_found(vault, !taken.password_differs.contains(vault));
+                }
                 let me = self.me.clone();
                 tokio::spawn(async move {
                     let written = put_all(&transport, writes).await;

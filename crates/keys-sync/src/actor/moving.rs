@@ -123,6 +123,20 @@ impl<B: TransportBinder> Actor<B> {
         self.read_to_move_from(removing)
     }
 
+    /// The account's latest fleet read, whatever it missed of other devices'
+    /// entries, if it lists every fleet write this device sealed; otherwise
+    /// [`VerbError::FleetUnread`], with another read asked for.
+    pub(super) fn read_with_own_writes(&mut self) -> Result<Arc<FleetRead>, VerbError> {
+        let account = self.account.as_mut().ok_or(VerbError::NoAccount)?;
+        if account.own_writes != OwnWrites::Read {
+            account.dirty = true;
+            return Err(VerbError::FleetUnread);
+        }
+        (account.read.as_ref())
+            .map(|(read, _)| Arc::clone(read))
+            .ok_or(VerbError::FleetUnread)
+    }
+
     /// The account's latest fleet read, to run, finish or follow a move
     /// removing the devices `removing` names from; the only way a move gets
     /// one. It must have listed and fetched every entry but those
@@ -137,16 +151,8 @@ impl<B: TransportBinder> Actor<B> {
         &mut self,
         removing: RemovalSet<'_>,
     ) -> Result<Arc<FleetRead>, VerbError> {
+        let read = self.read_with_own_writes()?;
         let account = self.account.as_mut().ok_or(VerbError::NoAccount)?;
-        if account.own_writes != OwnWrites::Read {
-            account.dirty = true;
-            return Err(VerbError::FleetUnread);
-        }
-        let read = account
-            .read
-            .as_ref()
-            .map(|(read, _)| Arc::clone(read))
-            .ok_or(VerbError::FleetUnread)?;
         let may_miss = removing.may_miss(&read);
         let misses_nothing = matches!(may_miss, MayMiss::Nothing);
         let (enough, waited_for) = match may_miss {
@@ -264,6 +270,32 @@ impl<B: TransportBinder> Actor<B> {
             Asked::Remove(_) => sources.collect(),
             Asked::LostOrStolen(_) => Ok(sources.filter_map(Result::ok).collect()),
         }
+    }
+
+    /// The first vault a removal would re-key with the password it opens with
+    /// here, where that isn't known to be the account's current one: the
+    /// other members would all change to it. One this device takes from
+    /// another document than the indexed one has no other member there.
+    fn rekeyed_under_another_password(
+        &self,
+        old: &FleetRead,
+        request: &Asked,
+        sources: &[RekeySource],
+    ) -> Option<FleetVaultId> {
+        let Asked::Remove(removal) = request else {
+            return None;
+        };
+        let kept =
+            |id| (removal.rekeyed.iter()).any(|v| v.vault_id == id && v.new_password.is_none());
+        let indexed = |source: &RekeySource| {
+            (old.view.vaults.iter())
+                .any(|v| v.vault_id == source.vault_id && v.doc_id == source.doc.0)
+        };
+        sources
+            .iter()
+            .filter(|source| kept(source.vault_id) && indexed(source))
+            .find(|source| !self.password_is_current(&source.vault, source.doc))
+            .map(|source| source.vault_id)
     }
 
     /// [`Self::rekey_sources`] for one vault.
@@ -404,6 +436,9 @@ impl<B: TransportBinder> Actor<B> {
             Ok(sources) => sources,
             Err(refused) => return answer(reply, refused.into()),
         };
+        if let Some(vault) = self.rekeyed_under_another_password(&old, &request, &sources) {
+            return answer(reply, RemoveDeviceError::PasswordDiffers(vault));
+        }
         let accepted_epoch = self.accepted_epoch();
         let Some(account) = self.account.as_mut() else {
             return refuse(reply, VerbError::NoAccount);

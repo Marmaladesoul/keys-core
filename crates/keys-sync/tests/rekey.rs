@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 
 use common::index::{
     KEYFILE_KEY, factors, index_alone, index_named, indexed, indexed_on_both, naming, once_read,
-    take_part_request, taken,
+    password_agrees, take_part_request, taken, unlock_agreeing,
 };
 use common::rekey::{
     MoveProof, NEW_EPOCH, NEW_KEYFILE_KEY, offered, rekey_by, rekey_to, rekeyed, seal_too,
@@ -43,6 +43,7 @@ fn removing_b(p: &Pair, fleet_vault: FleetVaultId) -> RemoveDevice {
             vault_id: fleet_vault,
             keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
             members: vec![p.da.fleet_id()],
+            new_password: None,
         }],
         written_off: Vec::new(),
     }
@@ -103,7 +104,7 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
     );
 
     // The re-key keeps b alone: a is left out.
-    let engine_b = p.b.unlock(&v).await;
+    let engine_b = unlock_agreeing(&p.b, &v).await;
     let new_doc = rekey(&p, fleet_vault, &[&p.b]).await;
     for peer in [&p.a, &p.b] {
         until("each to see the vault moved on", || {
@@ -158,6 +159,7 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
         Ok(new_doc)
     );
     naming(&p.b, &v, new_doc, fleet_vault).await;
+    password_agrees(&p.b, &v).await;
     p.b.offers(new_doc, b"saved before the take-up").await;
     until("b to publish to the new document", || {
         p.b.status(&v).publish == PublishStatus::Current
@@ -237,7 +239,7 @@ async fn an_edit_is_held_back_while_the_account_moves() {
     let v = vault("v");
     let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
     let (dc, _c) = third_device(&net, &p).await;
-    let engine_b = p.b.unlock(&v).await;
+    let engine_b = unlock_agreeing(&p.b, &v).await;
 
     // a removes c, which holds no vault: v isn't re-keyed.
     let moved =
@@ -359,10 +361,10 @@ async fn an_edit_held_back_by_a_refused_removal_is_published_at_once() {
     let p = pair(&net, slow_tick).await;
     let v = vault("v");
     let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
-    let engine_a = p.a.unlock(&v).await;
+    let engine_a = unlock_agreeing(&p.a, &v).await;
     // b takes nothing from a: it offers its own file, then what the test has
     // it save.
-    let engine_b = p.b.unlock(&v).await;
+    let engine_b = unlock_agreeing(&p.b, &v).await;
     engine_b.script(|_| Ok(IngestOutcome::NoChange));
     // a has moved on from `earlier`, so b offering it is b being behind.
     for copy in [b"earlier".as_slice(), b"later"] {
@@ -470,7 +472,7 @@ async fn an_edit_held_back_from_the_old_document_stays_held_across_a_relaunch() 
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
-    let engine_b = p.b.unlock(&v).await;
+    let engine_b = unlock_agreeing(&p.b, &v).await;
     rekey(&p, fleet_vault, &[&p.a, &p.b]).await;
     until("b to see the vault moved on", || {
         p.b.status(&v).publish == PublishStatus::MovedOn
@@ -653,6 +655,7 @@ async fn a_removal_waits_out_a_read_of_records_replaced_since_they_were_listed()
             vault_id: fleet_vault,
             keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
             members: vec![p.da.fleet_id(), p.db.fleet_id()],
+            new_password: None,
         }],
         written_off: Vec::new(),
     };
@@ -710,6 +713,7 @@ async fn a_removal_waits_out_a_read_that_newer_records_have_overtaken() {
                 vault_id: fleet_vault,
                 keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
                 members: vec![p.da.fleet_id(), p.db.fleet_id()],
+                new_password: None,
             }],
             written_off: Vec::new(),
         })
@@ -743,6 +747,7 @@ async fn a_removal_nobody_saw_isnt_finished_once_the_vault_has_moved() {
                 vault_id: fleet_vault,
                 keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
                 members: vec![p.da.fleet_id(), p.db.fleet_id()],
+                new_password: None,
             }],
             written_off: Vec::new(),
         })
@@ -813,6 +818,7 @@ async fn a_removal_overtaken_while_it_runs_doesnt_finish() {
                 vault_id: fleet_vault,
                 keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
                 members: vec![p.da.fleet_id(), p.db.fleet_id()],
+                new_password: None,
             }],
             written_off: Vec::new(),
         })
@@ -874,7 +880,7 @@ async fn an_edit_held_back_while_the_account_moves_stays_held_through_an_incompl
     let v = vault("v");
     let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
     let (dc, _c) = third_device(&net, &p).await;
-    let engine_b = p.b.unlock(&v).await;
+    let engine_b = unlock_agreeing(&p.b, &v).await;
 
     // a removes c, which holds no vault: v isn't re-keyed.
     let moved =
@@ -961,6 +967,7 @@ async fn a_vault_held_by_a_read_that_missed_entries_is_freed_by_a_later_one_inde
         )))
         .await
         .expect("indexed");
+    password_agrees(&p.b, &v).await;
     p.b.offers(doc, b"saved before it was indexed").await;
 }
 
@@ -1111,7 +1118,7 @@ async fn an_edit_held_back_from_the_old_document_stays_held_with_no_account_name
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
-    let engine_b = p.b.unlock(&v).await;
+    let engine_b = unlock_agreeing(&p.b, &v).await;
     rekey(&p, fleet_vault, &[&p.a, &p.b]).await;
     until("b to see the vault moved on", || {
         p.b.status(&v).publish == PublishStatus::MovedOn
@@ -1512,8 +1519,8 @@ async fn a_vouched_wait_isnt_ended_from_the_document_it_leaves() {
         let p = pair(&net, tunables()).await;
         let v = vault("v");
         let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
-        let engine = p.b.unlock(&v).await;
-        let engine_a = p.a.unlock(&v).await;
+        let engine = unlock_agreeing(&p.b, &v).await;
+        let engine_a = unlock_agreeing(&p.a, &v).await;
         engine.script(|_| Ok(IngestOutcome::NoChange));
         let forged = MoveProof::ForgedFromIndexed;
         rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], forged).await;
@@ -1561,6 +1568,7 @@ async fn a_vouched_wait_isnt_ended_from_the_document_it_leaves() {
             let engine = FakeEngine::new(&v, &again.files);
             engine.script(|_| Ok(IngestOutcome::NoChange));
             again.attach(&v, &engine).await;
+            password_agrees(&again, &v).await;
             until("b to publish there again", || {
                 again.status(&v).publish == PublishStatus::Current
                     && net.offers(old_doc, p.db.author, EDITED)
@@ -1605,8 +1613,8 @@ async fn a_vouched_wait_isnt_ended_from_any_document_left_before() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
-    let engine = p.b.unlock(&v).await;
-    let engine_a = p.a.unlock(&v).await;
+    let engine = unlock_agreeing(&p.b, &v).await;
+    let engine_a = unlock_agreeing(&p.a, &v).await;
     engine.script(|_| Ok(IngestOutcome::NoChange));
     let unproven = MoveProof::Unproven;
     let moved = rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], unproven).await;
@@ -1658,7 +1666,7 @@ async fn nothing_is_handed_over_on_the_users_word_during_a_join() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let (_, fleet_vault) = indexed_on_both(&p, &v).await;
-    let _engine = p.b.unlock(&v).await;
+    let _engine = unlock_agreeing(&p.b, &v).await;
     let unproven = MoveProof::Unproven;
     let moved = rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], unproven).await;
     until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
@@ -1703,8 +1711,8 @@ async fn a_vouched_wait_isnt_ended_by_adopting_a_copys_kdf() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let (_, fleet_vault) = indexed_on_both(&p, &v).await;
-    let engine = p.b.unlock(&v).await;
-    let engine_a = p.a.unlock(&v).await;
+    let engine = unlock_agreeing(&p.b, &v).await;
+    let engine_a = unlock_agreeing(&p.a, &v).await;
     engine.script(|_| {
         Err(IngestError::KdfChange(PeerKdf {
             proposed: "Argon2id".to_owned(),
@@ -1807,6 +1815,7 @@ async fn a_rekey_with_no_proof_is_taken_up_on_the_users_word() {
             offered(&p.a, &v).await,
             Err(VerbError::Rekey(RekeyRefused::NotSealedHere))
         );
+        password_agrees(&p.b, &v).await;
         net.publish_as(&p.da, moved, 1, b"a's, from the new document");
         until("b to stop waiting once a's copy has merged", || {
             p.b.status(&v).publish == PublishStatus::Current
@@ -2045,6 +2054,7 @@ fn lost_or_stolen(
                 vault_id,
                 keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
                 members,
+                new_password: None,
             })
             .collect(),
     }
@@ -2177,6 +2187,7 @@ async fn rekeys(
             account: p.account.keys(),
             vault_key: by.device.vault_key(),
             members: members.clone(),
+            new_password: None,
             vault_is: RekeyedVaultIs::Indexed,
         })
     })
@@ -2295,7 +2306,7 @@ async fn taking_part_waits_for_a_round_asking_the_key_provider() {
     let p = pair(&net, patient).await;
     let v = vault("v");
     let (_, fleet_vault) = indexed_on_both(&p, &v).await;
-    let engine_a = p.a.unlock(&v).await;
+    let engine_a = unlock_agreeing(&p.a, &v).await;
 
     // b's round merging a's next copy asks for the vault's key, and the
     // provider holds on to the ask.
@@ -2413,6 +2424,7 @@ async fn a_vault_left_out_is_put_back_whoever_signed_the_replacement() {
                 account: Arc::clone(&new_account),
                 vault_key: p.b.device.vault_key(),
                 members: vec![a_id, b_id],
+                new_password: None,
                 vault_is: RekeyedVaultIs::LeftOut,
             })
         })
@@ -2482,6 +2494,7 @@ async fn an_epoch_from_before_a_write_off_outranks_the_put_back() {
             account: p.account.keys(),
             vault_key: p.a.device.vault_key(),
             members: vec![p.da.fleet_id()],
+            new_password: None,
             vault_is: RekeyedVaultIs::LeftOut,
         })
     })
@@ -2493,7 +2506,8 @@ async fn an_epoch_from_before_a_write_off_outranks_the_put_back() {
     tokio::time::sleep(SETTLE).await;
     assert!(!net.offers(left_doc, p.db.author, b"while left out"));
 
-    let earlier = p.account.moved_epoch(fv, left_doc, NEW_EPOCH, None);
+    // The epoch as it was signed: under the keyfile both still hold there.
+    let earlier = p.account.epoch_with(fv, left_doc, NEW_EPOCH, held, &[]);
     p.b.service
         .write_fleet(FleetRecord::VaultEpoch(earlier))
         .await
@@ -2502,6 +2516,7 @@ async fn an_epoch_from_before_a_write_off_outranks_the_put_back() {
         p.a.status(&v).publish == PublishStatus::MovedOn
     })
     .await;
+    password_agrees(&p.b, &v).await;
     engine_b.save(b"indexed again");
     p.b.offers(left_doc, b"indexed again").await;
     let engine_a = p.a.unlock(&v).await;
@@ -2659,6 +2674,7 @@ async fn a_removal_refuses_a_vault_synced_on_two_documents_it_cant_choose_betwee
             vault_id: fv,
             keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
             members: vec![p.da.fleet_id(), p.db.fleet_id()],
+            new_password: None,
         }],
         ..removing_b(&p, fv)
     };
@@ -2695,6 +2711,7 @@ async fn a_removal_rekeys_a_vault_the_old_key_moved_where_nobody_syncs_it() {
             vault_id: fv,
             keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
             members: vec![p.da.fleet_id(), p.db.fleet_id()],
+            new_password: None,
         }],
         ..removing_b(&p, fv)
     };
@@ -2748,6 +2765,7 @@ async fn a_removal_proves_from_the_document_the_remover_holds_a_vault_on() {
                 vault_id: fv,
                 keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
                 members: vec![p.da.fleet_id(), p.db.fleet_id()],
+                new_password: None,
             }],
             ..removing_b(&p, fv)
         })

@@ -229,7 +229,9 @@ impl Account {
         self.epoch_with(vault, doc, epoch, rekey::NEW_KEYFILE_KEY, &left)
     }
 
-    fn epoch_with(
+    /// The account's statement that `vault` is on `doc` at `epoch`, under the
+    /// keyfile whose key is `keyfile_key`, having left `left`.
+    pub fn epoch_with(
         &self,
         vault: [u8; 16],
         doc: DocId,

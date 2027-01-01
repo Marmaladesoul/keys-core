@@ -22,7 +22,7 @@ use crate::pairing::{hex, kebab};
 use crate::pairing_net::Scratch;
 use crate::sync_account::AccountSource;
 use crate::sync_serve::RemoveDevice;
-use crate::sync_succession::{LostOrStolenArgs, lost_or_stolen, remove_device};
+use crate::sync_succession::{LostOrStolenArgs, RekeyedTo, lost_or_stolen, remove_device};
 
 const CAROL: &str = "Carol";
 const DAVE: &str = "Dave";
@@ -135,7 +135,14 @@ impl Device {
 
     async fn removes(&self, other: &Self) -> Result<()> {
         let removing = RemoveDevice::alone(other.dir.clone());
-        remove_device(&self.service, &self.dir, &removing, None, Vec::new()).await?;
+        remove_device(
+            &self.service,
+            &self.dir,
+            &removing,
+            RekeyedTo::default(),
+            Vec::new(),
+        )
+        .await?;
         println!("{}: removed {}", self.name, other.name);
         self.take_up_move().await
     }

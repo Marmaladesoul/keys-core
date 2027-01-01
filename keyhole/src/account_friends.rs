@@ -37,7 +37,7 @@ use crate::pairing::{hex, kebab};
 use crate::pairing_net::{Paired, Party, PersonSide, Scratch, verify_over, yes};
 use crate::sync_account::{AccountSetup, AccountSource, make_device, set_up};
 use crate::sync_serve::{RemoveDevice, start_without_vaults};
-use crate::sync_succession::{remove_device, take_up_move};
+use crate::sync_succession::{RekeyedTo, remove_device, take_up_move};
 
 const PERSON: PairingTransportKind = PairingTransportKind::Person;
 /// The names Alice and Bob go by.
@@ -589,7 +589,7 @@ impl World {
             &self.mac.service,
             &self.mac.dir,
             &removing,
-            None,
+            RekeyedTo::default(),
             Vec::new(),
         )
         .await?;
@@ -647,7 +647,7 @@ impl World {
             &self.mac.service,
             &self.mac.dir,
             &removing,
-            None,
+            RekeyedTo::default(),
             Vec::new(),
         )
         .await?;

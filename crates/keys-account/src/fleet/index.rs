@@ -42,6 +42,7 @@ use zeroize::Zeroizing;
 use super::intent::SwitchIntent;
 use super::limits::AccountFull;
 use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
+use super::password_change::own_password;
 use super::read::{FleetVault, FleetView};
 use super::record::{
     DeviceId, FleetRecord, HeadHash, Holding, MAX_PEER_HEADS, VaultEpoch, VaultId, move_keys,
@@ -439,16 +440,10 @@ fn part_in(
         match vault.open_password(&factors.password_key) {
             Some(current) if *current.password != *held.password => HeldPassword::Differs,
             Some(current) => {
-                if !vault.has_password_of(&me_id, &factors.password_key, current.version) {
-                    let password = VaultPassword::seal(
-                        &me_id,
-                        &binding,
-                        vault.password_slot_of(&me_id).unwrap_or(PasswordSlot::A),
-                        current.version,
-                        &factors.password_key,
-                        held.password,
-                    )?;
-                    records.push(FleetRecord::VaultPassword(Box::new(password)));
+                let key = &factors.password_key;
+                if !vault.has_password(key, &current).contains(&me_id) {
+                    let version = current.version;
+                    records.push(own_password(vault, &me_id, key, version, held.password)?);
                 }
                 HeldPassword::Current
             }

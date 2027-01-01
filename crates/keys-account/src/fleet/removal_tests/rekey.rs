@@ -76,6 +76,7 @@ impl Rekey {
                     keyfile_key: &self.from_key,
                 },
             },
+            PASSWORD,
             ticket_document,
         )
     }
@@ -477,6 +478,34 @@ fn a_re_key_writes_its_password_beside_the_present_one() {
     }
 }
 
+/// A re-key given a new password makes it the first of the new epoch, only
+/// from a device whose vault opens with the current one.
+#[test]
+fn a_re_key_can_change_the_password() {
+    const NEW: &[u8] = b"a new password";
+    let w = World::new();
+    let mut entries = w.before();
+    entries.push(w.old(&w.bob, &password_at(&w.bob, 1, PasswordSlot::A, PASSWORD)));
+    let plan = |held_password: &[u8]| {
+        plan_vault_rekey(
+            &w.read_old(&entries).view,
+            &w.account,
+            &w.alice.enrolment,
+            w.alice.keys.vault_key(),
+            &RekeyedVault {
+                password: NEW,
+                ..w.rekeyed_shared()
+            },
+            held_password,
+            write_access,
+        )
+    };
+    assert_eq!(plan(NEW), Err(VaultRekeyRefused::PasswordDiffers));
+    let records = plan(PASSWORD).expect("plans");
+    entries.extend(records.iter().map(|record| w.old(&w.alice, record)));
+    assert_eq!(password_in(&w, &entries).as_deref(), Some(NEW));
+}
+
 /// A re-key never changes the vault's password by the way, nor cuts one short.
 #[test]
 fn a_re_key_with_another_password_or_one_too_long_is_refused() {
@@ -492,6 +521,7 @@ fn a_re_key_with_another_password_or_one_too_long_is_refused() {
                 password,
                 ..w.rekeyed_shared()
             },
+            password,
             write_access,
         )
         .map(|_| ())
@@ -617,6 +647,7 @@ fn a_re_key_that_would_leave_the_vault_wrong_is_refused() {
                 members: vec![by.id()],
                 from: held_at(doc_at(2), &[0x82; KEYFILE_KEY_BYTES]),
             },
+            PASSWORD,
             ticket_document,
         )
         .map(|_| ())
