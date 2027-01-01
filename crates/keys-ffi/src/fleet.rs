@@ -781,16 +781,17 @@ pub struct FleetReadResult {
     /// knows which from the epoch it accepted.
     pub epoch: Option<u64>,
     /// The epoch of the document the account moved on to, if it has: follow
-    /// it with [`FleetSuccession::follow`].
+    /// it with [`FleetSuccession::follow`] or [`FleetSuccession::follow_move`].
     pub successor_epoch: Option<u64>,
     /// The account's keys replaced from this document (Lost or Stolen), if
     /// they have been: the highest, the recovery key's above the old
     /// identity key's. Under the recovery key a device it names follows it
     /// even if [`Self::removed`] lists it; one it doesn't name was removed,
     /// and is listed there if it is enrolled. One that changes the recovery
-    /// key too isn't followed by [`FleetSuccession::follow`]. `None` for a change of the
-    /// recovery key that waits for the user's yes: it has removed nobody,
-    /// though [`Self::successor_epoch`] is set and the device holds.
+    /// code too is followed by [`FleetSuccession::follow_move`] only. `None`
+    /// for a change of the recovery code that waits for the user's yes: it has
+    /// removed nobody, though [`Self::successor_epoch`] is set and the device
+    /// holds.
     pub replacement: Option<FleetReplacement>,
     /// This read, for removing a device and following the account on.
     pub succession: Arc<FleetSuccession>,

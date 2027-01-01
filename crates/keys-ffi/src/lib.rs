@@ -25,6 +25,7 @@ mod key_factor_tests;
 mod keyfile;
 mod last_copy;
 mod merge;
+mod new_recovery_code;
 mod pairing;
 mod people;
 mod protector;
@@ -113,6 +114,9 @@ pub use merge::{
     DeleteEditChoiceFfi, DeleteEditConflictFfi, EntryAttachmentChoiceFfi, EntryConflictFfi,
     EntryFieldChoiceFfi, EntryIconChoiceFfi, FieldChoiceFfi, FieldDeltaFfi, FieldDeltaKindFfi,
     IconDeltaFfi, ResolutionFfi, SettledPartFfi,
+};
+pub use new_recovery_code::{
+    CheckedRecoveryCode, NewRecoveryCode, NewRecoveryCodeError, NewRecoveryCodeYes,
 };
 #[cfg(feature = "pairing-test-clock")]
 pub use pairing::PairingTestClock;

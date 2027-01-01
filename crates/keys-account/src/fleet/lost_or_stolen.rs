@@ -50,7 +50,10 @@
 //! **A new recovery code** ([`plan_recovery_change`]) is the same move, with
 //! the account's new keys under a new recovery key, which the replacement
 //! names. With the old code every other device follows by itself; without it
-//! each waits for the user's yes there. The People the account verified are
+//! each waits for the user's yes there. Backups start again under the new
+//! code: the new document carries the backup key it gives
+//! ([`FleetRecord::BackupKey`]), which the devices that follow can't make
+//! themselves. The People the account verified are
 //! all left out: a device's word on them is signed over the recovery key it
 //! was given under.
 //!
@@ -60,6 +63,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use keys_pairing::backup::{BackupKeyBinding, BindingError};
 use keys_pairing::keys::RECOVERY_PUBLIC_KEY_BYTES;
 use keys_pairing::{AccountKeys, RecoverySecret};
 
@@ -77,6 +81,7 @@ use super::replacement::{
 };
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::DeviceEnrolment;
+use crate::backup::FIRST_GENERATION;
 use crate::statement::DOC_ID_BYTES;
 use crate::ticket::WriteAccess;
 
@@ -119,6 +124,10 @@ pub struct LostOrStolenPlan {
     pub left_out: Vec<LeftOutVault>,
     /// The People the new document leaves out ([`people_left_out`]).
     pub people_left_out: Vec<PersonId>,
+    /// The account's backup key under its new recovery code, as written into
+    /// the new document: what this device keeps in place of its own. `None`
+    /// where the recovery code stays.
+    pub new_backup_key: Option<BackupKeyBinding>,
 }
 
 /// What replacing the account's keys writes, run by the device `by` (its
@@ -179,7 +188,9 @@ pub fn plan_lost_or_stolen(
 /// # Errors
 /// As [`plan_lost_or_stolen`]; [`RemovalRefused::NotTheRecoveryKey`] if the
 /// old code isn't the account's, the new one is, or the new keys aren't new
-/// keys under the new one.
+/// keys under the new one; [`RemovalRefused::MovedOn`] if `old` has a change
+/// to `new_recovery`'s code already, to another document or keeping other
+/// devices.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_recovery_change(
     old: &FleetView,
@@ -201,6 +212,22 @@ pub fn plan_recovery_change(
     {
         return Err(RemovalRefused::NotTheRecoveryKey);
     }
+    // One code stands for one change, or a yes could be to either, and a
+    // device the first kept and the second doesn't would still follow: a
+    // change that stopped part way goes on to the document it named, with
+    // the devices it named.
+    let remain: BTreeSet<DeviceId> = survivors
+        .iter()
+        .copied()
+        .chain([by.enrolment.device_id()])
+        .collect();
+    if old.changes().any(|change| {
+        change.new_recovery() == Some(new_public)
+            && !(change.successor().names(new_fleet.key, &new_fleet.doc_id)
+                && change.survivors().iter().eq(&remain))
+    }) {
+        return Err(RemovalRefused::MovedOn);
+    }
     let signer = ReplacementSigner::Change {
         by: match new_recovery.old_code {
             Some(code) => ChangeSigner::Recovery(code),
@@ -208,7 +235,7 @@ pub fn plan_recovery_change(
         },
         new_code: new_recovery.new_code,
     };
-    plan_replacement(
+    let mut plan = plan_replacement(
         old,
         by,
         new_recovery.keys,
@@ -217,7 +244,23 @@ pub fn plan_recovery_change(
         new_fleet,
         rekeyed,
         write_access,
+    )?;
+    let backup_key = BackupKeyBinding::sign(
+        new_recovery.new_code,
+        &new_recovery.keys.identity_public_key(),
+        &new_public,
+        FIRST_GENERATION,
     )
+    .map_err(|error| match error {
+        BindingError::Random => RemovalRefused::Random,
+        BindingError::NotTheRecoveryKey | BindingError::Malformed => {
+            RemovalRefused::NotTheRecoveryKey
+        }
+    })?;
+    plan.new_doc
+        .push(FleetRecord::BackupKey(Box::new(backup_key.clone())));
+    plan.new_backup_key = Some(backup_key);
+    Ok(plan)
 }
 
 /// The plan of a replacement of the account's keys by `new_keys`, signed by
@@ -315,6 +358,7 @@ fn plan_replacement(
         new_doc,
         left_out: vaults_left_out(old, &asked, &survivor_ids),
         people_left_out: people_left_out(old, &new_keys.recovery_public_key(), &survivor_ids),
+        new_backup_key: None,
     })
 }
 

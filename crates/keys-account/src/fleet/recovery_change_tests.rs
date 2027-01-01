@@ -3,6 +3,8 @@
 //! holding the account's keys.
 
 use super::*;
+use crate::backup::BackupKeyRecord;
+use keys_pairing::backup::BackupKeyBinding;
 
 impl World {
     /// Alice's change of the recovery code to `new_code` and the account
@@ -360,7 +362,7 @@ fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
     // Not past a replacement ranked as high, and past a lower one.
     let replaced = w.account.replaced().expect("rng");
     let third_key = FleetKey::generate().expect("rng");
-    let elsewhere = |old: &[FleetEntry], old_code| {
+    let planned = |old: &[FleetEntry], old_code, new_fleet: &NewFleet<'_>, survivors: &[_]| {
         plan_recovery_change(
             &w.read_old(old).view,
             &w.remover(),
@@ -369,22 +371,39 @@ fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
                 new_code: &code,
                 old_code,
             },
-            &[w.bob.id()],
-            &NewFleet {
-                key: &third_key,
-                doc_id: THIRD_DOC,
-                ticket: THIRD_FLEET_TICKET,
-            },
+            survivors,
+            new_fleet,
             &[],
             write_access,
         )
         .map(|_| ())
+    };
+    let elsewhere = |old: &[FleetEntry], old_code| {
+        let third = NewFleet {
+            key: &third_key,
+            doc_id: THIRD_DOC,
+            ticket: THIRD_FLEET_TICKET,
+        };
+        planned(old, old_code, &third, &[w.bob.id()])
     };
     let (waiting, _) = w.changed(&other_keys, &other_code, None);
     let (by_key, _) = w.lost_with(w.before(), &replaced, None);
     let (by_code, _) = w.lost(w.before(), &replaced);
     for old in [&by_key, &by_code] {
         assert_eq!(elsewhere(old, None), Err(RemovalRefused::MovedOn));
+    }
+    // One code is one change: planned again to the document it named with
+    // the devices it kept, and no other way, with the old code or without.
+    for begun_with in [None, Some(&w.recovery)] {
+        let (begun, _) = w.changed(&keys, &code, begun_with);
+        assert!(w.plan_change(&begun, &keys, &code, begun_with).is_ok());
+        for old_code in [None, Some(&w.recovery)] {
+            assert_eq!(elsewhere(&begun, old_code), Err(RemovalRefused::MovedOn));
+            assert_eq!(
+                planned(&begun, old_code, &w.new_fleet(), &[]),
+                Err(RemovalRefused::MovedOn)
+            );
+        }
     }
     // A waiting change moved nobody on, whoever made it.
     assert_eq!(elsewhere(&waiting, None), Ok(()));
@@ -493,4 +512,136 @@ fn a_backup_key_isnt_carried_past_a_change() {
             Err(crate::backup::BackupKeyError::NotVouched)
         );
     }
+}
+
+/// Nobody who follows has the new code to make the new backup key from, so
+/// the new document brings it, and a device keeps it as its own.
+#[test]
+fn the_new_document_brings_the_new_codes_backup_key() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    for old_code in [None, Some(&w.recovery)] {
+        let plan = w
+            .plan_change(&w.before(), &keys, &code, old_code)
+            .expect("plans");
+        let new: Vec<FleetEntry> = plan
+            .new_doc
+            .iter()
+            .map(|r| w.new_doc(&w.alice, r))
+            .collect();
+        let view = read_new_as(&w, &keys, &new).view;
+        let binding = view.backup_key().expect("the backup key").clone();
+        assert_eq!(plan.new_backup_key.as_ref(), Some(&binding));
+        assert_eq!(binding.public_key(), &code.backup_key().public_key());
+        let record = BackupKeyRecord::from(binding);
+        assert!(record.vouches_for(&keys));
+        let chain = record.chain(&code.public_key()).expect("the new code's");
+        assert_eq!((chain.generation, chain.links), (0, 0));
+    }
+    // Keeping the code, there is none: a device carries its own.
+    let replaced = w.account.replaced().expect("rng");
+    let lost = w.plan_lost(&w.before(), &replaced).expect("plans");
+    assert_eq!(lost.new_backup_key, None);
+    assert!(
+        !lost
+            .new_doc
+            .iter()
+            .any(|r| matches!(r, FleetRecord::BackupKey(_)))
+    );
+}
+
+/// A device that holds the fleet key and the account's keys can write a
+/// backup key of its own into the document. Backups sealed to it would open
+/// for somebody else, so only the account's recovery key makes one count, and
+/// only for the account's identity key.
+#[test]
+fn a_backup_key_counts_only_from_the_accounts_recovery_key_for_its_identity_key() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    let (_, mut new) = w.changed(&keys, &code, None);
+    let others = RecoverySecret::generate().expect("rng");
+    let bind = |secret: &RecoverySecret, identity: &[u8; SIGNING_PUBLIC_KEY_BYTES]| {
+        BackupKeyBinding::sign(secret, identity, &secret.public_key(), 7).expect("signs")
+    };
+    let genuine = read_new_as(&w, &keys, &new).view.backup_key().cloned();
+    assert!(genuine.is_some());
+    for planted in [
+        bind(&others, &keys.identity_public_key()),
+        bind(&code, &w.identity()),
+    ] {
+        new.push(w.new_doc(&w.bob, &FleetRecord::BackupKey(Box::new(planted))));
+        let read = read_new_as(&w, &keys, &new);
+        assert_eq!(read.view.backup_key().cloned(), genuine);
+        assert!(
+            read.refused
+                .iter()
+                .any(|r| r.reason == FleetRefused::Record(RecordError::NotAccountSigned))
+        );
+        new.pop();
+    }
+}
+
+#[test]
+fn a_later_removal_leaves_the_backup_key_behind() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    let plan = w
+        .plan_change(&w.before(), &keys, &code, None)
+        .expect("plans");
+    // The account's devices and no vaults, which would need re-keying.
+    let new: Vec<FleetEntry> = plan
+        .new_doc
+        .iter()
+        .filter(|record| {
+            matches!(
+                record,
+                FleetRecord::FleetSuccessor(_)
+                    | FleetRecord::Enrolment(_)
+                    | FleetRecord::BackupKey(_)
+            )
+        })
+        .map(|r| w.new_doc(&w.alice, r))
+        .collect();
+    let view = read_new_as(&w, &keys, &new).view;
+    assert!(view.backup_key().is_some());
+    let enrolment = view
+        .enrolled
+        .iter()
+        .find(|e| e.device_id() == w.alice.id())
+        .expect("Alice")
+        .clone();
+    let third_key = FleetKey::generate().expect("rng");
+    let removal = plan_removal(
+        &view,
+        1,
+        &w.bob.id(),
+        &Remover {
+            account: &keys,
+            enrolment: &enrolment,
+        },
+        &NewFleet {
+            key: &third_key,
+            doc_id: THIRD_DOC,
+            ticket: THIRD_FLEET_TICKET,
+        },
+        &[],
+        &[],
+        write_access,
+    )
+    .expect("plans");
+    assert!(
+        !removal
+            .new_doc
+            .iter()
+            .any(|r| matches!(r, FleetRecord::BackupKey(_)))
+    );
+}
+
+/// The new document, `new`, read as the account `keys`.
+fn read_new_as(w: &World, keys: &AccountKeys, new: &[FleetEntry]) -> FleetRead {
+    let anchor = AccountAnchor {
+        identity: keys.identity_public_key(),
+        recovery: keys.recovery_public_key(),
+    };
+    read_fleet(&anchor, &w.new_key, &NEW_DOC, Vec::new(), new.to_vec())
 }

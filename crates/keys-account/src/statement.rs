@@ -140,11 +140,14 @@ pub enum FleetKind {
     /// A vault's master password at one epoch, sealed under the epoch's
     /// password key: the word of the device that wrote it.
     VaultPassword,
+    /// The account's backup public key under a new recovery code, signed by
+    /// the recovery key.
+    BackupKey,
 }
 
 impl FleetKind {
     /// Every fleet record kind, in wire order.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Enrolment,
         Self::Tombstone,
         Self::VaultEpoch,
@@ -168,11 +171,12 @@ impl FleetKind {
         Self::PersonRemoved,
         Self::FriendshipLink,
         Self::VaultPassword,
+        Self::BackupKey,
     ];
 }
 
 impl StatementKind {
-    /// The wire byte: 1 for a vault head, 2 to 24 for the fleet records in
+    /// The wire byte: 1 for a vault head, 2 to 25 for the fleet records in
     /// [`FleetKind::ALL`]'s order.
     pub(crate) const fn wire(self) -> u8 {
         match self {
@@ -201,6 +205,7 @@ impl StatementKind {
                 FleetKind::PersonRemoved => 22,
                 FleetKind::FriendshipLink => 23,
                 FleetKind::VaultPassword => 24,
+                FleetKind::BackupKey => 25,
             },
         }
     }
@@ -565,7 +570,7 @@ mod tests {
             );
         }
         assert_eq!(StatementKind::from_wire(0), None);
-        assert_eq!(StatementKind::from_wire(25), None);
+        assert_eq!(StatementKind::from_wire(26), None);
     }
 
     fn place() -> Placement<'static> {

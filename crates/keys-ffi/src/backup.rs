@@ -526,6 +526,16 @@ impl AccountKeysReplacement {
 
 #[uniffi::export]
 impl FleetLostOrStolenPlan {
+    /// The account's backup key under its new recovery code, where the plan
+    /// changes the code: store it with the new account keys, in place of
+    /// this device's own. `None` where the code stays: carry it past
+    /// [`Self::replacement`].
+    #[must_use]
+    pub fn new_backup_key(&self) -> Option<Arc<BackupKey>> {
+        let binding = self.plan().new_backup_key.clone();
+        binding.map(|binding| BackupKey::wrap(binding.into()))
+    }
+
     /// The replacement of the account's keys this plan makes: carry the
     /// backup key past it ([`AccountKeysReplacement::carry_backup_key`]) and
     /// store it with the new account keys.
@@ -553,7 +563,8 @@ impl AccountKeysReplacement {
     /// [`BackupFfiError::BackupKeyNotVouched`] if `previous` isn't the
     /// account's under `account_recovery`;
     /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
-    /// authorised from the keys `previous` ends at;
+    /// authorised from the keys `previous` ends at, or changes the recovery
+    /// code, past which nothing is carried;
     /// [`BackupFfiError::BackupKeyOutOfStep`] if the recovery code signed it
     /// at a generation `previous` has reached or passed (follow the
     /// replacement all the same, then ask for the code and set the backup

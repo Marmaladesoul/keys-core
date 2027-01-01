@@ -8,6 +8,7 @@ account-heads.sh 72
 account-identity-at-rest.sh 2
 account-last-copy.sh 5
 account-lost-or-stolen.sh 291
+account-new-recovery-code.sh 29
 account-people.sh 29
 account-recovery-code.sh 3
 account-remove-device.sh 341
