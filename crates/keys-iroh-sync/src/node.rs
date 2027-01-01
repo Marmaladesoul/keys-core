@@ -294,8 +294,8 @@ fn own_head_tag_prefix(namespace: NamespaceId) -> Vec<u8> {
 }
 
 /// The blob tag that holds this node's latest save under `key` in
-/// `namespace`. A save is imported under this tag, replacing the
-/// previous save's, so the content is held from the moment it is
+/// `namespace`. A save is tagged here before it is stored, replacing the
+/// previous save's tag, so the content is held from the moment it is
 /// written. The doc's own hold isn't enough on its own: iroh-blobs
 /// takes the docs' list of hashes before it forgets which blobs were
 /// written since the last sweep, so a save that lands between the two
@@ -2185,16 +2185,36 @@ impl IrohNode {
             .await?;
         let author = self.default_author().await?;
         let size = value.len() as u64;
-        let tag = own_head_tag(doc.id(), &key);
         let key_for_check = key.clone();
-        let hash = self
+        // Tag the content before storing it. A sweep clears its record of
+        // what was stored since the last one, lists the tags, then the
+        // temporary tags, and deletes what is in none: a store landing
+        // before the clear, tagged only after the tag listing and released
+        // before the temporary one, was in none. Moving the tag can leave
+        // the key's previous content in no list (a sweep that took the
+        // docs' hashes before its entry and cleared after its store); that
+        // matters if this write then fails, or if another write to the key
+        // runs at the same time and publishes last. Not covered: content
+        // over 16 KiB, stored as a file, that the store already holds and
+        // a sweep is deleting; the delete can still remove the file this
+        // store puts back.
+        let hash = iroh_blobs::Hash::new(&value);
+        self.blobs_store
+            .tags()
+            .set(own_head_tag(doc.id(), &key), hash)
+            .await
+            .context("tag entry content")
+            .map_err(SyncError::from)?;
+        // The import's own hold, kept to the end of the write as well as
+        // the tag above. (Awaiting the import bare would leave a tag of
+        // its own behind for every write.)
+        let _stored = self
             .blobs_store
             .add_bytes(value)
-            .with_named_tag(tag)
+            .temp_tag()
             .await
             .context("store entry content")
-            .map_err(SyncError::from)?
-            .hash;
+            .map_err(SyncError::from)?;
         // The entry tells the doc's peers the content is here: it must be.
         self.commit_blobs().await?;
         // iroh-docs stamps the write with the wall clock: a write refused
@@ -4229,7 +4249,8 @@ mod tests {
 
     /// A write of content the store still holds from a replaced save, which
     /// nothing refers to any more, keeps it too, whatever point of a sweep
-    /// it lands at.
+    /// it lands at. The test counts the writes that found their content
+    /// still stored just before, so it fails if it never met that case.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_own_write_of_content_already_stored_keeps_it() {
         let blob_dir = tempfile::tempdir().expect("blob tempdir");
@@ -4247,20 +4268,26 @@ mod tests {
             value[..8].copy_from_slice(&(n as u64).to_be_bytes());
             value
         };
-        let lost = tokio::time::timeout(WRITES_UNDER_SWEEPS_WAIT, async {
+        let (lost, rewrites_of_stored) = tokio::time::timeout(WRITES_UNDER_SWEEPS_WAIT, async {
             let mut lost = Vec::new();
+            let mut rewrites_of_stored = 0;
             for n in 0..REWRITES_UNDER_SWEEPS {
                 // Two contents in turn under one key: each write puts back
                 // the one the last write replaced.
+                let content = value(n % 2);
+                let expected = iroh_blobs::Hash::new(&content).to_string();
+                if holds_content(&node, &expected).await {
+                    rewrites_of_stored += 1;
+                }
                 let hash = node
-                    .set_entry(doc_id.clone(), b"record".to_vec(), value(n % 2))
+                    .set_entry(doc_id.clone(), b"record".to_vec(), content)
                     .await
                     .expect("write");
                 if !holds_content(&node, &hash).await {
                     lost.push(n);
                 }
             }
-            lost
+            (lost, rewrites_of_stored)
         })
         .await
         .expect("the writes finish in time");
@@ -4269,6 +4296,10 @@ mod tests {
             lost,
             Vec::<usize>::new(),
             "rewrites whose content was swept"
+        );
+        assert!(
+            rewrites_of_stored > 0,
+            "none of {REWRITES_UNDER_SWEEPS} writes found its content still stored"
         );
     }
 
@@ -4331,13 +4362,25 @@ mod tests {
         hashes
     }
 
+    /// How many tags of any name the node's store holds.
+    async fn tag_count(node: &IrohNode) -> usize {
+        let mut tags = node.blobs_store.tags().list().await.expect("list tags");
+        let mut count = 0;
+        while let Some(tag) = tags.next().await {
+            tag.expect("tag");
+            count += 1;
+        }
+        count
+    }
+
     /// A save is held by an own-head tag from the moment it is written,
-    /// one tag per key that moves to each new save, and a drop takes the
-    /// doc's tags with it.
+    /// one tag per key that moves to each new save and no other tag left
+    /// behind, and a drop takes the doc's tags with it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn own_saves_are_held_by_one_tag_per_key_until_the_doc_is_dropped() {
         let (node, _b, _d) = bind_test_node().await;
         let doc_id = node.create_doc().await.expect("create doc");
+        let tags_before = tag_count(&node).await;
         node.set_entry(doc_id.clone(), b"vault".to_vec(), b"first save".to_vec())
             .await
             .expect("save");
@@ -4346,6 +4389,11 @@ mod tests {
             .await
             .expect("save");
         assert_eq!(own_head_hashes(&node, &doc_id).await, vec![latest]);
+        assert_eq!(
+            tag_count(&node).await,
+            tags_before + 1,
+            "the key's own-head tag is the only tag the saves leave"
+        );
 
         node.drop_doc(doc_id.clone()).await.expect("drop");
         assert_eq!(own_head_hashes(&node, &doc_id).await, Vec::<String>::new());
