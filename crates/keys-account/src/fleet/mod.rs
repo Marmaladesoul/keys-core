@@ -66,8 +66,8 @@ pub use limits::{
     AccountFull, ENTRIES_PER_PERSON, MAX_ACCOUNT_DEVICES, MAX_ACCOUNT_VAULTS, MAX_PEOPLE_ENTRIES,
 };
 pub use lost_or_stolen::{
-    LeftOutVault, LostOrStolenPlan, NewAccount, people_left_out, plan_lost_or_stolen,
-    vaults_left_out,
+    LeftOutVault, LostOrStolenPlan, NewAccount, NewRecovery, people_left_out, plan_lost_or_stolen,
+    plan_recovery_change, vaults_left_out,
 };
 pub use password::{MAX_VAULT_PASSWORD_BYTES, PasswordSlot, PasswordVersion, VaultPassword};
 pub use password_change::{
@@ -94,8 +94,8 @@ pub use removal::{
     carry_over, plan_removal,
 };
 pub use replacement::{
-    AccountReplacement, CodeAuthority, MAX_SURVIVORS, REPLACEMENT_EPOCH, ReplacementAuthority,
-    ReplacementSigner, SealedAccountKeys,
+    AccountReplacement, ChangeSigner, CodeAuthority, MAX_SURVIVORS, REPLACEMENT_EPOCH,
+    RecoveryChangeYes, ReplacementAuthority, ReplacementRank, ReplacementSigner, SealedAccountKeys,
 };
 pub use secrets::{
     EpochBinding, EpochChecks, HeldSecrets, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets,

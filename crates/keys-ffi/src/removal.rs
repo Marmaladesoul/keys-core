@@ -126,7 +126,10 @@ impl From<SuccessorRefused> for AccountFfiError {
         match refused {
             SuccessorRefused::NoSuccessor => Self::FleetSuccessorNone,
             SuccessorRefused::Stale { .. } => Self::FleetSuccessorStale,
-            SuccessorRefused::NothingOpens => Self::FleetSuccessorNotOpened,
+            // A change of the recovery key isn't followed over this seam.
+            SuccessorRefused::NothingOpens
+            | SuccessorRefused::ChangesRecoveryKey
+            | SuccessorRefused::NeedsYes => Self::FleetSuccessorNotOpened,
         }
     }
 }
@@ -842,10 +845,12 @@ impl FleetSuccession {
     /// # Errors
     /// [`AccountFfiError::FleetSuccessorNone`] if this read names none;
     /// [`AccountFfiError::FleetSuccessorStale`] if it doesn't replace the
-    /// account's keys and its epoch isn't above `accepted_epoch`; [`AccountFfiError::FleetSuccessorNotOpened`] if
+    /// account's keys and its epoch isn't above `accepted_epoch`;
+    /// [`AccountFfiError::FleetSuccessorNotOpened`] if it changes the
+    /// account's recovery key, which this never follows, or if
     /// nothing a current device sealed opens for this device to the key and
     /// ticket the successor names: not yet (they arrive apart from the
-    /// successor), or not for this device. That alone never means the
+    /// successor), or not for this device. Neither ever means the
     /// device was removed: [`crate::fleet::FleetReadResult::removed`] says
     /// that.
     pub fn follow(

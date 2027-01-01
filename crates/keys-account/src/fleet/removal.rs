@@ -142,7 +142,8 @@ pub enum RemovalRaced {
     /// and pairs again. One the user didn't run, signed by the old identity key
     /// rather than the recovery key, means that key is in someone else's
     /// hands: the user runs Lost or Stolen from this removal's new document
-    /// instead.
+    /// instead. So does a change of the recovery key that waits for the
+    /// user's yes: it holds the devices that haven't followed this removal.
     AccountReplaced,
 }
 

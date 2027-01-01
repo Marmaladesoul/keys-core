@@ -787,7 +787,10 @@ pub struct FleetReadResult {
     /// they have been: the highest, the recovery key's above the old
     /// identity key's. Under the recovery key a device it names follows it
     /// even if [`Self::removed`] lists it; one it doesn't name was removed,
-    /// and is listed there if it is enrolled.
+    /// and is listed there if it is enrolled. One that changes the recovery
+    /// key too isn't followed by [`FleetSuccession::follow`]. `None` for a change of the
+    /// recovery key that waits for the user's yes: it has removed nobody,
+    /// though [`Self::successor_epoch`] is set and the device holds.
     pub replacement: Option<FleetReplacement>,
     /// This read, for removing a device and following the account on.
     pub succession: Arc<FleetSuccession>,
@@ -945,17 +948,21 @@ impl FleetReadResult {
                 .collect(),
             epoch: view.epoch,
             successor_epoch: view.successor.map(|successor| successor.epoch()),
-            replacement: view.replacing.as_ref().map(|replacement| FleetReplacement {
-                authority: replacement.authority().into(),
-                epoch: replacement.successor().epoch(),
-                new_identity: replacement.identity().to_vec(),
-                remover: replacement.remover().device_id().as_bytes().to_vec(),
-                survivors: replacement
-                    .survivors()
-                    .iter()
-                    .map(|id| id.as_bytes().to_vec())
-                    .collect(),
-            }),
+            replacement: view
+                .replacing
+                .as_ref()
+                .filter(|replacement| !replacement.needs_yes())
+                .map(|replacement| FleetReplacement {
+                    authority: replacement.authority().into(),
+                    epoch: replacement.successor().epoch(),
+                    new_identity: replacement.identity().to_vec(),
+                    remover: replacement.remover().device_id().as_bytes().to_vec(),
+                    survivors: replacement
+                        .survivors()
+                        .iter()
+                        .map(|id| id.as_bytes().to_vec())
+                        .collect(),
+                }),
             succession,
         }
     }

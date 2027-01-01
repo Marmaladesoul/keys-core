@@ -157,7 +157,9 @@ pub enum AccountFfiError {
     #[error("the fleet document's successor is older than this device's")]
     FleetSuccessorStale,
     /// Nothing sealed for the successor opens for this device: not yet, or
-    /// not for it. Whether it was removed is the read's `removed`.
+    /// not for it. Or the successor changes the account's recovery key, which
+    /// isn't followed here. Whether the device was removed is the read's
+    /// `removed`.
     #[error("the fleet document's successor doesn't open for this device")]
     FleetSuccessorNotOpened,
     /// This device's statement sequences in the document are used up.

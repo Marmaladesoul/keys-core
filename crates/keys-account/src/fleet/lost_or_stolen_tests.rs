@@ -8,7 +8,9 @@ use crate::test_support::{
     FIRST_CODE_GENERATION, code, code_signs, stand_in_device_id, usable_ed25519, usable_signing_key,
 };
 use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
-use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
+use keys_pairing::keys::{
+    RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES,
+};
 use keys_pairing::{AccountPublicKeys, DevicePublicKeys};
 
 /// What a device is left with once it follows: the new document's reader,
@@ -673,18 +675,22 @@ fn a_replacement_has_one_byte_form_and_its_remover_is_the_old_keys() {
     );
 }
 
-/// The longest record there is, an account replacement naming the most
-/// survivors, is exactly as long as a statement's payload may be, and
-/// seals: the bound is computed from it, so the longest real statement
-/// always fits. One survivor more is never signed, and its byte form is
-/// refused as it is read.
+/// The longest record there is, a change of the recovery key, signed by
+/// the old one and naming the most survivors, is exactly as long as a
+/// statement's payload may be, and seals: the bound is computed from it, so
+/// the longest real statement always fits. One survivor more is never
+/// signed, and its byte form is refused as it is read.
 #[test]
 fn the_longest_replacement_is_the_longest_statement_and_seals() {
     let w = World::new();
-    let replaced = w.account.replaced().expect("rng");
+    let new_code = RecoverySecret::generate().expect("rng");
+    let replaced = AccountKeys::replaced_under(&new_code).expect("rng");
     let sign = |survivors: usize| {
         AccountReplacement::sign(
-            code_signs(&w.recovery, FIRST_CODE_GENERATION),
+            ReplacementSigner::Change {
+                by: ChangeSigner::Recovery(&w.recovery),
+                new_code: &new_code,
+            },
             &w.identity(),
             &w.account.recovery_public_key(),
             &replaced,
@@ -713,7 +719,8 @@ fn the_longest_replacement_is_the_longest_statement_and_seals() {
         + KEM_PUBLIC_BYTES
         + crate::enrolment::ENROLMENT_BYTES
         + 1
-        + super::replacement::RECOVERY_AUTHORISATION_BYTES;
+        + RECOVERY_PUBLIC_KEY_BYTES
+        + 2 * RECOVERY_SIGNATURE_BYTES;
     let length = u16::from_be_bytes([bytes[survivors_at], bytes[survivors_at + 1]]);
     assert_eq!(usize::from(length), MAX_SURVIVORS * 32);
     let list = survivors_at + 2..survivors_at + 2 + usize::from(length);
@@ -1681,3 +1688,6 @@ fn a_replacement_takes_only_as_many_removals_as_there_is_room_for() {
     let kept = people.person(&friend.person_id()).expect("kept");
     assert!(matches!(kept.state, PersonState::Connected(_)));
 }
+
+#[path = "recovery_change_tests.rs"]
+mod recovery_change_tests;

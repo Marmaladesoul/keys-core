@@ -159,6 +159,10 @@ pub enum SignedStatement {
     /// fields as [`RecoveryStatement::AccountReplaced`], under a label of
     /// its own.
     AccountReplaced,
+    /// The account's identity, encryption and recovery keys replaced,
+    /// signed by the identity key being replaced: the same fields as
+    /// [`RecoveryStatement::RecoveryKeyReplaced`], under a label of its own.
+    RecoveryKeyReplaced,
     /// A disaster-recovery backup, by the device that wrote it: the file's
     /// header and a hash of its payload ([`crate::backup`]).
     Backup,
@@ -185,6 +189,7 @@ impl SignedStatement {
             Self::FleetSuccessor => b"keys account fleet successor",
             Self::VaultCarriedMembers => b"keys account vault carried members",
             Self::AccountReplaced => b"keys account replaced",
+            Self::RecoveryKeyReplaced => b"keys account recovery key replaced",
             Self::Backup => b"keys account backup",
             Self::PersonRemoved => b"keys account person removed",
             Self::FriendshipLink => b"keys account friendship link",
@@ -220,6 +225,14 @@ pub enum RecoveryStatement {
     /// encryption keys, and the fleet successor the replacement travels
     /// with.
     AccountReplaced,
+    /// The account's identity, encryption and recovery keys replaced, signed
+    /// by the recovery key being replaced: what [`Self::AccountReplaced`]
+    /// names but for its backup generation, and the new recovery key.
+    RecoveryKeyReplaced,
+    /// The new recovery key's own signature of the replacement that names
+    /// it, over the same fields as [`Self::RecoveryKeyReplaced`]: whoever
+    /// made the replacement holds the new recovery code.
+    NewRecoveryKey,
     /// The account's backup public key: its suite, its generation, the key,
     /// and the account identity key at the time it was signed
     /// ([`crate::backup`]).
@@ -230,6 +243,8 @@ impl RecoveryStatement {
     const fn label(self) -> &'static [u8] {
         match self {
             Self::AccountReplaced => b"keys recovery account replaced",
+            Self::RecoveryKeyReplaced => b"keys recovery recovery key replaced",
+            Self::NewRecoveryKey => b"keys recovery new recovery key",
             Self::BackupKey => b"keys recovery backup key",
         }
     }
@@ -475,6 +490,16 @@ impl std::fmt::Debug for RecoverySecret {
 }
 
 impl RecoverySecret {
+    /// A fresh recovery secret, from the system random source.
+    ///
+    /// # Errors
+    /// [`PairingError::Random`] if the system random source fails.
+    pub fn generate() -> Result<Self, PairingError> {
+        let mut secret = Self(Secret::zeroed());
+        crate::random::fill(secret.0.as_mut()).map_err(|_| PairingError::Random)?;
+        Ok(secret)
+    }
+
     /// The recovery secret with these bytes: a recovery code read back in.
     /// The caller still owns, and must wipe, `bytes`.
     #[must_use]
@@ -560,13 +585,8 @@ impl AccountKeys {
     /// # Errors
     /// [`PairingError::Random`] if the system random source fails.
     pub fn generate() -> Result<(Self, RecoverySecret), PairingError> {
-        let mut recovery = RecoverySecret(Secret::zeroed());
-        crate::random::fill(recovery.0.as_mut()).map_err(|_| PairingError::Random)?;
-        let keys = Self {
-            identity: random_signing_key()?,
-            encryption: random_kem_secret()?,
-            recovery_public: recovery.public_key(),
-        };
+        let recovery = RecoverySecret::generate()?;
+        let keys = Self::fresh_under(recovery.public_key())?;
         Ok((keys, recovery))
     }
 
@@ -577,10 +597,24 @@ impl AccountKeys {
     /// # Errors
     /// [`PairingError::Random`] if the system random source fails.
     pub fn replaced(&self) -> Result<Self, PairingError> {
+        Self::fresh_under(self.recovery_public)
+    }
+
+    /// Fresh identity and encryption keys under the recovery key of
+    /// `new_code`: what replaces the account's keys along with its recovery
+    /// code.
+    ///
+    /// # Errors
+    /// [`PairingError::Random`] if the system random source fails.
+    pub fn replaced_under(new_code: &RecoverySecret) -> Result<Self, PairingError> {
+        Self::fresh_under(new_code.public_key())
+    }
+
+    fn fresh_under(recovery_public: [u8; RECOVERY_PUBLIC_KEY_BYTES]) -> Result<Self, PairingError> {
         Ok(Self {
             identity: random_signing_key()?,
             encryption: random_kem_secret()?,
-            recovery_public: self.recovery_public,
+            recovery_public,
         })
     }
 
@@ -919,11 +953,14 @@ mod tests {
             SignedStatement::FleetSuccessor.label(),
             SignedStatement::VaultCarriedMembers.label(),
             SignedStatement::AccountReplaced.label(),
+            SignedStatement::RecoveryKeyReplaced.label(),
             SignedStatement::Backup.label(),
             SignedStatement::PersonRemoved.label(),
             SignedStatement::FriendshipLink.label(),
             SignedStatement::FriendshipRecord.label(),
             RecoveryStatement::AccountReplaced.label(),
+            RecoveryStatement::RecoveryKeyReplaced.label(),
+            RecoveryStatement::NewRecoveryKey.label(),
             RecoveryStatement::BackupKey.label(),
         ];
         for (index, label) in labels.iter().enumerate() {
@@ -979,6 +1016,19 @@ mod tests {
         assert_eq!(replaced.recovery, recovery.public_key());
         assert_ne!(replaced.identity, public.identity);
         assert_ne!(replaced.encryption, public.encryption);
+        assert!(replaced.are_well_formed());
+    }
+
+    #[test]
+    fn account_keys_replaced_with_a_new_code_are_under_its_recovery_key() {
+        let (keys, old_code) = AccountKeys::generate().expect("rng");
+        let new_code = RecoverySecret::generate().expect("rng");
+        assert_ne!(new_code.public_key(), old_code.public_key());
+        let replaced = AccountKeys::replaced_under(&new_code)
+            .expect("rng")
+            .public_keys();
+        assert_eq!(replaced.recovery, new_code.public_key());
+        assert_ne!(replaced.identity, keys.identity_public_key());
         assert!(replaced.are_well_formed());
     }
 

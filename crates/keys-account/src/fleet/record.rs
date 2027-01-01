@@ -136,7 +136,7 @@ pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
         FleetKind::SuccessorSecrets => successor::MAX_SUCCESSOR_SECRETS_BYTES,
         FleetKind::CarriedMembers => carried::MAX_CARRIED_BYTES,
         FleetKind::SealedAccountKeys => replacement::SEALED_KEYS_RECORD_BYTES,
-        FleetKind::AccountReplacement => replacement::MAX_REPLACEMENT_BYTES,
+        FleetKind::AccountReplacement => replacement::MAX_REPLACEMENT_RECORD_BYTES,
         FleetKind::SwitchIntent => intent::SWITCH_INTENT_BYTES,
         FleetKind::PersonRemoved => people::MAX_REMOVED_BYTES,
         FleetKind::FriendshipLink => friendship_link::MAX_LINK_BYTES,

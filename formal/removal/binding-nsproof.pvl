@@ -30,3 +30,8 @@ letfun moveProof(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: b
 letfun moveProven(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
                   e: bitstring, c: bitstring, tag: bitstring) =
   nsVerify(docOf(fromCap), moveFields(v, docOf(fromCap), newDoc, e, c), tag).
+
+(* The user's word, on a device, for a change of the recovery key the old
+   one didn't sign: the new code typed there, so the change must name that
+   code's key. *)
+letfun saidYes(named: spkey, typed: spkey) = (named = typed).

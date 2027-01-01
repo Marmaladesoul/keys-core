@@ -343,6 +343,113 @@ let LostWorld =
   | KeptDevice
   | (!SeeLeftOut) ).
 
+(* ─── A new recovery code ──────────────────────────────────────────────
+
+   As keys-account's fleet::replacement and fleet::read build it: a
+   replacement that names a new recovery key as well. The new recovery key
+   signs it, and so does its authority: the old recovery key, or for a user
+   without the old code, the old account key. Under the old recovery key a
+   device follows it by itself. Under the old account key it follows only
+   with the user's word, given on that device (`saidYes`, the binding's),
+   and nothing else the change says counts until then: one only that key
+   signed tells no device that it was removed.
+
+   The attacker is a lost device, with the old account key, and a device the
+   user keeps as well: it holds the new fleet key, the new document's ticket
+   and the new account keys, so only the recovery keys and what honest
+   devices hold are out of its reach. It makes changes of its own, naming
+   recovery keys of its own, and copies any part of the user's. The user
+   signs the one change with the old code and without it, which gives the
+   attacker more than either alone, and an ordinary replacement to the same
+   document too.
+
+   The user types only the new code they were given. How a replacement ranks
+   against others is the reader's rule and isn't here. The attacker seals the
+   new account keys itself, as it holds them all. *)
+
+free skn: sigkey [private].
+
+event Changed(bitstring, bitstring, bitstring, spkey, kempk, spkey).
+event NewAccountUnder(sigkey, kemsk, spkey).
+event FollowedChange(spkey, bitstring, bitstring, bitstring, spkey, kempk, spkey).
+event FollowedOnOldCode(spkey).
+event FollowedOnYes(spkey).
+event TookUpChange(spkey, sigkey, kemsk, spkey).
+
+let FollowChange =
+  get survivor(me, msk, mrk, mvk) in
+  in(net, (onOldCode: bool, change: bitstring, authoritySig: bitstring, newCodeSig: bitstring,
+           signer: bitstring, record: bitstring, recordSig: bitstring));
+  let authority = (if onOldCode then spk(skr) else spk(ska)) in
+  if verify(authority, byAuthority(change), authoritySig) then
+  let recoveryChange(repl, newRecovery) = change in
+  if verify(newRecovery, byNewCode(change), newCodeSig) then
+  if onOldCode || saidYes(newRecovery, spk(skn)) then
+  let replacement(=docOf(oldCap), e, check, newId, newEnc, cert, named) = repl in
+  let enrolment(sealer, sealerRelay, sealerVault) = cert in
+  if keyid(sealer) = signer then
+  if verify(sealer, (signer, record), recordSig) then
+  let successorRecord(=e, =check, =keyid(me), enc, ct) = record in
+  let keyAndTicket(k, t) =
+    hpkeOpen(mrk, infoSuccessor, successorAad(docOf(oldCap), e, check, signer, keyid(me)),
+             enc, ct) in
+  let writeTicket(cap) = t in
+  if names(k, docOf(cap), check) then
+  event FollowedChange(me, e, k, t, newId, newEnc, newRecovery);
+  ( (if onOldCode then event FollowedOnOldCode(me) else event FollowedOnYes(me))
+  | (in(net, (newCert: bitstring, newCertDeviceSig: bitstring, newCertSig: bitstring,
+              encA: bitstring, ctA: bitstring));
+     if verify(newId, (newCert, newCertDeviceSig), newCertSig) then
+     let enrolment(newSealer, newSealerRelay, newSealerVault) = newCert in
+     if deviceSigned(newSealer, newCert, newCertDeviceSig) then
+     let accountKeys(key, encKey, =newRecovery) =
+       hpkeOpen(mvk, infoAccountKeys,
+                accountBound(docOf(cap), newId, keyid(newSealer), keyid(me)), encA, ctA) in
+     if spk(key) = newId && kempub(encKey) = newEnc then
+     event TookUpChange(me, key, encKey, newRecovery)) ).
+
+(* A device concludes from a change that it was removed only if the old
+   recovery key signed it. *)
+let SeeLeftOutOfChange =
+  in(net, (me: spkey, change: bitstring, authoritySig: bitstring));
+  if verify(spk(skr), byAuthority(change), authoritySig) then
+  let recoveryChange(repl, newRecovery) = change in
+  let replacement(=docOf(oldCap), e, check, newId, newEnc, cert, remaining(a, b)) = repl in
+  if keyid(me) <> a && keyid(me) <> b then
+  event SawLeftOut(me).
+
+let ChangeWorld =
+  out(net, (spk(skr), spk(skn)));
+  out(net, docOf(oldCap));
+  (* Everything the lost device held, the account identity key with it. *)
+  out(net, (ska, oldKey, writeTicket(oldCap), writeTicket(oldVaultCap), oldKeyfile));
+  new skS: sigkey; new rkS: kemsk; new vkS: kemsk;
+  let certS = enrolment(spk(skS), kempub(rkS), kempub(vkS)) in
+  let (=certS, deviceSigS: bitstring, accountSigS: bitstring) = enrolled(ska, skS, certS) in
+  out(net, (certS, deviceSigS, accountSigS));
+  let newAccount = freshIdentity in
+  let newEncryption = freshEncryption in
+  event NewAccountUnder(newAccount, newEncryption, spk(skn));
+  let newKey = nextKey(oldKey, freshKey) in
+  let newTicket = writeTicket(newCap) in
+  let check = mac(newKey, docOf(newCap)) in
+  event Changed(epoch1, newKey, newTicket, spk(newAccount), kempub(newEncryption), spk(skn));
+  (* What a device the user keeps holds once it has followed. *)
+  out(net, (newKey, newTicket, newAccount, newEncryption));
+  let named = remaining(keyid(spk(skS)), keyid(spk(keptDevice))) in
+  let repl = replacement(docOf(oldCap), epoch1, check, spk(newAccount), kempub(newEncryption),
+                         certS, named) in
+  let change = recoveryChange(repl, spk(skn)) in
+  out(net, (repl, sign(skr, repl)));
+  out(net, (change, sign(skr, byAuthority(change)), sign(ska, byAuthority(change)),
+            sign(skn, byNewCode(change))));
+  ( (!Survivor)
+  | (!SyncLeakedSurvivor)
+  | (!SealFor(skS, newKey, newTicket, check))
+  | (!FollowChange)
+  | KeptDevice
+  | (!SeeLeftOutOfChange) ).
+
 (* ─── Taking up a re-key: the move proof and the commitment ──────────────
 
    As keys-account's fleet::removal and keys-sync's take-up build it. The
