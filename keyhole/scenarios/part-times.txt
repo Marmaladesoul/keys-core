@@ -227,6 +227,7 @@ sync-lifecycle-switch-intent.sh 147
 sync-lifecycle-switch-on.sh 192
 sync-lifecycle-two-accounts.sh 101
 sync-lifecycle-two-devices.sh 48
+sync-lifecycle-unedited-owes-nothing.sh 54
 sync-lifecycle-unrecorded-doc.sh 156
 sync-lifecycle-unsaved-not-vouched.sh 111
 sync-lifecycle-vault-index.sh 66

@@ -157,6 +157,12 @@ pub(crate) fn write_meta_scalars(conn: &Connection, meta: &Meta) -> Result<(), r
     Ok(())
 }
 
+/// Write the two dates a re-key puts in the file it writes.
+pub(crate) fn write_rekey_stamps(conn: &Connection, meta: &Meta) -> Result<(), rusqlite::Error> {
+    set_optional_timestamp(conn, KEY_SETTINGS_CHANGED, meta.settings_changed)?;
+    set_optional_timestamp(conn, KEY_MASTER_KEY_CHANGED, meta.master_key_changed)
+}
+
 /// Write the list-shaped Meta tables (custom-icon pool, vault-level
 /// custom-data) via plain INSERT. The caller MUST have cleared these rows
 /// first (see [`clear_meta_tables`]); used only on the full-vault ingest path,

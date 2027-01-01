@@ -1600,6 +1600,31 @@ fn a_written_not_recorded_adoption_settle_tail_heals_by_re_adoption() {
     );
 }
 
+/// A re-key moves the watermark past the dates it stamped, but not past a
+/// change another engine commits while it projects.
+#[test]
+fn a_rekey_whose_mirror_moved_during_it_still_owes_a_write() {
+    let mut f = fixture();
+    crate::save::arm_post_projection_interpose(edit_other(
+        f.db_path.clone(),
+        f.other,
+        "moved mid re-key",
+    ));
+    let mut kdbx = reopen_kdbx(&f.kdbx_path);
+    f.engine
+        .rekey_to_kdbx(
+            &f.kdbx_path,
+            &mut kdbx,
+            &CompositeKey::from_password(b"another password"),
+            None,
+        )
+        .expect("re-key");
+    assert!(
+        f.engine.persistence_state().expect("state").is_dirty(),
+        "the re-key marked the mirror saved though the written file lacks a concurrent change",
+    );
+}
+
 /// A save-as that becomes the vault's file settles the mirror against it
 /// through the same tail. A change another engine commits while that save
 /// projects is in no file yet, so the mirror is left owing it a write.
