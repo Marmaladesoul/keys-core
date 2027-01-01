@@ -5220,6 +5220,9 @@ impl<B: TransportBinder> Actor<B> {
         });
         if record.file_replaced && merged_again && (slot.claims_dropped || !claimed) {
             record.file_replaced = false;
+            // A device no longer named had none merged again: named again, it
+            // has, before anything is claimed of it.
+            (record.accepted).retain(|device, _| slot.merged_copies.contains_key(device));
             self.state_changed();
         }
     }

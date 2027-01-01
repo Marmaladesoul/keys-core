@@ -36,7 +36,7 @@ impl<B: TransportBinder> Actor<B> {
         {
             account.read_retry_at.get_or_insert(now + after);
         }
-        let Some((transport, owed)) = self.claims_owed() else {
+        let (Ok(transport), Some(owed)) = (self.fleet_writer(), self.claims_owed()) else {
             return;
         };
         let interval = self.config.tunables.claim_interval;
@@ -62,12 +62,10 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
-    /// The node, and for each vault the holding this device owes the account, if any.
-    /// `None` while that can't be told, or written: no read yet that missed
-    /// nothing and lists this device's own writes (a release of the vault
-    /// among them), or the account is moving.
-    fn claims_owed(&self) -> Option<(Arc<B::Transport>, Vec<(VaultId, Option<HoldingOwed>)>)> {
-        let transport = self.fleet_writer().ok()?;
+    /// For each vault, the holding this device owes the account, if any.
+    /// `None` while that can't be told: no read yet that missed nothing and
+    /// lists this device's own writes (a release of the vault among them).
+    fn claims_owed(&self) -> Option<Vec<(VaultId, Option<HoldingOwed>)>> {
         (self.account.as_ref()).filter(|account| account.own_writes == OwnWrites::Read)?;
         let read = self.complete_read()?;
         let me = self.enrolment_in(read)?.device_id();
@@ -80,7 +78,7 @@ impl<B: TransportBinder> Actor<B> {
             });
             (vault.clone(), owed)
         });
-        Some((transport, owed.collect()))
+        Some(owed.collect())
     }
 
     fn write_claim(&mut self, transport: Arc<B::Transport>, vault: &VaultId, owed: &HoldingOwed) {
