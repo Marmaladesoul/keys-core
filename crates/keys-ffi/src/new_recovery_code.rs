@@ -199,8 +199,8 @@ impl NewRecoveryCodeYes {
 mod tests {
     use super::*;
 
-    fn not_the_new_code(check: RecoveryCodeCheck) -> Option<NewRecoveryCodeError> {
-        Some(NewRecoveryCodeError::NotTheNewCode { check })
+    fn not_the_new_code(check: RecoveryCodeCheck) -> NewRecoveryCodeError {
+        NewRecoveryCodeError::NotTheNewCode { check }
     }
 
     #[test]
@@ -210,11 +210,13 @@ mod tests {
         let shown = new.recovery_code();
         assert_eq!(
             new.typed_back(other.recovery_code()).err(),
-            not_the_new_code(RecoveryCodeCheck::NotThisAccount)
+            Some(not_the_new_code(RecoveryCodeCheck::NotThisAccount))
         );
         assert_eq!(
             new.typed_back(String::new()).err(),
-            not_the_new_code(RecoveryCodeCheck::WrongLength { characters: 0 })
+            Some(not_the_new_code(RecoveryCodeCheck::WrongLength {
+                characters: 0
+            }))
         );
 
         let checked = new.typed_back(shown.to_lowercase()).expect("the code");
@@ -238,7 +240,7 @@ mod tests {
         let other = NewRecoveryCode::make().expect("rng");
         assert_eq!(
             CheckedRecoveryCode::again(stored, other.recovery_code()).err(),
-            not_the_new_code(RecoveryCodeCheck::NotThisAccount)
+            Some(not_the_new_code(RecoveryCodeCheck::NotThisAccount))
         );
     }
 
@@ -251,7 +253,7 @@ mod tests {
         let current = keys_account::recovery_code(&secret).to_string();
         assert_eq!(
             NewRecoveryCodeYes::by_new_code(account.clone(), current).err(),
-            not_the_new_code(RecoveryCodeCheck::NotThisAccount)
+            Some(not_the_new_code(RecoveryCodeCheck::NotThisAccount))
         );
         let new = NewRecoveryCode::make().expect("rng");
         assert!(NewRecoveryCodeYes::by_new_code(account, new.recovery_code()).is_ok());
