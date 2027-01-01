@@ -35,18 +35,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::{DownloadPolicy, write_ticket_document};
 use keys_ffi::{
-    AccountFfiError, DeviceVaultKey, FleetKey, FleetReadResult, FleetRecordInput, FleetRemovalPlan,
-    FleetRemovalRace, FollowedFleet, PairingAccountKeys, RekeyedVaultInput, SealedFleetBatch,
-    generate_keyfile, generate_pairing_account,
+    AccountFfiError, CheckedRecoveryCode, DeviceVaultKey, FleetKey, FleetReadResult,
+    FleetRecordInput, FleetRemovalPlan, FleetRemovalRace, FollowedFleet, NewRecoveryCode,
+    NewRecoveryCodeError, NewRecoveryCodeYes, PairingAccountKeys, RekeyedVaultInput,
+    SealedFleetBatch, generate_keyfile, generate_pairing_account,
 };
 
 use crate::account::{
-    ACCOUNT_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE, read, write_secret,
+    ACCOUNT_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE, describe_check, read,
+    write_secret,
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, signed_epoch_records, unhex};
 use crate::account_pair::{
     Device, FLEET_DOC_FILE, FLEET_IDENTITY_FILE, FLEET_KEPT_FILE, FLEET_KEY_FILE,
-    FLEET_SEQUENCE_FILE, Fleet, device_keys, encode_kept, wait_for, wait_for_within, write_whole,
+    FLEET_RECOVERY_FILE, FLEET_SEQUENCE_FILE, Fleet, device_keys, encode_kept, wait_for,
+    wait_for_within, write_whole,
 };
 use crate::pairing::{hex, kebab};
 
@@ -128,6 +131,10 @@ const OLD_TICKET_FILE: &str = "old-fleet.ticket";
 const LEAKED_KEY_FILE: &str = "leaked-fleet.key";
 const LEAKED_TICKET_FILE: &str = "leaked-fleet.ticket";
 const DONE_SUFFIX: &str = "-done";
+/// What a done file holds: that the device is on the new document, or that
+/// it stays on the old one until its user answers.
+const MOVED: &[u8] = b"moved";
+const STAYED: &[u8] = b"stayed";
 /// A racing remover's files: that it has planned, and its old-document
 /// ticket, `<who>-planned` and `old-fleet-<who>.ticket`.
 const PLANNED_SUFFIX: &str = "-planned";
@@ -337,6 +344,7 @@ fn read_epoch(dir: &Path) -> Result<u64> {
 /// Stores `fleet`, at fleet epoch `epoch`, in place of the device's fleet.
 fn store_fleet(dir: &Path, fleet: &Fleet, epoch: u64) -> Result<()> {
     write_whole(dir, FLEET_IDENTITY_FILE, hex(&fleet.identity).as_bytes())?;
+    write_whole(dir, FLEET_RECOVERY_FILE, hex(&fleet.recovery).as_bytes())?;
     write_whole(dir, FLEET_KEY_FILE, &fleet.key.stored_form())?;
     write_whole(dir, FLEET_DOC_FILE, fleet.doc.as_bytes())?;
     write_whole(dir, FLEET_KEPT_FILE, &encode_kept(&fleet.kept))?;
@@ -442,7 +450,21 @@ async fn read_until(
 /// Says this device is done, and stays up until `serving` is, so it can
 /// still fetch what this one wrote.
 async fn finish(device: &Device, rendezvous: &Path, serving: &str) -> Result<()> {
-    write_whole(rendezvous, &format!("{}{DONE_SUFFIX}", device.name), b"")?;
+    finish_as(device, rendezvous, serving, MOVED).await
+}
+
+/// As [`finish`], saying where this device is left: [`MOVED`] or [`STAYED`].
+async fn finish_as(
+    device: &Device,
+    rendezvous: &Path,
+    serving: &str,
+    outcome: &[u8],
+) -> Result<()> {
+    write_whole(
+        rendezvous,
+        &format!("{}{DONE_SUFFIX}", device.name),
+        outcome,
+    )?;
     wait_for_within(
         rendezvous,
         &format!("{serving}{DONE_SUFFIX}"),
@@ -947,6 +969,9 @@ pub struct LostOptions<'a> {
     /// The file holding the recovery code, as the user types it; without
     /// one, the old identity key signs the replacement.
     pub recovery_code: Option<&'a Path>,
+    /// Changes the recovery code too, leaving the new one in this file: the
+    /// paper the person writes it on, and types it back from.
+    pub new_recovery_code: Option<&'a Path>,
     /// Where it leaves a ticket for the old document.
     pub rendezvous: &'a Path,
     /// The devices whose runs it serves both documents until.
@@ -960,8 +985,9 @@ pub struct LostOptions<'a> {
 /// removed device may hold and every vault it holds, moves the account to a
 /// new fleet document read as the new identity's, and carries its own word
 /// over; then serves both documents until each awaited device is done, as
-/// `account-remove` does. A refused replacement is reported, and nothing is
-/// written.
+/// `account-remove` does. With a new recovery code, it changes that too, and
+/// a device whose user must answer first stays behind. A refused replacement
+/// is reported, and nothing is written.
 #[allow(clippy::too_many_lines)] // one scripted story, told in order
 pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()> {
     let names = Names::load(dir)?;
@@ -999,22 +1025,44 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     // A run stopped part way isn't resumed here (the plan's unit tests
     // drive that): the new account keys are stored once the old document's
     // entries are written.
-    let new_account = account.replaced()?;
+    let new_code = options
+        .new_recovery_code
+        .map(|paper| write_down(who, paper))
+        .transpose()?;
+    let new_account = match &new_code {
+        Some(new_code) => new_code.new_account(),
+        None => account.replaced()?,
+    };
     let new_key = FleetKey::generate()?;
     let new_doc = me.node.create_doc().await?;
-    let new_ticket = me.node.share_doc(new_doc.clone(), true).await?;
-    let plan = match old_read.succession.plan_lost_or_stolen(
-        me.sync_keys.clone(),
-        read(dir, ENROLMENT_FILE)?,
-        account,
-        recovery_code,
-        crate::backup::stored(dir)?,
-        new_account.clone(),
-        survivors,
-        new_key.clone(),
-        new_ticket.into_bytes(),
-        rekeyed,
-    ) {
+    let new_ticket = me.node.share_doc(new_doc.clone(), true).await?.into_bytes();
+    let my_enrolment = read(dir, ENROLMENT_FILE)?;
+    let planned = match new_code {
+        Some(new_code) => old_read.succession.plan_new_recovery_code(
+            me.sync_keys.clone(),
+            my_enrolment,
+            account,
+            recovery_code,
+            new_code,
+            survivors,
+            new_key.clone(),
+            new_ticket,
+            rekeyed,
+        ),
+        None => old_read.succession.plan_lost_or_stolen(
+            me.sync_keys.clone(),
+            my_enrolment,
+            account,
+            recovery_code,
+            crate::backup::stored(dir)?,
+            new_account.clone(),
+            survivors,
+            new_key.clone(),
+            new_ticket,
+            rekeyed,
+        ),
+    };
+    let plan = match planned {
         Ok(plan) => plan,
         Err(error) => return refused(&me, &error).await,
     };
@@ -1055,7 +1103,10 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     }
     let old_batch = plan.seal_old_doc(old.last_sequence, now_micros()?)?;
     write_batch(&me, &mut old, old_batch).await?;
-    crate::backup::carry(dir, who, &plan.replacement(), &new.recovery)?;
+    match plan.new_backup_key() {
+        Some(key) => crate::backup::renew(dir, who, &key)?,
+        None => crate::backup::carry(dir, who, &plan.replacement(), &new.recovery)?,
+    }
     write_whole(dir, ACCOUNT_FILE, &new_account.stored_form())?;
     rekeyed_held.store(dir, who)?;
     let mut removed: Vec<&str> = old_read
@@ -1091,6 +1142,20 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
         None,
     )
     .await
+}
+
+/// Makes a new recovery code, leaves it on `paper` and types it back from
+/// there, as the person changing the code does.
+fn write_down(who: &str, paper: &Path) -> Result<Arc<CheckedRecoveryCode>> {
+    let new = NewRecoveryCode::make()?;
+    let (Some(dir), Some(name)) = (paper.parent(), paper.file_name().and_then(|n| n.to_str()))
+    else {
+        bail!("--new-recovery-code must name a file");
+    };
+    write_secret(dir, name, new.recovery_code().as_bytes())?;
+    let checked = new.typed_back(crate::backup::read_code(paper)?)?;
+    println!("{who}: new recovery code typed back");
+    Ok(checked)
 }
 
 /// Takes up the replacement account keys sealed for this device in `view`,
@@ -1169,14 +1234,15 @@ async fn serve(
         write_whole(rendezvous, LEAKED_KEY_FILE, &key.stored_form())?;
         write_whole(rendezvous, LEAKED_TICKET_FILE, ticket.as_bytes())?;
     }
+    let mut awaited = Vec::new();
     for other in options.awaiting {
-        wait_for_within(rendezvous, &format!("{other}{DONE_SUFFIX}"), PEER_RUN_WAIT).await?;
+        let done =
+            wait_for_within(rendezvous, &format!("{other}{DONE_SUFFIX}"), PEER_RUN_WAIT).await?;
+        // One that stayed has no word in the new document to wait for.
+        if done != STAYED {
+            awaited.push(names.id(other)?);
+        }
     }
-    let awaited = options
-        .awaiting
-        .iter()
-        .map(|name| names.id(name))
-        .collect::<Result<Vec<_>>>()?;
     let view = read_until(me, new, names, "the others' writes", |view| {
         awaited.iter().all(
             |id| match view.devices.iter().find(|d| d.enrolment.device_id == *id) {
@@ -1262,19 +1328,38 @@ async fn rejoin_old(device: &Device, fleet: &Fleet, rendezvous: &Path) -> Result
     Ok(())
 }
 
+/// How `account-follow` runs.
+pub struct FollowOptions<'a> {
+    /// Where the device running the move left a ticket for the old document.
+    pub rendezvous: &'a Path,
+    /// The device running the move, by name.
+    pub serving: &'a str,
+    /// Without its vault key, as a locked device follows.
+    pub locked: bool,
+    /// Vaults, by name, that the new document no longer has.
+    pub written_off: &'a [String],
+    /// The file the new recovery code is on, as the user types it here: the
+    /// yes to a change of the code.
+    pub new_recovery_code: Option<&'a Path>,
+    /// Waits to be asked about a change of the recovery code rather than for
+    /// a move it can follow, and stays.
+    pub asks: bool,
+}
+
 /// `account-follow`: the device kept in `dir` reads the old fleet document
 /// (through the ticket in `rendezvous`) until it names a successor, follows
 /// it, carries its word over, opens what it was sealed of re-keyed vaults
-/// and stores the new fleet in place of the old. `locked`: without its vault
-/// key, as a locked device follows. `written_off`: vaults, by name, the
-/// removal writes off, which the new document no longer has.
-pub async fn follow(
-    dir: &Path,
-    rendezvous: &Path,
-    serving: &str,
-    locked: bool,
-    written_off: &[String],
-) -> Result<()> {
+/// and stores the new fleet in place of the old.
+#[allow(clippy::too_many_lines)] // one scripted story, told in order
+pub async fn follow(dir: &Path, options: &FollowOptions<'_>) -> Result<()> {
+    let FollowOptions {
+        rendezvous,
+        serving,
+        locked,
+        written_off,
+        new_recovery_code,
+        asks,
+    } = *options;
     let names = Names::load(dir)?;
     let me = names.open(dir).await?;
     let who = me.name;
@@ -1282,21 +1367,37 @@ pub async fn follow(
     let accepted = read_epoch(dir)?;
     let mut old = Fleet::open(dir)?;
     rejoin_old(&me, &old, rendezvous).await?;
+    // The device making the new code has written it down by now.
+    let yes = new_recovery_code
+        .map(|paper| say_yes(dir, who, paper))
+        .transpose()?
+        .flatten();
+    let follow = |view: &FleetReadResult| {
+        view.succession
+            .follow_move(accepted, me.sync_keys.clone(), yes.clone())
+    };
+    if asks {
+        let view = read_until(&me, &mut old, &names, "a new recovery code", |view| {
+            matches!(follow(view), Err(AccountFfiError::FleetSuccessorNeedsYes))
+        })
+        .await?;
+        print_view(who, &view, &names, me.device_id());
+        println!("{who}: asks about a new recovery code, and stays");
+        store_fleet(dir, &old, accepted)?;
+        return finish_as(&me, rendezvous, serving, STAYED).await;
+    }
     // The tombstone, the successor and this device's key and ticket are
-    // written together, and sync across one by one.
+    // written together, and sync across one by one. A change that waited for
+    // the user's yes removes nobody in the old document.
     let old_read = read_until(&me, &mut old, &names, "a successor it opens", |view| {
-        !view.removed.is_empty()
-            && view
-                .succession
-                .follow(accepted, me.sync_keys.clone())
-                .is_ok()
+        (yes.is_some() || !view.removed.is_empty()) && follow(view).is_ok()
     })
     .await?;
     print_view(who, &old_read, &names, me.device_id());
     if locked {
         println!("{who}: locked");
     }
-    let followed = old_read.succession.follow(accepted, me.sync_keys.clone())?;
+    let followed = follow(&old_read)?;
     let ticket = String::from_utf8(followed.ticket.clone())?;
     let doc = me.node.join_doc(ticket, nothing_downloaded()).await?;
     if unhex(&doc)? != followed.doc_id {
@@ -1304,8 +1405,13 @@ pub async fn follow(
     }
     println!("{who}: followed epoch={}", followed.epoch);
     let new_encryption = keep_new_encryption(dir, &followed)?;
-    if let Some(replacement) = &followed.replacement {
-        crate::backup::carry(dir, who, replacement, &old.recovery)?;
+    let new_recovery = followed.new_recovery.clone();
+    match (&new_recovery, &followed.replacement) {
+        (Some(_), _) => println!("{who}: follows a new recovery code"),
+        (None, Some(replacement)) => {
+            crate::backup::carry(dir, who, replacement, &old.recovery)?;
+        }
+        (None, None) => {}
     }
     let identity = match &followed.new_identity {
         Some(identity) => {
@@ -1316,7 +1422,7 @@ pub async fn follow(
     };
     let mut new = Fleet {
         identity,
-        recovery: old.recovery.clone(),
+        recovery: new_recovery.clone().unwrap_or_else(|| old.recovery.clone()),
         key: followed.key.clone(),
         doc,
         kept: Vec::new(),
@@ -1332,6 +1438,7 @@ pub async fn follow(
                 .vaults
                 .iter()
                 .all(|v| !v.members.is_empty() || !v.carried.is_empty())
+            && (new_recovery.is_none() || view.succession.new_backup_key().is_some())
             && (locked
                 || new_encryption.as_ref().is_none_or(|encryption| {
                     view.succession
@@ -1353,6 +1460,9 @@ pub async fn follow(
         now_micros()?,
     )?;
     write_batch(&me, &mut new, carried).await?;
+    if let Some(key) = new_read.succession.new_backup_key() {
+        crate::backup::renew(dir, who, &key)?;
+    }
     if new_encryption.is_some() && (locked || !take_up(dir, &me, &new_read, &new, &my_key)?) {
         println!("{who}: account keys not taken up");
     }
@@ -1361,6 +1471,19 @@ pub async fn follow(
     store_fleet(dir, &new, followed.epoch)?;
     print_view(who, &view, &names, me.device_id());
     finish(&me, rendezvous, serving).await
+}
+
+/// The user's yes on `who`'s device by the code on `paper`: `None`, said so,
+/// if it isn't a new one.
+fn say_yes(dir: &Path, who: &str, paper: &Path) -> Result<Option<Arc<NewRecoveryCodeYes>>> {
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    match NewRecoveryCodeYes::by_new_code(account, crate::backup::read_code(paper)?) {
+        Ok(yes) => Ok(Some(yes)),
+        Err(NewRecoveryCodeError::NotTheNewCode { check }) => {
+            println!("{who}: not a new recovery code: {}", describe_check(check));
+            Ok(None)
+        }
+    }
 }
 
 /// Keeps the new account encryption key a followed replacement signed until

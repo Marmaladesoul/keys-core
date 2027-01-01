@@ -44,79 +44,17 @@
 
 set -euo pipefail
 source "$(dirname "$0")/account-common.inc"
-
-KEYFILE="$WORK/shared.key"
-head -c 100 /dev/urandom >"$KEYFILE"
-
-# A local vault every device backs up beside the fixture's synced ones; its
-# bytes are opaque to the backup.
-NOTES="$WORK/notes"
-printf 'a kdbx' >"$NOTES.kdbx"
-head -c 32 /dev/urandom >"$NOTES.keyfile"
-printf 'notes password' >"$NOTES.password"
-
-# backed_up <label> <who> <generation> <vouched> [backup-write flags...]:
-# <who>'s device writes a backup in a fresh process, with `notes` and its
-# `shared` (the keyfile it holds), and the code opens it at <generation>.
-backed_up() {
-    local label="$1" who="$2" generation="$3" vouched="$4" file
-    shift 4
-    file="$WORK/$label-$who.keysbackup"
-    run backup-write "$ROOM/$who" "$file" --device-name "$who" "$@" \
-        --vault "notes=$NOTES.kdbx:$NOTES.keyfile:$NOTES.password" \
-        --synced "shared=$NOTES.kdbx:$ROOM/$who/vault-shared.keyfile:$NOTES.password"
-    expect "backup: written"
-    run backup-restore "$file" "$ROOM/recovery-code" "$WORK/$label-restored-$who"
-    expect "backup: opened"
-    expect "backup generation $generation"
-    expect "backup vouched-by-code $vouched"
-    cmp -s "$WORK/$label-restored-$who/shared.keyfile" "$ROOM/$who/vault-shared.keyfile" \
-        || { echo "FAIL: $who's backup holds another keyfile for shared than it does"; exit 1; }
-}
+source "$(dirname "$0")/account-replace.inc"
 
 # lost <label> code|nocode <follower[:flags]>...: Alice runs Lost or Stolen
-# with the recovery code or without it, keeping the followers, while each
-# follows and Carol watches, a process each, in the room $ROOM. Alice has no
-# copy of `bobs`, so it is left out of the new document. Output in
-# $WORK/<label>-<who>.out.
+# with the recovery code or without it, keeping the followers, while Carol
+# watches.
 lost() {
-    local label="$1" code=()
-    [ "$2" = code ] && code=(--recovery-code "$ROOM/recovery-code")
+    local label="$1" flags=""
+    [ "$2" = code ] && flags="--recovery-code $ROOM/recovery-code"
     shift 2
-    local rendezvous="$WORK/$label-rendezvous" pids=() names=() awaits=() keeps=() spec who flags
-    mkdir -m 700 "$rendezvous"
-    for spec in "$@"; do
-        who="${spec%%:*}"
-        flags=""
-        [ "$spec" = "$who" ] || flags="${spec#*:}"
-        # shellcheck disable=SC2086
-        "$KEYHOLE" account-follow "$ROOM/$who" --rendezvous "$rendezvous" --serving alice \
-            --written-off bobs $flags >"$WORK/$label-$who.out" 2>&1 &
-        pids+=($!)
-        names+=("$who")
-        awaits+=(--await "$who")
-        keeps+=(--keep "$who")
-    done
-    "$KEYHOLE" account-removed-watch "$ROOM/carol" --rendezvous "$rendezvous" \
-        --serving alice >"$WORK/$label-carol.out" 2>&1 &
-    pids+=($!)
-    names+=(carol)
-    local failed=""
-    "$KEYHOLE" account-lost-or-stolen "$ROOM/alice" ${code[@]+"${code[@]}"} \
-        "${keeps[@]}" --rendezvous "$rendezvous" "${awaits[@]}" --await carol \
-        >"$WORK/$label-alice.out" 2>&1 || failed="alice"
-    local i
-    for i in "${!pids[@]}"; do
-        wait "${pids[$i]}" || failed="$failed ${names[$i]}"
-    done
-    if [ -n "$failed" ]; then
-        echo "FAIL: $label exited non-zero: $failed"
-        for who in alice "${names[@]}"; do echo "--- $who"; cat "$WORK/$label-$who.out"; done
-        exit 1
-    fi
+    replace_keys "$label" alice carol "$flags" "$@"
 }
-
-out() { OUT="$(cat "$WORK/$1-$2.out")"; }
 
 # moved_on <prefix> [<device>]: the last output is <device>'s read of the
 # new document (its lines starting <prefix>, by default the device's name),
@@ -130,10 +68,6 @@ moved_on() {
     expect_line_re "^$who: vault mine epoch=2 members="
     refute_re "^$who: device carol"
     refute_re "^$who: refused .*reason=not-signed-by-account"
-}
-
-expect_line_re() {
-    grep -qE -- "$1" <<<"$OUT" || { echo "FAIL: no line matching '$1' in:"; echo "$OUT"; exit 1; }
 }
 
 # carol_removed <label> <authority>: Carol reads that she was removed and

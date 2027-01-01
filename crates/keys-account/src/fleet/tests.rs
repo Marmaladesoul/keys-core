@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use keys_pairing::address::{MAX_DISPLAY_NAME_CHARS, MAX_RELAY_URL_BYTES};
+use keys_pairing::backup::BackupKeyBinding;
 use keys_pairing::hybrid::{KeyId, KeyRole};
 use keys_pairing::invite::INVITE_ID_BYTES;
 use keys_pairing::keys::SIGNATURE_BYTES;
@@ -1234,6 +1235,15 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
             u64::MAX,
             &[b'p'; MAX_VAULT_PASSWORD_BYTES],
         ),
+        FleetKind::BackupKey => FleetRecord::BackupKey(Box::new(
+            BackupKeyBinding::sign(
+                recovery,
+                &fleet.identity(),
+                &fleet.account.recovery_public_key(),
+                u32::MAX,
+            )
+            .expect("signs"),
+        )),
     }
 }
 

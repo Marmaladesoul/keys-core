@@ -69,6 +69,10 @@ pub(crate) const FLEET_DOC_FILE: &str = "fleet.doc";
 /// The account identity key the fleet document is read as, which Lost or
 /// Stolen replaces: kept apart from the account keys, readable while locked.
 pub(crate) const FLEET_IDENTITY_FILE: &str = "fleet.identity";
+/// The recovery key it is read under, which a device that followed the
+/// account to a new recovery code locked has before the account keys under
+/// it.
+pub(crate) const FLEET_RECOVERY_FILE: &str = "fleet.recovery";
 pub(crate) const FLEET_KEPT_FILE: &str = "fleet.kept";
 pub(crate) const FLEET_SEQUENCE_FILE: &str = "fleet.sequence";
 pub(crate) const BLOB_DIR: &str = "node-blobs";
@@ -266,14 +270,13 @@ pub(crate) struct Fleet {
 impl Fleet {
     /// The fleet a device directory holds, read back by a fresh process.
     pub(crate) fn open(dir: &Path) -> Result<Self> {
-        let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
         let last_sequence = String::from_utf8(read(dir, FLEET_SEQUENCE_FILE)?)?
             .trim()
             .parse()
             .context("the stored sequence")?;
         Ok(Self {
             identity: unhex(std::str::from_utf8(&read(dir, FLEET_IDENTITY_FILE)?)?)?,
-            recovery: account.public_keys().recovery,
+            recovery: unhex(std::str::from_utf8(&read(dir, FLEET_RECOVERY_FILE)?)?)?,
             key: FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?,
             doc: String::from_utf8(read(dir, FLEET_DOC_FILE)?)?,
             kept: decode_kept(&read(dir, FLEET_KEPT_FILE)?)?,
@@ -289,10 +292,11 @@ impl Fleet {
         Ok(())
     }
 
-    /// Stores the fleet key, the document's id and the identity it is read
-    /// as, once.
+    /// Stores the fleet key, the document's id and the identity and recovery
+    /// keys it is read under, once.
     pub(crate) fn store_new(&self, dir: &Path) -> Result<()> {
         write_secret(dir, FLEET_IDENTITY_FILE, hex(&self.identity).as_bytes())?;
+        write_secret(dir, FLEET_RECOVERY_FILE, hex(&self.recovery).as_bytes())?;
         write_secret(dir, FLEET_KEY_FILE, &self.key.stored_form())?;
         write_secret(dir, FLEET_DOC_FILE, self.doc.as_bytes())
     }

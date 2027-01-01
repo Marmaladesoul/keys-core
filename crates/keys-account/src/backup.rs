@@ -177,7 +177,7 @@ const HPKE_INFO_LABEL: &[u8] = b"keys backup";
 /// and signatures; none is read.
 const RECORD_VERSION: u8 = 6;
 /// The generation of an account's first backup key.
-const FIRST_GENERATION: u32 = 0;
+pub(crate) const FIRST_GENERATION: u32 = 0;
 /// The version of the fields a writer signs.
 const SIGNED_FIELDS_VERSION: u8 = 1;
 /// When a payload was written: Unix seconds, a `u64`.
@@ -248,6 +248,18 @@ pub struct BackupKeyRecord {
     chain: Vec<AccountReplacement>,
 }
 
+/// The record that starts at a binding: the one the account's fleet document
+/// carries to the devices that follow it to a new recovery code
+/// ([`FleetRecord::BackupKey`](crate::fleet::FleetRecord::BackupKey)).
+impl From<BackupKeyBinding> for BackupKeyRecord {
+    fn from(binding: BackupKeyBinding) -> Self {
+        Self {
+            binding,
+            chain: Vec::new(),
+        }
+    }
+}
+
 impl BackupKeyRecord {
     /// The record for `account`, from its recovery code. The code is checked
     /// against the account's recovery public key before anything is signed.
@@ -287,10 +299,7 @@ impl BackupKeyRecord {
             BindingError::Malformed => BackupKeyError::Malformed,
             BindingError::Random => BackupKeyError::Random,
         })?;
-        Ok(Self {
-            binding,
-            chain: Vec::new(),
-        })
+        Ok(binding.into())
     }
 
     /// This record carried past `replacement` of the account's keys, which
