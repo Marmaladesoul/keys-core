@@ -135,7 +135,9 @@ use keys_pairing::{AccountPublicKeys, DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
 use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
-use super::replacement::{AccountReplacement, RecoveryChangeYes, SealedAccountKeys};
+use super::replacement::{
+    AccountReplacement, RecoveryChangeYes, ReplacementRank, SealedAccountKeys,
+};
 use super::secrets::{EpochBinding, EpochChecks, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::enrolment::DeviceEnrolment;
@@ -1214,6 +1216,26 @@ impl FleetView {
         self.account_records.iter().find_map(|record| match record {
             FleetRecord::BackupKey(binding) => Some(&**binding),
             _ => None,
+        })
+    }
+
+    /// Whether a replacement of rank `rank`, to the document `doc_id` under
+    /// `key`, comes too late: another that ranks as high or higher has moved
+    /// the account on already. One the old identity key signed is outranked
+    /// by the recovery key's, and a change of the recovery key waiting for a
+    /// yes by either's ordinary one. Changes that wait have moved nobody on,
+    /// and the yes tells them apart, so one doesn't stop another.
+    #[must_use]
+    pub fn moved_on_past(
+        &self,
+        rank: ReplacementRank,
+        key: &FleetKey,
+        doc_id: &[u8; DOC_ID_BYTES],
+    ) -> bool {
+        self.replacing.as_deref().is_some_and(|other| {
+            !other.successor().names(key, doc_id)
+                && (other.rank() > rank
+                    || (other.rank() == rank && rank != ReplacementRank::NeedsYes))
         })
     }
 

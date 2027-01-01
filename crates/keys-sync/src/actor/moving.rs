@@ -338,10 +338,10 @@ impl<B: TransportBinder> Actor<B> {
 
     /// Finishes a move whose new document was `written` (asked again after
     /// it was): the old document's part, against `read`, a read past the
-    /// move's gate. One naming another successor means the account moved on
-    /// without this removal, which the next read's follow lets go of. One
-    /// naming none leaves a removal only as good as what it was planned
-    /// from ([`PlannedFrom`]).
+    /// move's gate. If the account moved on without this move
+    /// ([`succession::overtaken`]), it is refused, and following that one
+    /// lets go of it. A read naming no successor leaves a removal only as
+    /// good as what it was planned from ([`PlannedFrom`]).
     fn finish_move(
         &mut self,
         token: u64,
@@ -362,12 +362,7 @@ impl<B: TransportBinder> Actor<B> {
             }
         };
         let moved = &written.moved.moved;
-        if read
-            .view
-            .successor
-            .as_ref()
-            .is_some_and(|successor| !successor.names(&moved.fleet_key, &moved.doc.0))
-        {
+        if succession::overtaken(moved, &read) {
             account.moving = Moving::Unfinished(written);
             let _ = reply.send(Err(keys_account::fleet::RemovalRefused::MovedOn.into()));
             return self.follow_if_moved();
@@ -407,9 +402,7 @@ impl<B: TransportBinder> Actor<B> {
         };
         match std::mem::take(&mut account.moving) {
             Moving::Idle => {}
-            // Finished only against a read past the move's gate: one naming another
-            // successor means the account moved on without this removal,
-            // which the next read's follow lets go of.
+            // Finished only against a read past the move's gate.
             Moving::Unfinished(written) if written.asked == request.key() => {
                 return self.finish_move(token, written, read, reply);
             }

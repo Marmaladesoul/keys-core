@@ -1307,6 +1307,40 @@ async fn lost_or_stolen_cut_short_finishes_on_the_same_new_document_when_asked_a
     .await;
 }
 
+/// A replacement the account keys signed, leaving out the device whose own
+/// was cut short, doesn't stop that one: the recovery code outranks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_cut_short_finishes_over_one_it_outranks() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, b) = (&fleet.peers[0], &fleet.peers[1]);
+    let new_account = replaced(&fleet);
+    lock(&a.faults().fail_set_entry_in).insert(fleet.doc);
+    assert!(matches!(
+        fleet.lost_or_stolen(0, &[1], &new_account, true).await,
+        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+    ));
+    replaced_once_read(&fleet, 2, &[], &replaced(&fleet), false).await;
+    until("a to read the other", || {
+        a.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.replacing.is_some())
+    })
+    .await;
+
+    lock(&a.faults().fail_set_entry_in).clear();
+    let moved = replaced_once_read(&fleet, 0, &[1], &new_account, true).await;
+    assert_eq!(
+        moved.new_identity(),
+        Some(new_account.public_keys().identity)
+    );
+    until("b to follow", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &moved))
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_code_the_old_one_signed_is_followed_and_named_with_its_recovery_key() {
     let net = FakeNet::default();

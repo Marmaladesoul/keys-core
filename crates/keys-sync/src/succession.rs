@@ -407,6 +407,18 @@ pub(crate) fn outranked(waiting: &FleetMove, read: &FleetRead) -> bool {
             .is_some_and(|successor| !successor.names(&waiting.fleet_key, &waiting.doc.0))
 }
 
+/// Whether the account moved on, by `read`, without `unfinished`, a move of
+/// this device's cut short: for a removal, to any other successor; for a
+/// replacement of the account's keys, by another as high
+/// ([`FleetView::moved_on_past`]), as when it was planned.
+pub(crate) fn overtaken(unfinished: &FleetMove, read: &FleetRead) -> bool {
+    let (key, doc) = (&unfinished.fleet_key, &unfinished.doc.0);
+    match &unfinished.replacement {
+        Some(replacement) => read.view.moved_on_past(replacement.rank(), key, doc),
+        None => (read.view.successor.as_ref()).is_some_and(|successor| !successor.names(key, doc)),
+    }
+}
+
 /// What a cut-short move was planned with, so only asking again for the
 /// very same move finishes it: the same devices removed under the same
 /// authority, and the same vaults re-keyed (with the same members), kept
