@@ -170,7 +170,10 @@ impl fmt::Debug for SwitchedOnVault {
     }
 }
 
-/// Why a vault switched off for this device isn't let go.
+/// Why a vault switched off for this device
+/// ([`crate::SyncService::release_switched_off`]), or let go only if it's
+/// held elsewhere ([`crate::SyncService::release_if_held_elsewhere`]), isn't
+/// let go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SwitchOffRefused {
     /// The latest switch intent for this device doesn't say off.

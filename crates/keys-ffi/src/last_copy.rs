@@ -29,10 +29,11 @@ use crate::fleet::vault_id;
 
 /// The content hash a copy of a vault is named by, from the vault file's
 /// bytes as they are now: this device's present head, as
-/// [`FleetCopies::last_copy`] and `SyncService::release_switched_off` take
-/// it. Hash the file once the engine has saved, so it is the copy this
-/// device would publish now; a copy published and unchanged since hashes to
-/// the head its status names (`own_copy`).
+/// [`FleetCopies::last_copy`], `SyncService::release_switched_off` and
+/// `SyncService::release_if_held_elsewhere` take it. Hash the file once the
+/// engine has saved, so it is the copy this device would publish now; a copy
+/// published and unchanged since hashes to the head its status names
+/// (`own_copy`).
 #[uniffi::export]
 #[must_use]
 pub fn copy_head(copy: Vec<u8>) -> Vec<u8> {

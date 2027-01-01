@@ -10,8 +10,11 @@ use common::index::{
 use common::rekey::{MoveProof, NEW_KEYFILE_KEY, rekey_by};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use common::{FakeNet, Pair, SETTLE, config, enrol, pair, tunables, until, vault, wanted};
+use common::{
+    FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, pair, tunables, until, vault, wanted,
+};
 use keys_account::fleet::{
     FleetRecord, Holding, MemberState, SwitchIntent, SwitchIntentRefused, SwitchRefused,
     VaultId as FleetVaultId,
@@ -885,4 +888,105 @@ async fn a_first_copy_starts_from_an_own_devices_before_another_accounts() {
     .await
     .expect("a first copy");
     assert_eq!(first.copy, b"theirs");
+}
+
+/// A vault let go here only if it's held elsewhere: a current device that
+/// never had it can't answer for the one that says it holds the copy, by
+/// the read before the release or by the one after; and nothing is written
+/// while no device says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_if_held_elsewhere_is_heard_only_by_a_device_that_holds_the_copy() {
+    const PRESENT: [u8; 32] = [0x51; 32];
+    const NEWER: [u8; 32] = [0x52; 32];
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Hears {
+        OnlyC,
+        B,
+        /// But its word that it let its own copy go is in the read after.
+        BHavingLetItGo,
+    }
+    for hears in [Hears::OnlyC, Hears::B, Hears::BHavingLetItGo] {
+        let net = FakeNet::default();
+        let mut tuned = tunables();
+        if hears == Hears::OnlyC {
+            tuned.release_seen_deadline = Duration::from_millis(600);
+        }
+        let p = pair(&net, tuned.clone()).await;
+        let v = vault("v");
+        let doc = syncing_on_a(&p, &v).await;
+        let fleet_vault = index_alone(&p, &v, doc).await;
+        let b_id = p.db.fleet_id();
+        assert_eq!(
+            once_read(|| p.a.service.switch_on(switch_on_for(&p, &v, b_id))).await,
+            Ok(SwitchedOn::Sealed)
+        );
+        // c is current and up, so a could ask it.
+        let dc = p.account.device();
+        enrol(&p.a, &dc).await;
+        devices_seen(&p.a, 3).await;
+        let c = Peer::start_tuned(&net, &dc, tuned);
+        c.service.set_desired(Vec::new()).await.expect("desired");
+        let ticket = p.a.service.share_fleet().await.expect("ticket");
+        assert_eq!(c.service.join_fleet(ticket).await, Ok(p.fleet));
+        c.service
+            .set_account(Some(config(&p.account, &p.key, p.fleet)))
+            .await
+            .expect("account");
+        devices_seen(&c, 3).await;
+        let epoch = indexed(&p.a, fleet_vault).expect("indexed").epoch;
+        let b_holds = |released: bool| {
+            FleetRecord::Holding(Holding {
+                vault_id: fleet_vault,
+                epoch,
+                doc_id: doc.0,
+                has_secrets: !released,
+                own_head: (!released).then_some(PRESENT),
+                peer_heads: Vec::new(),
+                released,
+            })
+        };
+        p.b.service.write_fleet(b_holds(false)).await.expect("held");
+        until("a to read b holding it", || {
+            indexed(&p.a, fleet_vault)
+                .is_some_and(|vault| vault.member_state(&b_id) == Some(MemberState::Ready))
+        })
+        .await;
+
+        // b holds an older copy than this one: refused, with nothing written.
+        net.stall_fetches_by(p.da.author);
+        let before = net.hashes_by(p.fleet, p.da.author);
+        assert_eq!(
+            once_read(|| p.a.service.release_if_held_elsewhere(v.clone(), NEWER)).await,
+            Err(SwitchOffRefused::NotUpToDateElsewhere.into())
+        );
+        assert_eq!(net.hashes_by(p.fleet, p.da.author), before);
+
+        let asking = once_read(|| p.a.service.release_if_held_elsewhere(v.clone(), PRESENT));
+        let rest = async {
+            until("the switch-off and the release to be written", || {
+                let written = net.hashes_by(p.fleet, p.da.author);
+                written.iter().filter(|h| !before.contains(h)).count() >= 2
+            })
+            .await;
+            p.a.faults().hang_list_all.store(true, Ordering::SeqCst);
+            let hearing = if hears == Hears::OnlyC { &dc } else { &p.db };
+            for hash in net.hashes_by(p.fleet, p.da.author) {
+                net.mark_held(NodeId(hearing.enrolment.endpoint_id()), hash);
+            }
+            if hears == Hears::BHavingLetItGo {
+                p.b.service.write_fleet(b_holds(true)).await.expect("gone");
+            }
+            tokio::time::sleep(SETTLE).await;
+            p.a.faults().hang_list_all.store(false, Ordering::SeqCst);
+        };
+        let (let_go, ()) = tokio::join!(asking, rest);
+        let node = p.a.node().expect("node");
+        if hears == Hears::B {
+            assert_eq!(let_go, Ok(Removal::Done));
+            assert!(!net.is_open(node, doc));
+        } else {
+            assert_eq!(let_go, Err(VerbError::ReleaseUnseen), "{hears:?}");
+            assert!(net.is_open(node, doc), "{hears:?}");
+        }
+    }
 }

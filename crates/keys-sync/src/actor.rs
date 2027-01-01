@@ -886,6 +886,9 @@ enum Request {
 pub(crate) enum ReleaseAsked {
     /// The user, here: the release says this device is switched off.
     Here,
+    /// The user, here, as [`Self::Here`], but only while another device
+    /// holds this device's present copy, judged against its content hash.
+    HereIfHeldElsewhere { present_head: HeadHash },
     /// A switch intent another device wrote, carried out once the stricter
     /// guard allows, judged against the content hash of this device's
     /// present copy.
@@ -1161,18 +1164,26 @@ impl ReleasePhase {
     }
 }
 
-/// The devices that say, by `read`, that they hold `present_head`, `me`'s
-/// present copy of the vault at `epoch`, which another device switched off
-/// for `me`: never empty.
+/// The devices that may hear `me`'s release of the vault at `epoch`, where
+/// what `asked` for it takes one that vouches for `me`'s present copy: those
+/// that say, by `read`, that they hold it, never empty. `None` where any
+/// current device may.
 fn vouching_for(
+    asked: ReleaseAsked,
     epoch: &FleetVault,
     read: &FleetRead,
     me: &FleetDeviceId,
-    present_head: &HeadHash,
-) -> Result<BTreeSet<FleetDeviceId>, SwitchOffRefused> {
-    let copies = epoch
-        .switched_off_copies(&read.view.devices, me, present_head)
-        .ok_or(SwitchOffRefused::NotSwitchedOff)?;
+) -> Result<Option<BTreeSet<FleetDeviceId>>, SwitchOffRefused> {
+    let devices = &read.view.devices;
+    let copies = match asked {
+        ReleaseAsked::Here => return Ok(None),
+        ReleaseAsked::HereIfHeldElsewhere { present_head } => {
+            epoch.last_copy(devices, me, &present_head)
+        }
+        ReleaseAsked::SwitchedOff { present_head } => epoch
+            .switched_off_copies(devices, me, &present_head)
+            .ok_or(SwitchOffRefused::NotSwitchedOff)?,
+    };
     let LastCopy::Elsewhere(copies) = copies else {
         return Err(SwitchOffRefused::NotUpToDateElsewhere);
     };
@@ -1184,7 +1195,7 @@ fn vouching_for(
     if vouching.is_empty() {
         return Err(SwitchOffRefused::NotUpToDateElsewhere);
     }
-    Ok(vouching)
+    Ok(Some(vouching))
 }
 
 /// A record of this device's sealed for the fleet document, to be written
@@ -4177,7 +4188,8 @@ impl<B: TransportBinder> Actor<B> {
     /// this device's own latest fleet write. Asked here, this device's
     /// switch-off of itself is sealed before it; asked by another device's
     /// switch-off, the stricter guard must allow it first
-    /// ([`FleetVault::switched_off_copies`]).
+    /// ([`FleetVault::switched_off_copies`]); asked here only if the copy is
+    /// held elsewhere, so must [`FleetVault::last_copy`].
     fn seal_release(
         &mut self,
         vault: &VaultId,
@@ -4217,13 +4229,12 @@ impl<B: TransportBinder> Actor<B> {
         }) {
             return Err(VerbError::TooManyRemovals);
         }
-        // Asked by another device, only a device that vouches for this
-        // device's copy may hear the release: a device switched off itself
-        // can't stand in for it.
-        let peers = match asked {
-            ReleaseAsked::Here => peers,
-            ReleaseAsked::SwitchedOff { present_head } => {
-                let vouching = vouching_for(epoch, &read, &device.device_id(), &present_head)?;
+        // Where the copy has to be held elsewhere, only a device that
+        // vouches for it may hear the release: one that never had the vault,
+        // or is switched off itself, can't stand in for it.
+        let peers = match vouching_for(asked, epoch, &read, &device.device_id())? {
+            None => peers,
+            Some(vouching) => {
                 let peers = self.endpoints_of(&vouching)?;
                 if peers.is_empty() {
                     return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
@@ -4232,7 +4243,11 @@ impl<B: TransportBinder> Actor<B> {
             }
         };
         let fleet_vault = epoch.vault_id;
-        let switch_off = (asked == ReleaseAsked::Here).then(|| {
+        let asked_here = match asked {
+            ReleaseAsked::Here | ReleaseAsked::HereIfHeldElsewhere { .. } => true,
+            ReleaseAsked::SwitchedOff { .. } => false,
+        };
+        let switch_off = asked_here.then(|| {
             AccountRecord::SwitchIntent(SwitchIntent {
                 vault_id: fleet_vault,
                 device_id: device.device_id(),
@@ -4392,26 +4407,29 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Whether a device that said it holds the release still counts by the
-    /// latest read. For a device's own, one that is still current. For one
-    /// at another device's word, the vault still switched off here by
-    /// another device, and one that still vouches for this device's copy: it
-    /// may have let its own go since.
+    /// latest read: one that is still current, and, where the copy has to be
+    /// held elsewhere, still vouches for it, as it may have let its own go
+    /// since. At another device's word, the vault must still be switched off
+    /// here by another device too.
     fn still_heard(&self, pending: &PendingRelease) -> bool {
         let (Some((_, device)), Some(read)) = (self.enrolled(), self.complete_read()) else {
             return false;
         };
-        let count: BTreeSet<NodeId> = match &pending.asked {
-            ReleaseAsked::Here => self.other_endpoints(&device),
-            ReleaseAsked::SwitchedOff { present_head } => read
-                .view
+        let count: BTreeSet<NodeId> = if pending.asked == ReleaseAsked::Here {
+            self.other_endpoints(&device)
+        } else {
+            read.view
                 .vaults
                 .iter()
                 .find(|v| v.vault_id == pending.fleet_vault && v.doc_id == pending.doc.0)
-                .and_then(|epoch| vouching_for(epoch, read, &device.device_id(), present_head).ok())
+                .and_then(|epoch| {
+                    vouching_for(pending.asked, epoch, read, &device.device_id()).ok()
+                })
+                .flatten()
                 .and_then(|vouching| self.endpoints_of(&vouching).ok())
                 .into_iter()
                 .flatten()
-                .collect(),
+                .collect()
         };
         !pending.holders.is_disjoint(&count)
     }

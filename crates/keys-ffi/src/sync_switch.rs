@@ -178,8 +178,10 @@ impl From<SwitchIntentRefused> for SyncVerbError {
     }
 }
 
-/// Why a vault switched off for this device isn't let go yet
-/// ([`SyncService::release_switched_off`]); nothing was written.
+/// Why a vault switched off for this device
+/// ([`SyncService::release_switched_off`]), or let go only if it's held
+/// elsewhere ([`SyncService::release_if_held_elsewhere`]), isn't let go yet;
+/// nothing was written.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SyncSwitchOffRefused {
     /// The latest switch intent for this device doesn't say off.
@@ -400,6 +402,41 @@ impl SyncService {
         Ok(self
             .inner
             .release_switched_off(self::vault_id(vault_id)?, present_head)
+            .await?
+            .into())
+    }
+
+    /// Lets the vault go from this device as
+    /// [`SyncService::release_and_remove`] does, but only while another
+    /// device holds `present_head` (the content hash of this device's
+    /// present copy, as for `last_copy`), both when it is asked and by the
+    /// read begun after such a device heard the release. Use it where the
+    /// user was told only that the vault stays on their other devices; on a
+    /// refusal, warn them in full and ask again before removing it another
+    /// way. That device may have let its copy go with its word of that still
+    /// on its way, so keep the vault's copy as after `release_and_remove`,
+    /// and don't change the vault while this waits.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::SwitchOffRefused`] with `NotUpToDateElsewhere`
+    /// (nothing was written); [`SyncVerbError::InvalidId`] if
+    /// `present_head` isn't 32 bytes; else as for
+    /// [`SyncService::release_and_remove`], [`SyncVerbError::ReleaseUnseen`]
+    /// also if no device that answered holds the copy any more: the usual
+    /// answer where the only device that has the copy is off. This device
+    /// then reads as having let the vault go while it syncs on, so take its
+    /// part again ([`SyncService::take_part`]).
+    pub async fn release_if_held_elsewhere(
+        &self,
+        vault_id: String,
+        present_head: Vec<u8>,
+    ) -> Result<SyncRemoval, SyncVerbError> {
+        let present_head = key32(&present_head).map_err(|_| SyncVerbError::InvalidId {
+            kind: SyncIdKind::ContentHash,
+        })?;
+        Ok(self
+            .inner
+            .release_if_held_elsewhere(self::vault_id(vault_id)?, present_head)
             .await?
             .into())
     }
