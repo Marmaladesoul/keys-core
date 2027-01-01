@@ -1315,6 +1315,12 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`Self::take_part`]. Asked again once the vault syncs, it is refused
     /// [`TakeUpRefused::AlreadySynced`]: there is nothing left to take up.
     ///
+    /// This works from the latest read, which can be newer than the status a
+    /// client last saw. A client that takes a vault up unasked, going by who
+    /// sealed it, checks that again once this returns, from a fresh status
+    /// and for the document returned, before [`Self::take_part`]
+    /// (KNOWN-SECURITY-LIMITATIONS.md §5).
+    ///
     /// # Errors
     /// [`VerbError::TakeUp`] (as for [`Self::switched_on_factors`], and
     /// [`TakeUpRefused::KeyfileNotTaken`] while the key provider gives
