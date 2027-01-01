@@ -124,8 +124,10 @@ impl SyncService {
     ///
     /// It returns only once the core has written the naming down. Naming
     /// the move in [`SyncAccountStatus::moved`] takes it up: store the move
-    /// only once that returns `Ok`. A move's document named before `moved`
-    /// reports it is named as a new account, accepting no epoch. A move
+    /// only once that returns `Ok`. A move's document named while `moved`
+    /// doesn't report it is named as a new account, accepting no epoch; if
+    /// the move has a [`crate::SyncFleetMove::new_recovery`], this device
+    /// also forgets its friendships, as for any other account. A move
     /// counts as named from this call, even if one that outranks it arrived
     /// just before: the device is then on the move named. So read the
     /// status, store what comes before naming, and name the move, with

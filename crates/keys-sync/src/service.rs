@@ -353,23 +353,25 @@ impl<B: TransportBinder> SyncService<B> {
     /// with the account named.
     ///
     /// Naming the move in [`crate::AccountStatus::moved`] (its document, key
-    /// and identity, and its recovery key if it changes that) takes it up: this device accepts its epoch. Store the
-    /// move only once that returns `Ok`. A move's document named before
-    /// `moved` reports it (while it is still being followed, say) is named
-    /// as a new account, accepting no epoch.
+    /// and identity, and its recovery key if it changes that) takes it up:
+    /// this device accepts its epoch. Store the move only once that returns
+    /// `Ok`. A move's document named while `moved` doesn't report it (it is
+    /// still being followed, say) is named as a new account, accepting no
+    /// epoch; if the move changes the recovery key, this device also
+    /// forgets its friendships, as for any other account.
     ///
     /// To leave one account for another, forget the first
     /// ([`Self::forget_account`]) before naming the next: what this device
     /// remembers of its friendships is kept until then, whichever document
-    /// is named.
+    /// is named under the same recovery key.
     ///
     /// # Errors
     /// [`VerbError::DocInUse`] if the document is a vault's;
     /// [`VerbError::MoveInFlight`] if it is that of a move to a new recovery
     /// code waiting here, named without that code's recovery key or as
-    /// anything else but that move; [`VerbError::StateUnwritable`] if the naming couldn't be written down
-    /// (the account is named regardless: name it again);
-    /// [`VerbError::ShutDown`].
+    /// anything else but that move; [`VerbError::StateUnwritable`] if the
+    /// naming couldn't be written down (the account is named regardless:
+    /// name it again); [`VerbError::ShutDown`].
     pub async fn set_account(&self, account: Option<AccountConfig>) -> Result<(), VerbError> {
         self.ask(|reply| Input::SetAccount {
             account: account.map(Box::new),
@@ -874,8 +876,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// remain (this one remains whether named or not) and replaces the
     /// account's identity and encryption keys with `request.new_account`,
     /// signed as `request.by` says: by the recovery key from the code the
-    /// user typed or, without it, by the identity key being replaced, moving the account to a new
-    /// fleet document the new identity anchors. Run as
+    /// user typed or, without it, by the identity key being replaced, moving
+    /// the account to a new fleet document the new identity anchors. Run as
     /// [`Self::remove_device`] is, but from a read that need only have
     /// missed nothing of the devices that remain (anything else may go
     /// unfetched or unlisted), and this device names itself by the

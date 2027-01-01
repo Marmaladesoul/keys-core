@@ -179,7 +179,8 @@ pub struct SyncFleetMove {
     pub replacement: Option<Arc<AccountKeysReplacement>>,
     /// The account's new recovery public key, if the move changes its
     /// recovery code: name the account with it, then store it in place of
-    /// the old one. Named with the old one, the move is refused.
+    /// the old one, in one write with the new document, key and identity.
+    /// Named with the old one, the move is refused.
     #[uniffi(default = None)]
     pub new_recovery: Option<Vec<u8>>,
     /// The backup key under the new recovery code, beside `new_recovery`:
