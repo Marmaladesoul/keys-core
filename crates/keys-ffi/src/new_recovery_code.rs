@@ -125,8 +125,9 @@ impl CheckedRecoveryCode {
     /// The new code for a change that stopped part way: `new_account`, the
     /// keys stored before it wrote anything ([`Self::new_account`]), and the
     /// new code typed again, which is never stored. Plan it with the fleet
-    /// key, ticket and re-keyed vaults kept from the first run too: once any
-    /// of it is in the old document, the same code to another one is refused.
+    /// key, ticket and re-keyed vaults kept from the first run too, and the
+    /// same survivors: once the change itself is in the old document, the
+    /// same code to another document, or keeping other devices, is refused.
     ///
     /// # Errors
     /// [`NewRecoveryCodeError::NotTheNewCode`].

@@ -869,7 +869,9 @@ impl FleetSuccession {
     /// As [`Self::plan_lost_or_stolen`] but never
     /// [`AccountFfiError::RemovalBackupKeyNotVouched`];
     /// [`AccountFfiError::RemovalNotTheRecoveryKey`] if `old_code` isn't this
-    /// account's, or `new_code` is.
+    /// account's, or `new_code` is; [`AccountFfiError::RemovalMovedOn`] also
+    /// if a change to this code is here already, to another document or
+    /// keeping other devices: plan that one again, or make another code.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_new_recovery_code(
         &self,

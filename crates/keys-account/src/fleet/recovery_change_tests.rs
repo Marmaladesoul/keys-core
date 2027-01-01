@@ -362,7 +362,7 @@ fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
     // Not past a replacement ranked as high, and past a lower one.
     let replaced = w.account.replaced().expect("rng");
     let third_key = FleetKey::generate().expect("rng");
-    let elsewhere = |old: &[FleetEntry], old_code| {
+    let planned = |old: &[FleetEntry], old_code, new_fleet: &NewFleet<'_>, survivors: &[_]| {
         plan_recovery_change(
             &w.read_old(old).view,
             &w.remover(),
@@ -371,16 +371,20 @@ fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
                 new_code: &code,
                 old_code,
             },
-            &[w.bob.id()],
-            &NewFleet {
-                key: &third_key,
-                doc_id: THIRD_DOC,
-                ticket: THIRD_FLEET_TICKET,
-            },
+            survivors,
+            new_fleet,
             &[],
             write_access,
         )
         .map(|_| ())
+    };
+    let elsewhere = |old: &[FleetEntry], old_code| {
+        let third = NewFleet {
+            key: &third_key,
+            doc_id: THIRD_DOC,
+            ticket: THIRD_FLEET_TICKET,
+        };
+        planned(old, old_code, &third, &[w.bob.id()])
     };
     let (waiting, _) = w.changed(&other_keys, &other_code, None);
     let (by_key, _) = w.lost_with(w.before(), &replaced, None);
@@ -388,12 +392,18 @@ fn a_change_is_refused_where_the_account_moved_on_or_the_keys_dont_fit() {
     for old in [&by_key, &by_code] {
         assert_eq!(elsewhere(old, None), Err(RemovalRefused::MovedOn));
     }
-    // One code is one change: planned again to the document it named, and
-    // to no other, with the old code or without.
-    let (begun, _) = w.changed(&keys, &code, None);
-    assert!(w.plan_change(&begun, &keys, &code, None).is_ok());
-    for old_code in [None, Some(&w.recovery)] {
-        assert_eq!(elsewhere(&begun, old_code), Err(RemovalRefused::MovedOn));
+    // One code is one change: planned again to the document it named with
+    // the devices it kept, and no other way, with the old code or without.
+    for begun_with in [None, Some(&w.recovery)] {
+        let (begun, _) = w.changed(&keys, &code, begun_with);
+        assert!(w.plan_change(&begun, &keys, &code, begun_with).is_ok());
+        for old_code in [None, Some(&w.recovery)] {
+            assert_eq!(elsewhere(&begun, old_code), Err(RemovalRefused::MovedOn));
+            assert_eq!(
+                planned(&begun, old_code, &w.new_fleet(), &[]),
+                Err(RemovalRefused::MovedOn)
+            );
+        }
     }
     // A waiting change moved nobody on, whoever made it.
     assert_eq!(elsewhere(&waiting, None), Ok(()));

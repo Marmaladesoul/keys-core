@@ -1219,12 +1219,19 @@ impl FleetView {
 
     /// The changes of the recovery key leaving this document that wait for
     /// the user's yes, in no particular order.
-    pub(super) fn waiting_changes(&self) -> impl Iterator<Item = &AccountReplacement> {
+    fn waiting_changes(&self) -> impl Iterator<Item = &AccountReplacement> {
+        self.changes().filter(|change| change.needs_yes())
+    }
+
+    /// Every change of the recovery key leaving this document, in no
+    /// particular order.
+    pub(super) fn changes(&self) -> impl Iterator<Item = &AccountReplacement> {
         self.account_records
             .iter()
             .filter_map(|record| match record {
                 FleetRecord::AccountReplacement(change)
-                    if change.needs_yes() && change.successor().leaves(&self.doc_id) =>
+                    if change.new_recovery().is_some()
+                        && change.successor().leaves(&self.doc_id) =>
                 {
                     Some(&**change)
                 }

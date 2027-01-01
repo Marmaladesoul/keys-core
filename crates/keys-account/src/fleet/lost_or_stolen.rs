@@ -188,8 +188,9 @@ pub fn plan_lost_or_stolen(
 /// # Errors
 /// As [`plan_lost_or_stolen`]; [`RemovalRefused::NotTheRecoveryKey`] if the
 /// old code isn't the account's, the new one is, or the new keys aren't new
-/// keys under the new one; [`RemovalRefused::MovedOn`] if a change to
-/// `new_recovery`'s code waits in `old` already, to another document.
+/// keys under the new one; [`RemovalRefused::MovedOn`] if `old` has a change
+/// to `new_recovery`'s code already, to another document or keeping other
+/// devices.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_recovery_change(
     old: &FleetView,
@@ -211,11 +212,19 @@ pub fn plan_recovery_change(
     {
         return Err(RemovalRefused::NotTheRecoveryKey);
     }
-    // One code stands for one change, or a yes could be to either: a change
-    // that stopped part way goes on to the document it named.
-    if old.waiting_changes().any(|change| {
+    // One code stands for one change, or a yes could be to either, and a
+    // device the first kept and the second doesn't would still follow: a
+    // change that stopped part way goes on to the document it named, with
+    // the devices it named.
+    let remain: BTreeSet<DeviceId> = survivors
+        .iter()
+        .copied()
+        .chain([by.enrolment.device_id()])
+        .collect();
+    if old.changes().any(|change| {
         change.new_recovery() == Some(new_public)
-            && !change.successor().names(new_fleet.key, &new_fleet.doc_id)
+            && !(change.successor().names(new_fleet.key, &new_fleet.doc_id)
+                && change.survivors().iter().eq(&remain))
     }) {
         return Err(RemovalRefused::MovedOn);
     }
