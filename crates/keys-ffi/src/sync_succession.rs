@@ -593,9 +593,9 @@ impl SyncService {
     /// device then follows the change, and hands over its move as any other.
     /// `Ok` is the code accepted, not yet the move: that comes once a device
     /// already on the new document is online (if the one that made the change
-    /// stopped before its move was named, the code is typed there too), and another replacement of the account's keys may still
-    /// outrank the change. Kept until the process ends; after that the status
-    /// asks again.
+    /// stopped before its move was named, the code is typed there too), and
+    /// another replacement of the account's keys may still outrank the
+    /// change. Kept until the process ends; after that the status asks again.
     ///
     /// # Errors
     /// [`SyncVerbError::RemovalRefused`] with

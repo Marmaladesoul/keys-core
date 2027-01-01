@@ -113,11 +113,13 @@ pub struct SyncAccountStatus {
     pub no_longer_served_by: Vec<Vec<u8>>,
     /// A new recovery code the old one didn't sign waits for this device's
     /// user: ask for the new code, and answer with
-    /// [`SyncService::follow_new_recovery_code`]. Until it is answered this
-    /// device syncs nothing; for a user who didn't change the code, the
-    /// answer is Lost or Stolen ([`SyncService::lost_or_stolen`]), with the
-    /// recovery code or without. `None` once the code is given, and on the
-    /// device that is making the change.
+    /// [`SyncService::follow_new_recovery_code`]. Until this device has moved
+    /// it publishes nothing to the vaults the account indexes; for a user who
+    /// didn't change the code, the answer is Lost or Stolen
+    /// ([`SyncService::lost_or_stolen`]), with the recovery code or without.
+    /// `None` once the code is given, though the move may be yet to come, and
+    /// while a move of this device's own is under way or cut short, making
+    /// the change included.
     #[uniffi(default = None)]
     pub new_recovery_code: Option<SyncNewRecoveryCodeAsks>,
 }

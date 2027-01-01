@@ -913,8 +913,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// document (the first stays closed in the store), unless the old
     /// document already names the first, which this device then follows (a
     /// new recovery code the old one didn't sign, once its user says yes
-    /// here too: [`Self::follow_new_recovery_code`]); the old identity key's tombstones are then never written to the old
-    /// document.
+    /// here too: [`Self::follow_new_recovery_code`]); the old identity key's
+    /// tombstones are then never written to the old document.
     ///
     /// # Errors
     /// As [`Self::remove_device`] (with [`VerbError::FleetUnread`] until
