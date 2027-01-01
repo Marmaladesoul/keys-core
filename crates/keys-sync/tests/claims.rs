@@ -7,10 +7,10 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::index::{indexed, indexed_on_both, unlock_agreeing};
-use common::{FakeEngine, FakeNet, Pair, SETTLE, lock, pair, tunables, until, vault};
+use common::index::{indexed, indexed_on_both, naming, unlock_agreeing};
+use common::{FakeEngine, FakeNet, Pair, SETTLE, config, lock, pair, tunables, until, vault};
 use keys_account::fleet::{Holding, VaultId as FleetVaultId};
-use keys_sync::{ContentHash, FailureCode, IngestError, IngestOutcome, Tunables, VaultId};
+use keys_sync::{ContentHash, DocId, FailureCode, IngestError, IngestOutcome, Tunables, VaultId};
 
 /// How long after a merge is saved the devices here say so.
 const AFTER: Duration = Duration::from_millis(50);
@@ -23,6 +23,7 @@ struct Rig {
     net: FakeNet,
     p: Pair,
     v: VaultId,
+    doc: DocId,
     fleet_vault: FleetVaultId,
     engine_a: Arc<FakeEngine>,
     engine_b: Arc<FakeEngine>,
@@ -34,17 +35,20 @@ impl Rig {
         let tuned = Tunables {
             claim_after: AFTER,
             claim_interval,
+            // Nothing here may come about only because of it.
+            safety_tick: Duration::from_secs(600),
             ..tunables()
         };
         let p = pair(&net, tuned).await;
         let v = vault("v");
-        let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+        let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
         let engine_a = unlock_agreeing(&p.a, &v).await;
         let engine_b = unlock_agreeing(&p.b, &v).await;
         let rig = Self {
             net,
             p,
             v,
+            doc,
             fleet_vault,
             engine_a,
             engine_b,
@@ -84,6 +88,31 @@ impl Rig {
             self.p.b.status(&self.v).merged_copies == Some(vec![merged])
         })
         .await;
+    }
+
+    fn b_cant_write_to_the_account(&self, failing: bool) {
+        let faults = self.p.b.faults();
+        let mut docs = lock(&faults.fail_set_entry_in);
+        docs.clear();
+        docs.extend(failing.then_some(self.p.fleet));
+    }
+
+    /// Kills b and starts it again, still locked.
+    async fn restart_b(&mut self) {
+        self.p.b.service.shutdown().await;
+        self.p.b = self.p.b.relaunch();
+        (self.p.b.service)
+            .set_account(Some(config(&self.p.account, &self.p.key, self.p.fleet)))
+            .await
+            .expect("account");
+        naming(&self.p.b, &self.v, self.doc, self.fleet_vault).await;
+    }
+
+    /// Unlocks b with an engine no copy merges into.
+    async fn unlock_b_refusing(&self) {
+        let engine = FakeEngine::new(&self.v, &self.p.b.files);
+        engine.script(|_| Err(IngestError::Failed(FailureCode(1))));
+        self.p.b.attach(&self.v, &engine).await;
     }
 
     /// What each device has written in the account.
@@ -156,14 +185,15 @@ async fn a_merge_not_saved_is_not_said() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replaced_file_takes_the_claim_back_at_once() {
     let rig = Rig::new(Duration::from_secs(600)).await;
+    rig.engine_a.save(b"two");
+    rig.says_it_has(b"two").await;
     rig.engine_b
         .script(|_| Err(IngestError::Failed(FailureCode(1))));
     rig.engine_b.replace(b"an old backup");
-    until("a to read that b claims nothing of its", || {
+    until("a to read that b claims nothing", || {
+        let gone = [b"one", b"two"].map(|copy| Some(ContentHash::of(copy).0));
         let holding = rig.holding_of_b();
-        holding.is_some_and(|said| {
-            said.peer_heads.is_empty() && said.own_head != Some(ContentHash::of(b"one").0)
-        })
+        holding.is_some_and(|said| said.peer_heads.is_empty() && !gone.contains(&said.own_head))
     })
     .await;
 }
@@ -172,16 +202,74 @@ async fn a_replaced_file_takes_the_claim_back_at_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_take_back_that_fails_is_tried_again() {
     let rig = Rig::new(Duration::from_secs(600)).await;
-    let failing = &rig.p.b.faults().fail_set_entry_in;
-    lock(failing).insert(rig.p.fleet);
+    rig.b_cant_write_to_the_account(true);
     rig.engine_b
         .script(|_| Err(IngestError::Failed(FailureCode(1))));
     rig.engine_b.replace(b"an old backup");
     tokio::time::sleep(SETTLE).await;
     assert_eq!(rig.said_of_a(), Some(ContentHash::of(b"one")));
-    lock(failing).clear();
+    rig.b_cant_write_to_the_account(false);
     until("a to read that b claims nothing of its", || {
         rig.said_of_a().is_none()
     })
     .await;
+}
+
+/// A copy that changes nothing in b's file is one it has, and is said too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_changes_nothing_is_said() {
+    let rig = Rig::new(AFTER).await;
+    rig.engine_b.script(|_| Ok(IngestOutcome::NoChange));
+    rig.engine_a.save(b"two");
+    rig.says_it_has(b"two").await;
+}
+
+/// b quits with a copy saved and not yet said: unlocked again, it says so,
+/// though a publishes nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_saved_and_not_said_is_said_after_a_restart() {
+    let mut rig = Rig::new(AFTER).await;
+    rig.b_cant_write_to_the_account(true);
+    rig.engine_a.save(b"two");
+    rig.b_saves(b"two").await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(rig.said_of_a(), Some(ContentHash::of(b"one")));
+    rig.restart_b().await;
+    rig.b_cant_write_to_the_account(false);
+
+    let engine = rig.p.b.unlock(&rig.v).await;
+    rig.says_it_has(b"two").await;
+    assert_eq!(engine.ingest_count(), 0, "merged again");
+}
+
+/// A file put in the vault's place while b was closed is claimed to hold
+/// nothing, though b recorded merging a's copy into the one before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_replaced_while_closed_takes_the_claim_back() {
+    let mut rig = Rig::new(AFTER).await;
+    rig.restart_b().await;
+    rig.p.b.files.set(&rig.v, b"an old backup");
+    rig.unlock_b_refusing().await;
+    until("a to read that b claims nothing of its", || {
+        rig.said_of_a().is_none()
+    })
+    .await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(rig.said_of_a(), None, "claimed again");
+}
+
+/// A merge lost with b before its save isn't said after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_lost_before_its_save_is_not_said_after_a_restart() {
+    let mut rig = Rig::new(AFTER).await;
+    rig.engine_b.script(|_| Ok(IngestOutcome::Merged));
+    rig.engine_a.save(b"two");
+    until("b's merge to wait for its save", || {
+        rig.p.b.status(&rig.v).merged_copies.is_none()
+    })
+    .await;
+    rig.restart_b().await;
+    rig.unlock_b_refusing().await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(rig.said_of_a(), Some(ContentHash::of(b"one")));
 }

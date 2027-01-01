@@ -465,7 +465,7 @@ pub struct HoldingOwed {
 
 /// `me`'s holding of the vault `vault_id` again, if `heads` changes which
 /// copies it claims. Only ever an update: `None` where it has no holding at
-/// the vault's current epoch, or has let the vault go. It needs no key, since
+/// the vault's current epoch, or that holding is a release. It needs no key, since
 /// it seals nothing and says only what the device has merged and saved.
 #[must_use]
 pub fn plan_holding_again(
@@ -477,7 +477,7 @@ pub fn plan_holding_again(
     let vault = view.vaults.iter().find(|v| v.vault_id == *vault_id)?;
     let said = vault
         .current_holding(me)
-        .filter(|holding| holding.has_secrets && !holding.released)?;
+        .filter(|holding| holding.has_secrets)?;
     let may_lack_said = heads.claims_void;
     let record = holding(Some(vault), &vault.binding(), me, heads)?;
     let FleetRecord::Holding(now) = &record else {

@@ -606,9 +606,8 @@ struct Slot {
     waiting: Vec<Waiting>,
     engine: Option<AttachedMirror>,
     /// The copy each device's last accepted head names, for each head whose
-    /// merge the vault file has come to hold since this device started. Kept
-    /// in memory only, so a restart claims nothing until that device's next
-    /// head is merged.
+    /// merge the vault file holds. Kept in memory only: after a restart a
+    /// round names them again ([`Actor::keep_present`]).
     merged_copies: BTreeMap<DeviceId, (u64, ContentHash)>,
     /// The latest round begun when the engine's mirror was last replaced by
     /// a file, or a file was found short of it: what it and those before it
@@ -5314,6 +5313,35 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// Names the copies merged before this device started, which the state
+    /// file keeps only by their sequence. One is recorded there once the
+    /// vault file holds it, so it still does unless the file has been
+    /// replaced since. That is known once the engine has reported the file it
+    /// opened.
+    fn keep_present(
+        &mut self,
+        vault: &VaultId,
+        doc: DocId,
+        present: &[(DeviceId, u64, ContentHash)],
+    ) {
+        let (Some(slot), Some(record)) = (self.slots.get_mut(vault), self.state.vaults.get(vault))
+        else {
+            return;
+        };
+        let reported = slot.engine.is_some_and(|mirror| mirror.reported);
+        if !reported || record.file_replaced || record.doc != Some(doc) {
+            return;
+        }
+        for (device, sequence, copy) in present {
+            // One whose merge still waits for its save isn't in the record.
+            if record.accepted.get(device) == Some(sequence) {
+                slot.merged_copies
+                    .entry(*device)
+                    .or_insert((*sequence, *copy));
+            }
+        }
+    }
+
     /// Records what a round did to the document and to this device's
     /// standing in it: copies merged, the proof, the head it wrote.
     fn keep_round_effects(&mut self, vault: &VaultId, doc: DocId, report: &RoundReport) {
@@ -5334,6 +5362,9 @@ impl<B: TransportBinder> Actor<B> {
         }
         // Its save may have been reported before the round was.
         self.record_saved_merges(vault);
+        if attached == report.attachment {
+            self.keep_present(vault, doc, &report.present);
+        }
         let readers = self.readers(vault);
         if let Some(record) = self.state.vaults.get_mut(vault)
             && record.doc == Some(doc)

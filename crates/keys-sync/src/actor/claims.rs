@@ -16,6 +16,8 @@
 //! What is said comes from the vault's document alone, never from another
 //! device's holding, so two devices can't set each other off.
 
+use std::sync::Arc;
+
 use keys_account::fleet::{HoldingOwed, plan_holding_again};
 use tokio::time::Instant;
 
@@ -26,10 +28,17 @@ use crate::transport::TransportBinder;
 impl<B: TransportBinder> Actor<B> {
     /// Writes the holdings due by `now`, and notes when the others are.
     pub(super) fn reconcile_claims(&mut self, now: Instant) {
-        let Some(owed) = self.claims_owed() else {
+        let after = self.config.tunables.claim_after;
+        // A write that failed, or landed once the read under way had begun,
+        // brings no read by itself.
+        if let Some(account) = self.account.as_mut()
+            && account.own_writes == OwnWrites::Unread
+        {
+            account.read_retry_at.get_or_insert(now + after);
+        }
+        let Some((transport, owed)) = self.claims_owed() else {
             return;
         };
-        let after = self.config.tunables.claim_after;
         let interval = self.config.tunables.claim_interval;
         for (vault, owed) in owed {
             let Some(slot) = self.slots.get_mut(&vault) else {
@@ -48,17 +57,17 @@ impl<B: TransportBinder> Actor<B> {
             if at_once || due <= now {
                 slot.claim_due = None;
                 slot.claimed_at = Some(now);
-                self.write_claim(&vault, &owed);
+                self.write_claim(Arc::clone(&transport), &vault, &owed);
             }
         }
     }
 
-    /// For each vault, the holding this device owes the account, if any.
+    /// The node, and for each vault the holding this device owes the account, if any.
     /// `None` while that can't be told, or written: no read yet that missed
     /// nothing and lists this device's own writes (a release of the vault
     /// among them), or the account is moving.
-    fn claims_owed(&self) -> Option<Vec<(VaultId, Option<HoldingOwed>)>> {
-        self.fleet_writer().ok()?;
+    fn claims_owed(&self) -> Option<(Arc<B::Transport>, Vec<(VaultId, Option<HoldingOwed>)>)> {
+        let transport = self.fleet_writer().ok()?;
         (self.account.as_ref()).filter(|account| account.own_writes == OwnWrites::Read)?;
         let read = self.complete_read()?;
         let me = self.enrolment_in(read)?.device_id();
@@ -71,13 +80,10 @@ impl<B: TransportBinder> Actor<B> {
             });
             (vault.clone(), owed)
         });
-        Some(owed.collect())
+        Some((transport, owed.collect()))
     }
 
-    fn write_claim(&mut self, vault: &VaultId, owed: &HoldingOwed) {
-        let Ok(transport) = self.fleet_writer() else {
-            return;
-        };
+    fn write_claim(&mut self, transport: Arc<B::Transport>, vault: &VaultId, owed: &HoldingOwed) {
         let Ok(write) = self.seal_fleet(&owed.record) else {
             return;
         };
@@ -86,7 +92,8 @@ impl<B: TransportBinder> Actor<B> {
             .then(|| (vault.clone(), self.forgets(vault)));
         let me = self.me.clone();
         tokio::spawn(async move {
-            // One that fails is still owed at the next read.
+            // One that fails is still owed, and planned again from the next
+            // read.
             if write.put(transport).await.is_ok()
                 && let Some(dropped) = dropped
             {

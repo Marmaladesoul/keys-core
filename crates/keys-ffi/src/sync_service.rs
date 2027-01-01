@@ -458,10 +458,10 @@ pub struct VaultSyncStatus {
     /// The copy this device's own head names, once it has published one:
     /// a holding's `own_head`.
     pub own_copy: Option<Vec<u8>>,
-    /// What this device has merged from each current device since it
-    /// started, ascending by device id: a holding's `peer_heads`. A device
-    /// is missing until a head of its is merged in this run and saved
-    /// (after a restart, until it publishes again), and all are once the
+    /// What this device has merged from each current device, ascending by
+    /// device id: a holding's `peer_heads`. A device is missing until a head
+    /// of its is merged and saved (and after a restart, until the vault is
+    /// unlocked and the head found again), and all are once the
     /// vault file is replaced by other contents: a holding then must not
     /// repeat what an earlier one said. `None` while a merge waits for
     /// the engine to save it: write no holding from it then.
