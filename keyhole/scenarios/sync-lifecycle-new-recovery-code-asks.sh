@@ -31,7 +31,8 @@ start() {
 # How long after A is killed it is started again. B goes on dialling where A
 # was until its connections from before the kill time out: 30 s without a word
 # from A, counted from B's next keep-alive (5 s apart), so 35 s at most. If A
-# is back by then, B may not turn to where A is now. So A stays away longer.
+# is back by then, B may not turn to where A is now, as loopback gives them no
+# second path (a relay) to do it by. So A stays away longer.
 GONE_SECS=45
 
 # killed <name>: the run is killed outright, with no chance to store anything.
