@@ -776,8 +776,9 @@ async fn status_says_what_this_device_has_merged_from_each_device() {
     })
     .await;
 
-    // After a relaunch b claims nothing it merged before: that merge may
-    // never have reached its file. It claims a's next copy once merged.
+    // After a relaunch b claims what it merged before once it is unlocked:
+    // the merge counted only because its file held it, and the file is the
+    // same. Then a's next copy, once merged.
     p.b.service.shutdown().await;
     let b = p.b.relaunch();
     b.service
@@ -793,7 +794,11 @@ async fn status_says_what_this_device_has_merged_from_each_device() {
         matches!(b.status(&v).phase, Phase::Running { .. })
     })
     .await;
-    assert_eq!(b.status(&v).merged_copies, Some(Vec::new()));
+    until("b to report a's copy again", || {
+        b.status(&v).merged_copies == Some(vec![(p.da.id(), copy)])
+    })
+    .await;
+    assert_eq!(engine_b.ingest_count(), 0, "without merging it again");
     // a's next copy is saved once a has merged what b's relaunch offered.
     until("a to settle", || {
         let a = p.a.status(&v);

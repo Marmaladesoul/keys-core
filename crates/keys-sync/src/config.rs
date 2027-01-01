@@ -118,6 +118,13 @@ pub const ENDED_FRIENDSHIP_SERVE_WINDOW: Duration = Duration::from_hours(30 * 24
 /// holds it before the core gives up and removes nothing. A device online
 /// with this one fetches it within a fleet read, a few seconds.
 pub const RELEASE_SEEN_DEADLINE: Duration = Duration::from_secs(60);
+/// How long after this device's vault file comes to hold another device's
+/// copy the core says so in the account, so that one write covers several
+/// quick saves.
+pub const CLAIM_AFTER: Duration = Duration::from_secs(30);
+/// The least time between two such writes for one vault: each goes to every
+/// device of the account, however long someone keeps editing.
+pub const CLAIM_INTERVAL: Duration = Duration::from_mins(10);
 /// How long the core waits before asking a device again whether it holds a
 /// release, after the device couldn't be reached or stopped answering.
 pub const RELEASE_ASK_RETRY: Duration = Duration::from_secs(2);
@@ -211,6 +218,8 @@ pub struct Tunables {
     pub ended_friendship_serve_window: Duration,
     pub release_seen_deadline: Duration,
     pub release_ask_retry: Duration,
+    pub claim_after: Duration,
+    pub claim_interval: Duration,
     /// Each known fleet writer's, in [`ALLOWANCE_UNIT_BYTES`].
     pub fleet_writer_allowance: Rate,
     /// The fleet's unknown writers', together.
@@ -265,6 +274,8 @@ impl Default for Tunables {
             ended_friendship_serve_window: ENDED_FRIENDSHIP_SERVE_WINDOW,
             release_seen_deadline: RELEASE_SEEN_DEADLINE,
             release_ask_retry: RELEASE_ASK_RETRY,
+            claim_after: CLAIM_AFTER,
+            claim_interval: CLAIM_INTERVAL,
             fleet_writer_allowance: FLEET_WRITER_ALLOWANCE,
             fleet_others_allowance: FLEET_OTHERS_ALLOWANCE,
             friendship_friend_allowance: FRIENDSHIP_FRIEND_ALLOWANCE,

@@ -82,6 +82,7 @@ use crate::transport::{
     TransportError, TransportEvent,
 };
 
+mod claims;
 mod friends;
 mod indexing;
 mod moving;
@@ -606,9 +607,8 @@ struct Slot {
     waiting: Vec<Waiting>,
     engine: Option<AttachedMirror>,
     /// The copy each device's last accepted head names, for each head whose
-    /// merge the vault file has come to hold since this device started. Kept
-    /// in memory only, so a restart claims nothing until that device's next
-    /// head is merged.
+    /// merge the vault file holds. Kept in memory only: after a restart a
+    /// round names them again ([`Actor::keep_present`]).
     merged_copies: BTreeMap<DeviceId, (u64, ContentHash)>,
     /// The latest round begun when the engine's mirror was last replaced by
     /// a file, or a file was found short of it: what it and those before it
@@ -629,6 +629,11 @@ struct Slot {
     /// This device has written a holding since that claims nothing from
     /// before it.
     claims_dropped: bool,
+    /// When this device next says which copies it has, while that differs
+    /// from what the account reads of it ([`claims`]).
+    claim_due: Option<Instant>,
+    /// When it last said so by itself. In memory only, as is `claim_due`.
+    claimed_at: Option<Instant>,
     /// The user's decisions on pending KDF changes, for the next round.
     decisions: Vec<KdfDecision>,
 }
@@ -766,6 +771,8 @@ impl Slot {
             password: None,
             forgets: 0,
             claims_dropped: false,
+            claim_due: None,
+            claimed_at: None,
             decisions: Vec::new(),
         }
     }
@@ -3098,6 +3105,9 @@ impl<B: TransportBinder> Actor<B> {
             for at in slot.memo.wait_ends() {
                 consider(at);
             }
+            if let Some(at) = slot.claim_due {
+                consider(at);
+            }
         }
         wake
     }
@@ -3197,6 +3207,9 @@ impl<B: TransportBinder> Actor<B> {
         for vault in vaults {
             self.reconcile_vault(&vault, now);
         }
+        self.reconcile_claims(now);
+        // Last, so that it sees what this pass has written.
+        self.reread_own_writes(now);
     }
 
     fn reconcile_vault(&mut self, vault: &VaultId, now: Instant) {
@@ -5240,6 +5253,9 @@ impl<B: TransportBinder> Actor<B> {
         });
         if record.file_replaced && merged_again && (slot.claims_dropped || !claimed) {
             record.file_replaced = false;
+            // A device no longer named had none merged again: named again, it
+            // has, before anything is claimed of it.
+            (record.accepted).retain(|device, _| slot.merged_copies.contains_key(device));
             self.state_changed();
         }
     }
@@ -5333,6 +5349,35 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// Names the copies merged before this device started, which the state
+    /// file keeps only by their sequence. One is recorded there once the
+    /// vault file holds it, so it still does unless the file has been
+    /// replaced since. That is known once the engine has reported the file it
+    /// opened.
+    fn keep_present(
+        &mut self,
+        vault: &VaultId,
+        doc: DocId,
+        present: &[(DeviceId, u64, ContentHash)],
+    ) {
+        let (Some(slot), Some(record)) = (self.slots.get_mut(vault), self.state.vaults.get(vault))
+        else {
+            return;
+        };
+        let reported = slot.engine.is_some_and(|mirror| mirror.reported);
+        if !reported || record.file_replaced || record.doc != Some(doc) {
+            return;
+        }
+        for (device, sequence, copy) in present {
+            // One whose merge still waits for its save isn't in the record.
+            if record.accepted.get(device) == Some(sequence) {
+                slot.merged_copies
+                    .entry(*device)
+                    .or_insert((*sequence, *copy));
+            }
+        }
+    }
+
     /// Records what a round did to the document and to this device's
     /// standing in it: copies merged, the proof, the head it wrote.
     fn keep_round_effects(&mut self, vault: &VaultId, doc: DocId, report: &RoundReport) {
@@ -5353,6 +5398,9 @@ impl<B: TransportBinder> Actor<B> {
         }
         // Its save may have been reported before the round was.
         self.record_saved_merges(vault);
+        if attached == report.attachment {
+            self.keep_present(vault, doc, &report.present);
+        }
         let readers = self.readers(vault);
         if let Some(record) = self.state.vaults.get_mut(vault)
             && record.doc == Some(doc)

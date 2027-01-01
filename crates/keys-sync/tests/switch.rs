@@ -771,6 +771,45 @@ async fn a_device_switched_on_with_no_copy_takes_the_newest_copy_that_opens() {
     .await;
 }
 
+/// b takes its part before it has a copy, so its holding names none. Once it
+/// has kept its first copy it says so, without taking part again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_copy_is_said_without_taking_part_again() {
+    let net = FakeNet::default();
+    let tuned = Tunables {
+        claim_after: Duration::from_millis(50),
+        claim_interval: Duration::from_millis(50),
+        ..tunables()
+    };
+    let (p, v, _) = b_with_no_copy(&net, tuned, Heads::Accepted).await;
+    once_read(|| {
+        p.b.service.take_part(TakePart {
+            vault_key: p.db.vault_key(),
+        })
+    })
+    .await
+    .expect("takes part");
+    // The copies b's holding names, as a reads it.
+    let named = || {
+        let read = p.a.service.account_status().read?;
+        let vault = read.view.vaults.first()?.clone();
+        let mut holdings = vault.holdings.into_iter();
+        let (_, holding) = holdings.find(|(device, _)| *device == p.db.fleet_id())?;
+        Some((holding.own_head, holding.peer_heads))
+    };
+    until("a to read b's holding", || named().is_some()).await;
+    assert_eq!(named(), Some((None, Vec::new())), "b has no copy yet");
+
+    let first = (p.b.service.first_copy(v.clone(), opener(all_but_c)).await).expect("a first copy");
+    p.b.files.set(&v, &first.copy);
+    let _engine = p.b.unlock(&v).await;
+    let of_a = (p.da.fleet_id(), ContentHash::of(&first.copy).0);
+    until("a to read that b has its copy", || {
+        named().is_some_and(|(_, peers)| peers.contains(&of_a))
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_copy_is_refused_for_a_vault_that_does_not_sync() {
     let net = FakeNet::default();

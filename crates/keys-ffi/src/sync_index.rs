@@ -313,7 +313,8 @@ impl SyncService {
     /// itself. A switch-off another device wrote it leaves standing: when
     /// the user adds a vault back here, call `write_switch` for this device
     /// first. Each vault goes on its own. Call it once the app is unlocked: at each unlock, and after
-    /// naming a move. Only a vault the list names by its id in the account
+    /// naming a move; in between, the core keeps the holding in step with
+    /// the copies the vault file comes to hold, by itself. Only a vault the list names by its id in the account
     /// takes part; one it names by none comes back with that id
     /// ([`SyncTakenPart::to_name`]): name it, then call this again. Returns
     /// each vault that took part with its id ([`SyncTakenPart::indexed`]),
