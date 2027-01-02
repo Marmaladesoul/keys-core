@@ -214,12 +214,12 @@ const NOT_HOSTED_GIVE_UP_AFTER: Duration = Duration::from_mins(5);
 ///
 /// This side can finish a round before the peer has noted its own end of
 /// it, and a peer that hasn't refuses a new dial as already syncing.
-/// iroh-docs drops that refusal and goes on counting the refused dial as
-/// running, so the pair may run no round until one of them leaves the doc or
-/// restarts. Nothing tells this side when the peer has noted it, so the wait
-/// is a guess: about twice the longest gap measured, 258 ms, between two
-/// nodes whose round had run over a relay while the new dial took a direct
-/// path. A peer that takes longer still refuses the dial.
+/// iroh-docs reports no such refusal and doesn't dial again, so the write
+/// would wait for the pair's next round. Nothing tells this side when the
+/// peer has noted it, so the wait is a guess: about twice the longest gap
+/// measured, 258 ms, between two nodes whose round had run over a relay
+/// while the new dial took a direct path. A peer that takes longer still
+/// refuses the dial.
 const ROUND_SETTLE_DELAY: Duration = Duration::from_millis(500);
 
 /// How long such a dial waits at most, however many rounds end meanwhile: a
@@ -473,8 +473,8 @@ impl JoinedDoc {
 /// carry it (the mesh not up yet, or one-sided). It dials at once unless a
 /// round in the doc ended less than [`ROUND_SETTLE_DELAY`] ago. A peer that
 /// hasn't noted the end of that round yet would refuse the dial, which
-/// iroh-docs then counts as running for good, so the dial waits until no
-/// round has ended for that long, [`ROUND_SETTLE_LATEST`] at most. Writes
+/// iroh-docs neither reports nor repeats, so the dial waits until no round
+/// has ended for that long, [`ROUND_SETTLE_LATEST`] at most. Writes
 /// made meanwhile share it.
 ///
 /// A round that started before a local write may not carry it, and
@@ -492,11 +492,11 @@ impl JoinedDoc {
 /// write. iroh-docs keeps one running round per peer, though two can
 /// overlap: one we dialled goes on after one the peer dialled has finished
 /// and cleared the record. The write's own dial then counts as the running
-/// round, and when the older one finishes it is reported with the newer
-/// one's start, while the newer one's outcome, refused by a peer still
-/// busy with the older, is never reported. So a round that seems to have
-/// started after the write is run again too, which costs one round that
-/// finds nothing new.
+/// round, and if the older one finishes first it is reported with the newer
+/// one's start. So a round that seems to have started after the write is run
+/// again too, which costs one round that finds nothing new. If the peer,
+/// still busy with the older round, refuses the write's dial first, neither
+/// is reported and the write waits for the pair's next round.
 ///
 /// The re-run happens once per peer per write, so a wall clock stepped
 /// backwards costs at most one extra round, never a loop. The latest
@@ -3830,10 +3830,264 @@ mod tests {
         }
     }
 
+    /// How long the tests below give an entry to cross once every refusal is
+    /// over. Nothing is left to wait for by then but the round itself.
+    const AFTER_REFUSAL_WAIT: Duration = Duration::from_secs(30);
+
+    /// Which of the rounds the node dials its peer answers as already syncing.
+    #[derive(Clone, Copy, Debug)]
+    enum Refuses {
+        /// None: the control.
+        None,
+        /// The second only, as a peer still noting the end of the first does.
+        Second,
+    }
+
+    /// A doc's peer that isn't a node, so no gossip reaches it and every round
+    /// it dials is the test's own.
+    #[derive(Clone, Debug)]
+    struct RefusingPeer {
+        replica: SyncHandle,
+        refuses: Refuses,
+        dialled: Arc<std::sync::atomic::AtomicUsize>,
+        /// Told of each round dialled to it: how many entries an accepted one
+        /// brought, or `None` for one it refused.
+        answered: mpsc::UnboundedSender<Option<usize>>,
+    }
+
+    impl ProtocolHandler for RefusingPeer {
+        async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
+            let answer = |_, _| {
+                let before = self
+                    .dialled
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let refused = matches!(self.refuses, Refuses::Second) && before == 1;
+                std::future::ready(if refused {
+                    AcceptOutcome::Reject(AbortReason::AlreadySyncing)
+                } else {
+                    AcceptOutcome::Allow
+                })
+            };
+            let round =
+                handle_connection(self.replica.clone(), connection.clone(), answer, None).await;
+            // The test may be over.
+            let _ = self.answered.send(round.ok().map(|r| r.outcome.num_recv));
+            // The dialler closes it, once it has read the answer.
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    /// A node and a peer sharing a doc. The node has run one round with the
+    /// peer and dialled a second, which the peer answered as `refuses` says.
+    struct AfterSecondRound {
+        node: Arc<IrohNode>,
+        doc_id: String,
+        namespace: NamespaceId,
+        peer: Endpoint,
+        replica: SyncHandle,
+        answered: mpsc::UnboundedReceiver<Option<usize>>,
+        router: Router,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    /// The node's id sorts below the peer's. Of two devices dialling each
+    /// other iroh-docs keeps the dial of the one with the lower id, so while
+    /// that one counts a round of its own as running it refuses the other's.
+    async fn after_second_round(refuses: Refuses) -> AfterSecondRound {
+        let dirs = (
+            tempfile::tempdir().expect("blob tempdir"),
+            tempfile::tempdir().expect("doc tempdir"),
+        );
+        let node = bind_loopback_for_test(NodeConfig {
+            identity: Identity::generate(),
+            blob_dir: dirs.0.path().to_string_lossy().into_owned(),
+            doc_dir: dirs.1.path().to_string_lossy().into_owned(),
+            relay_urls: vec![],
+        })
+        .await
+        .expect("bind");
+        let peer_secret = loop {
+            let secret = SecretKey::generate();
+            if secret.public().as_bytes() > node.endpoint.id().as_bytes() {
+                break secret;
+            }
+        };
+        let doc_id = node.create_doc().await.expect("create doc");
+        let ticket: DocTicket = node
+            .share_doc(doc_id.clone(), true)
+            .await
+            .expect("share")
+            .parse()
+            .expect("ticket");
+
+        let replica = SyncHandle::spawn(iroh_docs::store::Store::memory(), None, "peer".into());
+        let namespace = replica
+            .import_namespace(ticket.capability)
+            .await
+            .expect("import");
+        replica
+            .open(namespace, OpenOpts::default().sync())
+            .await
+            .expect("open");
+        let peer = loopback_endpoint_builder(peer_secret)
+            .expect("builder")
+            .bind()
+            .await
+            .expect("bind peer");
+        add_to_loopback_lookup(&peer);
+        let (told, mut answered) = mpsc::unbounded_channel();
+        let router = Router::builder(peer.clone())
+            .accept(
+                DOCS_ALPN,
+                RefusingPeer {
+                    replica: replica.clone(),
+                    refuses,
+                    dialled: Arc::default(),
+                    answered: told,
+                },
+            )
+            .spawn();
+
+        let doc = node.get_doc(&doc_id).await.expect("doc");
+        let mut events = doc.subscribe().await.expect("events");
+        // The second stands in for the round iroh-docs dials by itself with a
+        // new gossip neighbour, which no wait of ours puts off.
+        for _ in 0..2 {
+            doc.start_sync(vec![EndpointAddr::new(peer.id())])
+                .await
+                .expect("start sync");
+            let answer = tokio::time::timeout(LOCAL_ROUND_WAIT, answered.recv())
+                .await
+                .expect("the peer is dialled")
+                .expect("the peer is up");
+            if answer.is_some() {
+                assert_eq!(
+                    next_round_with(&mut events, peer.id(), LOCAL_ROUND_WAIT).await,
+                    Some(RoundOutcome::Succeeded)
+                );
+            }
+        }
+        // The node has read the last answer and any write is well clear of it.
+        tokio::time::sleep(ROUND_SETTLE_LATEST).await;
+        AfterSecondRound {
+            node,
+            doc_id,
+            namespace,
+            peer,
+            replica,
+            answered,
+            router,
+            _dirs: dirs,
+        }
+    }
+
+    impl AfterSecondRound {
+        /// Whether an entry the node writes now reaches the peer in time.
+        async fn own_write_crosses(&mut self) -> bool {
+            self.node
+                .set_entry(
+                    self.doc_id.clone(),
+                    b"from the node".to_vec(),
+                    b"1".to_vec(),
+                )
+                .await
+                .expect("write");
+            tokio::time::timeout(AFTER_REFUSAL_WAIT, async {
+                while self
+                    .answered
+                    .recv()
+                    .await
+                    .expect("the peer is up")
+                    .is_none_or(|entries| entries == 0)
+                {}
+            })
+            .await
+            .is_ok()
+        }
+
+        /// Whether an entry the peer writes now reaches the node in time, with
+        /// the peer dialling until it does.
+        async fn peers_write_crosses(&self) -> bool {
+            let author = self
+                .replica
+                .import_author(iroh_docs::Author::from_bytes(&[7; 32]))
+                .await
+                .expect("author");
+            let (key, content) = (b"from the peer", b"1");
+            self.replica
+                .insert_local(
+                    self.namespace,
+                    author,
+                    key.to_vec().into(),
+                    iroh_blobs::Hash::new(content),
+                    content.len() as u64,
+                )
+                .await
+                .expect("write");
+            tokio::time::timeout(AFTER_REFUSAL_WAIT, async {
+                // The node's store, not the round's outcome: a round the node
+                // dialled may have carried it first.
+                while !holds_entry(&self.node, self.namespace, key).await {
+                    // Refused or failed, it is dialled again.
+                    let _ = iroh_docs::net::connect_and_sync(
+                        &self.peer,
+                        &self.replica,
+                        self.namespace,
+                        EndpointAddr::new(self.node.endpoint.id()),
+                        None,
+                    )
+                    .await;
+                    tokio::time::sleep(ROUND_SETTLE_DELAY).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+
+        async fn shutdown(self) {
+            self.node.shutdown().await.expect("shutdown");
+            self.router.shutdown().await.expect("peer shutdown");
+        }
+    }
+
+    /// The control for the two tests below: with no refusal, both cross.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn with_no_round_refused_writes_cross_both_ways() {
+        let mut pair = after_second_round(Refuses::None).await;
+        let (own, peers) = (
+            pair.own_write_crosses().await,
+            pair.peers_write_crosses().await,
+        );
+        pair.shutdown().await;
+        assert!(own, "the node's write never reached the peer");
+        assert!(peers, "the peer's write never reached the node");
+    }
+
+    /// One round refused as already syncing doesn't keep the node's later
+    /// writes from a peer that would take them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_crosses_after_the_peer_refused_a_round() {
+        let mut pair = after_second_round(Refuses::Second).await;
+        let arrived = pair.own_write_crosses().await;
+        pair.shutdown().await;
+        assert!(arrived, "the node's write never reached the peer");
+    }
+
+    /// Nor does it have the node refuse that peer's own rounds from then on.
+    /// The peer can do nothing about it: it dials, and is turned away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peers_write_arrives_after_the_peer_refused_a_round() {
+        let pair = after_second_round(Refuses::Second).await;
+        let arrived = pair.peers_write_crosses().await;
+        pair.shutdown().await;
+        assert!(arrived, "the peer's write never reached the node");
+    }
+
     /// A write made just as a round ends reaches a peer that hasn't noted the
-    /// end yet. Dialled at once, the peer refuses, iroh-docs counts the
-    /// refused dial as running from then on, and with no gossip between the
-    /// two the write never arrives.
+    /// end yet. Dialled at once, the peer refuses, iroh-docs doesn't dial
+    /// again, and with no gossip between the two the write waits for a round
+    /// that nothing here starts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_write_as_a_round_ends_reaches_a_peer_slow_to_note_the_end() {
         let (blob_dir, doc_dir) = (
