@@ -397,7 +397,9 @@ impl<B: TransportBinder> Actor<B> {
         let planned = (|| {
             let transport = self.fleet_writer()?;
             let read = self.read_to_move_from(RemovalSet::Nobody)?;
-            let me = self.enrolment_in(&read).ok_or(VerbError::NotEnrolled)?;
+            let me = self
+                .enrolment_in(&read)
+                .ok_or_else(|| self.not_enrolled())?;
             // Each held vault still synced on the document its ticket is
             // for, and indexed there as the list names it.
             let mut local: BTreeMap<FleetVaultId, VaultId> = BTreeMap::new();
@@ -528,7 +530,7 @@ impl<B: TransportBinder> Actor<B> {
             return Err(refused);
         }
         self.account.as_ref().ok_or(VerbError::NoAccount)?;
-        let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (transport, _) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         Ok(transport)
     }
 

@@ -645,9 +645,9 @@ pub enum SyncVerbError {
     /// document is shared with no one.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
-    /// The account's fleet hasn't been read enough yet (or not since this
-    /// device's latest fleet write or, to take up a vault switched on here,
-    /// not since another device synced it with this one, after the node
+    /// The account's fleet hasn't been read enough yet (or the node is still
+    /// being started, or not since this device's latest fleet write or, to
+    /// take up a vault switched on here, not since another device synced it with this one, after the node
     /// started or the network changed), so what the verb needs from it can't
     /// be told: ask again later, never fall back to `remove`.
     #[error("the fleet document hasn't been read enough yet")]

@@ -143,7 +143,9 @@ impl<B: TransportBinder> Actor<B> {
                 return Err(refused);
             }
             let read = self.read_to_move_from(RemovalSet::Nobody)?;
-            let me = self.enrolment_in(&read).ok_or(VerbError::NotEnrolled)?;
+            let me = self
+                .enrolment_in(&read)
+                .ok_or_else(|| self.not_enrolled())?;
             // Switching this device on while it lets the vault go would
             // list it switched on again the moment the release lands.
             if switch.device_id == me.device_id() && self.release_in_flight(&switch.vault_id) {
@@ -178,7 +180,7 @@ impl<B: TransportBinder> Actor<B> {
             let read = self.read_to_take_up()?;
             let me = self
                 .enrolment_in(&read)
-                .ok_or(VerbError::NotEnrolled)?
+                .ok_or_else(|| self.not_enrolled())?
                 .device_id();
             let named: Vec<(VaultId, FleetVaultId)> = self
                 .desired
@@ -233,7 +235,9 @@ impl<B: TransportBinder> Actor<B> {
         let listed = (|| {
             self.node_ready()?;
             let read = self.read_to_take_up()?;
-            let me = self.enrolment_in(&read).ok_or(VerbError::NotEnrolled)?;
+            let me = self
+                .enrolment_in(&read)
+                .ok_or_else(|| self.not_enrolled())?;
             let named: Vec<FleetVaultId> = self
                 .desired
                 .iter()
@@ -268,7 +272,7 @@ impl<B: TransportBinder> Actor<B> {
         if listed_doc.is_some() || held_doc.is_some() {
             return Err(TakeUpRefused::AlreadySynced.into());
         }
-        let me = self.enrolment_in(read).ok_or(VerbError::NotEnrolled)?;
+        let me = self.enrolment_in(read).ok_or_else(|| self.not_enrolled())?;
         if !switched_on(&read.view, &me.device_id()).contains(&named) {
             return Err(TakeUpRefused::NotSwitchedOn.into());
         }

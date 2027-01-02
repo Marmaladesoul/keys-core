@@ -176,8 +176,8 @@ pub enum VerbError {
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
     /// The account's fleet document hasn't been read enough yet (nothing
-    /// read since it was named, the latest read missed entries, a fleet
-    /// write of this device's isn't in it yet, or, to take up a vault
+    /// read since it was named, the latest read missed entries, the node is
+    /// still being started, a fleet write of this device's isn't in it yet, or, to take up a vault
     /// switched on here, no peer has synced it with this device since the
     /// node started or the network changed), so what the verb needs from
     /// it can't be told. Ask again once it has been read;

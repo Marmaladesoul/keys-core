@@ -1174,8 +1174,6 @@ async fn a_join_cut_short_before_its_link_is_taken_up_after_a_relaunch() {
         .set_account(Some(config(&bob.account, &bob.key, bob.fleet)))
         .await
         .expect("account");
-    // Until the node is up, any verb answers `NotEnrolled`.
-    until("the node to bind", || relaunched.node().is_some()).await;
     // The session is run again, so she is verified again too.
     let join = || asked(|| service.join_friendship(alice_id, bob.account.keys(), place.clone()));
     assert_eq!(join().await, Err(FriendshipRefused::VerifyAgain.into()));

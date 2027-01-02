@@ -1727,6 +1727,16 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// Why [`Self::enrolled`] gives nothing. A device's keys are read as its
+    /// node is bound, so until then whether it's enrolled can't be told.
+    fn not_enrolled(&self) -> VerbError {
+        match self.node_unavailable() {
+            Some(reason) => VerbError::NodeUnavailable(reason),
+            None if self.bound().is_none() => VerbError::FleetUnread,
+            None => VerbError::NotEnrolled,
+        }
+    }
+
     fn account_doc(&self) -> Option<DocId> {
         self.account.as_ref().map(|a| a.config.doc)
     }
@@ -4255,7 +4265,7 @@ impl<B: TransportBinder> Actor<B> {
         vault: &VaultId,
         asked: ReleaseAsked,
     ) -> Result<SealedRelease, VerbError> {
-        let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (_, device) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         self.account.as_ref().ok_or(VerbError::NoAccount)?;
         let doc = self.vault_doc(vault).ok_or(VerbError::NoDoc)?;
         // One that may miss a write of this device's own could be from before
@@ -4535,7 +4545,7 @@ impl<B: TransportBinder> Actor<B> {
             .as_ref()
             .map(|a| a.config.clone())
             .ok_or(VerbError::NoAccount)?;
-        let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (_, device) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         let now_micros = self.config.clock.now_micros();
         let fleet_record = self
             .state
