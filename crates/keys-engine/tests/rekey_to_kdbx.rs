@@ -254,3 +254,125 @@ fn a_known_peer_copy_must_still_open_when_asked_to() {
         .open_and_ingest_peer_from_kdbx(&copy, &new_key, PEER)
         .expect_err("it doesn't open under the new key");
 }
+
+fn owes_a_write(engine: &Engine) -> bool {
+    engine.persistence_state().expect("state").is_dirty()
+}
+
+/// The re-key's own dates are in the file it wrote, so reading that file back,
+/// or merging a copy of it, brings nothing in and leaves nothing to save.
+#[test]
+fn a_rekeyed_file_read_back_owes_no_write() {
+    let (dir, kdbx_path, _entry) = seed_vault();
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    let new_key = CompositeKey::from_password(NEW_PW);
+    let mut kdbx = try_open(&kdbx_path, OLD_PW).expect("open");
+    engine
+        .rekey_to_kdbx(&kdbx_path, &mut kdbx, &new_key, None)
+        .expect("rekey");
+    assert!(!owes_a_write(&engine), "after the re-key");
+
+    let read = engine
+        .reconcile_with_disk_park_conflicts(&kdbx_path, &new_key, chrono::Utc::now())
+        .expect("read back");
+    assert!(matches!(read, ParkConflictsResult::NoChange));
+    assert!(!owes_a_write(&engine), "after reading the file back");
+
+    let merged = engine
+        .ingest_peer_from_kdbx(&kdbx_path, &new_key, "peer-device")
+        .expect("merge a copy");
+    assert!(matches!(merged.result, ParkConflictsResult::NoChange));
+    assert!(!owes_a_write(&engine), "after merging a copy");
+}
+
+/// A copy that brings only vault settings is a change, owed one write; the
+/// same settings from another device are none, even where they name a recycle
+/// bin this vault hasn't got.
+#[test]
+fn settings_from_a_peer_are_a_change_once() {
+    let (dir, kdbx_path, _entry) = seed_vault();
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    let key = CompositeKey::from_password(OLD_PW);
+    let changed = Some(chrono::Utc::now());
+
+    let mut theirs = try_open(&kdbx_path, OLD_PW).expect("open");
+    let mut vault = theirs.vault().clone();
+    vault.meta.database_name = "Renamed".into();
+    vault.meta.database_name_changed = changed;
+    vault.meta.recycle_bin_enabled = true;
+    vault.meta.recycle_bin_uuid = Some(keepass_core::model::GroupId(uuid::Uuid::from_u128(7)));
+    vault.meta.recycle_bin_changed = changed;
+    theirs.replace_vault(vault);
+    let copy = dir.path().join("peer.kdbx");
+    std::fs::write(&copy, theirs.save_to_bytes().expect("serialise")).expect("write");
+
+    let first = engine
+        .ingest_peer_from_kdbx(&copy, &key, "peer-a")
+        .expect("merge");
+    assert!(matches!(first.result, ParkConflictsResult::Applied { .. }));
+    assert!(
+        owes_a_write(&engine),
+        "the new settings are in no file here"
+    );
+    let mut kdbx = try_open(&kdbx_path, OLD_PW).expect("open");
+    engine
+        .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+        .expect("save");
+    let saved = try_open(&kdbx_path, OLD_PW).expect("open");
+    assert_eq!(saved.vault().meta.database_name, "Renamed");
+
+    let again = engine
+        .ingest_peer_from_kdbx(&copy, &key, "peer-b")
+        .expect("merge");
+    assert!(matches!(again.result, ParkConflictsResult::NoChange));
+    assert!(!owes_a_write(&engine), "the same settings again");
+}
+
+/// Put the vault's file at `path` back to `bytes`, as another program would.
+fn put_back(engine: &mut Engine, path: &std::path::Path, bytes: &[u8]) -> ParkConflictsResult {
+    std::fs::write(path, bytes).expect("put back");
+    engine
+        .reconcile_with_disk_park_conflicts(
+            path,
+            &CompositeKey::from_password(OLD_PW),
+            chrono::Utc::now(),
+        )
+        .expect("reconcile")
+}
+
+/// The vault's file renamed by another program is adopted and already holds
+/// everything, so it's owed no write; an older one put back under the new name
+/// lacks it, and is, though it holds every entry.
+#[test]
+fn a_file_is_owed_the_settings_it_lacks_and_only_those() {
+    let (dir, kdbx_path, _entry) = seed_vault();
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    let older = std::fs::read(&kdbx_path).expect("read");
+
+    let mut renamed = try_open(&kdbx_path, OLD_PW).expect("open");
+    let mut vault = renamed.vault().clone();
+    vault.meta.database_name = "Renamed".into();
+    vault.meta.database_name_changed = Some(chrono::Utc::now() + chrono::Duration::seconds(5));
+    renamed.replace_vault(vault);
+    let renamed = renamed.save_to_bytes().expect("serialise");
+
+    let adopted = put_back(&mut engine, &kdbx_path, &renamed);
+    assert!(matches!(
+        adopted,
+        ParkConflictsResult::Applied {
+            needs_write_back: false,
+            ..
+        }
+    ));
+    assert!(!owes_a_write(&engine), "the file holds the new name");
+
+    let behind = put_back(&mut engine, &kdbx_path, &older);
+    assert!(matches!(
+        behind,
+        ParkConflictsResult::Applied {
+            needs_write_back: true,
+            ..
+        }
+    ));
+    assert!(owes_a_write(&engine), "the older file lacks the new name");
+}
