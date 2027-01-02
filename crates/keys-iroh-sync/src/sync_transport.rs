@@ -246,6 +246,34 @@ impl IrohTransport {
         }
     }
 
+    /// [`Transport::join_doc`] with a given wait for a first round to
+    /// succeed, so a test can give up sooner.
+    async fn join_within(
+        &self,
+        ticket: String,
+        also: Vec<NodeId>,
+        deadline: std::time::Duration,
+    ) -> Result<DocId, TransportError> {
+        self.up()?;
+        let ticket = Zeroizing::new(ticket);
+        let parsed: DocTicket = ticket.parse().map_err(|_| TransportError::InvalidTicket)?;
+        let namespace = parsed.capability.id();
+        drop(parsed);
+        // One that isn't a key can't be dialled, and so isn't.
+        let also = also
+            .iter()
+            .filter_map(|peer| PublicKey::from_bytes(&peer.0).ok())
+            .map(EndpointAddr::new)
+            .collect();
+        let (_, events) = self
+            .node
+            .join_doc_events(ticket.to_string(), also, download_nothing(), deadline)
+            .await
+            .map_err(|e| self.failed("joining a doc", &e))?;
+        self.pump(namespace, Some(events)).await?;
+        Ok(DocId(*namespace.as_bytes()))
+    }
+
     /// The joined doc, or [`TransportError::DocMissing`].
     async fn joined(&self, doc: DocId) -> Result<iroh_docs::api::Doc, TransportError> {
         self.up()?;
@@ -342,29 +370,7 @@ impl Transport for IrohTransport {
     }
 
     async fn join_doc(&self, ticket: String, also: Vec<NodeId>) -> Result<DocId, TransportError> {
-        self.up()?;
-        let ticket = Zeroizing::new(ticket);
-        let parsed: DocTicket = ticket.parse().map_err(|_| TransportError::InvalidTicket)?;
-        let namespace = parsed.capability.id();
-        drop(parsed);
-        // One that isn't a key can't be dialled, and so isn't.
-        let also = also
-            .iter()
-            .filter_map(|peer| PublicKey::from_bytes(&peer.0).ok())
-            .map(EndpointAddr::new)
-            .collect();
-        let (_, events) = self
-            .node
-            .join_doc_events(
-                ticket.to_string(),
-                also,
-                download_nothing(),
-                FIRST_ROUND_DEADLINE,
-            )
-            .await
-            .map_err(|e| self.failed("joining a doc", &e))?;
-        self.pump(namespace, Some(events)).await?;
-        Ok(DocId(*namespace.as_bytes()))
+        self.join_within(ticket, also, FIRST_ROUND_DEADLINE).await
     }
 
     async fn open_doc(&self, doc: DocId) -> Result<(), TransportError> {
@@ -1104,6 +1110,22 @@ mod tests {
             .expect("join");
         assert_eq!(joined, doc);
         until_listed(&c.transport, doc, a.transport.author_id(), HEAD, hash).await;
+    }
+
+    /// A join nobody answers says so, apart from any other failure: asked
+    /// again once a peer is back, it can succeed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_no_peer_answers_says_the_content_is_unavailable() {
+        let (a, b) = (node().await, node().await);
+        let doc = a.transport.create_doc().await.expect("create");
+        let ticket = a.transport.share_ticket(doc).await.expect("ticket");
+        a.transport.shutdown().await;
+        assert_eq!(
+            b.transport
+                .join_within(ticket, Vec::new(), NOTHING_ARRIVES)
+                .await,
+            Err(TransportError::ContentUnavailable)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
