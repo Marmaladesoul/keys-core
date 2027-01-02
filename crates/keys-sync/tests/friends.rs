@@ -1834,12 +1834,14 @@ async fn a_new_recovery_code_not_stored_leaves_the_friendships() {
             .set_account(Some(named))
             .await
             .expect("named");
+        let known = state_of(&alice.a).fleet.expect("fleet").friendships;
+        assert!(known.contains_key(&f.bob_id));
+        // What reading the new one forgot would be on disk once the old one
+        // is named, and looked for before reading that links it again.
         until("the document named to be read", || {
             alice.a.service.account_status().read.is_some()
         })
         .await;
-        let known = state_of(&alice.a).fleet.expect("fleet").friendships;
-        assert!(known.contains_key(&f.bob_id));
     }
 }
 
