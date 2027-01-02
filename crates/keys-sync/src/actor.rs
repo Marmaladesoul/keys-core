@@ -115,6 +115,7 @@ type StoresTurn = Option<OwnedMutexGuard<()>>;
 pub(crate) struct RunningNode<T> {
     transport: Arc<T>,
     turn: StoresTurn,
+    bound_at: Instant,
 }
 
 impl<T: Transport> RunningNode<T> {
@@ -1266,6 +1267,9 @@ struct Actor<B: TransportBinder> {
     stores: Arc<tokio::sync::Mutex<()>>,
     node_generation: u64,
     node_attempt: u32,
+    /// How many nodes in a row were lost before they had lasted
+    /// `node_steady_after`.
+    quick_losses: u32,
     pending_source: Option<(u64, EventSource)>,
     new_source: Option<EventSource>,
     drop_source: bool,
@@ -1345,6 +1349,7 @@ impl<B: TransportBinder> Actor<B> {
             stores: Arc::default(),
             node_generation: 0,
             node_attempt: 0,
+            quick_losses: 0,
             pending_source: None,
             new_source: None,
             drop_source: false,
@@ -1719,6 +1724,16 @@ impl<B: TransportBinder> Actor<B> {
         match self.bound() {
             Some((transport, Some(device))) => Some((transport, device)),
             _ => None,
+        }
+    }
+
+    /// Why [`Self::enrolled`] gives nothing. A device's keys are read as its
+    /// node is bound, so until then whether it's enrolled can't be told.
+    fn not_enrolled(&self) -> VerbError {
+        match self.node_unavailable() {
+            Some(reason) => VerbError::NodeUnavailable(reason),
+            None if self.bound().is_none() => VerbError::FleetUnread,
+            None => VerbError::NotEnrolled,
         }
     }
 
@@ -2870,8 +2885,20 @@ impl<B: TransportBinder> Actor<B> {
         self.serving = None;
     }
 
+    /// The node is gone. Another is bound at once the first time, or if this
+    /// one had lasted. Otherwise each waits longer than the last.
     fn node_lost(&mut self) {
+        if let Node::Bound { running, .. } = &self.node
+            && running.bound_at.elapsed() >= self.config.tunables.node_steady_after
+        {
+            self.quick_losses = 0;
+        }
         self.unbind();
+        if let Some(waits) = self.quick_losses.checked_sub(1) {
+            let delay = backoff(&self.config.tunables, waits, b"node");
+            self.wait_to_bind(WaitReason::BindFailed, delay);
+        }
+        self.quick_losses = self.quick_losses.saturating_add(1);
         self.node_attempt += 1;
         self.line(None, ActivityKind::NodeLost, None, None, None);
     }
@@ -3842,7 +3869,15 @@ impl<B: TransportBinder> Actor<B> {
             };
             let result = bind(identity, binder, gate, tunables, sink, unwanted)
                 .await
-                .map(|(transport, device)| (RunningNode { transport, turn }, device));
+                .map(|(transport, device)| {
+                    let bound_at = Instant::now();
+                    let running = RunningNode {
+                        transport,
+                        turn,
+                        bound_at,
+                    };
+                    (running, device)
+                });
             // A node nobody is left to run is shut down here.
             if let Err(Input::Bound {
                 result: Ok((running, _)),
@@ -3895,21 +3930,27 @@ impl<B: TransportBinder> Actor<B> {
             Err(reason) => {
                 let delay = backoff(&self.config.tunables, self.node_attempt, b"node");
                 self.node_attempt = self.node_attempt.saturating_add(1);
-                self.node = Node::Waiting {
-                    reason,
-                    retry_at: Instant::now() + delay,
-                };
-                self.fail_requests(VerbError::NodeUnavailable(reason));
-                for waiter in self.node_waiters.drain(..) {
-                    let _ = waiter.send(Err(VerbError::NodeUnavailable(reason)));
-                }
-                // The next bind reads them afresh.
-                answer_all(std::mem::take(&mut self.keys_waiters));
-                for slot in self.slots.values_mut() {
-                    for removal in slot.removals.drain(..) {
-                        let _ = removal.send(Ok(Removal::Pending));
-                    }
-                }
+                self.wait_to_bind(reason, delay);
+            }
+        }
+    }
+
+    /// Binds nothing until `delay` has passed, and tells whoever is waiting
+    /// for a node so.
+    fn wait_to_bind(&mut self, reason: WaitReason, delay: Duration) {
+        self.node = Node::Waiting {
+            reason,
+            retry_at: Instant::now() + delay,
+        };
+        self.fail_requests(VerbError::NodeUnavailable(reason));
+        for waiter in self.node_waiters.drain(..) {
+            let _ = waiter.send(Err(VerbError::NodeUnavailable(reason)));
+        }
+        // The next bind reads them afresh.
+        answer_all(std::mem::take(&mut self.keys_waiters));
+        for slot in self.slots.values_mut() {
+            for removal in slot.removals.drain(..) {
+                let _ = removal.send(Ok(Removal::Pending));
             }
         }
     }
@@ -4224,7 +4265,7 @@ impl<B: TransportBinder> Actor<B> {
         vault: &VaultId,
         asked: ReleaseAsked,
     ) -> Result<SealedRelease, VerbError> {
-        let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (_, device) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         self.account.as_ref().ok_or(VerbError::NoAccount)?;
         let doc = self.vault_doc(vault).ok_or(VerbError::NoDoc)?;
         // One that may miss a write of this device's own could be from before
@@ -4504,7 +4545,7 @@ impl<B: TransportBinder> Actor<B> {
             .as_ref()
             .map(|a| a.config.clone())
             .ok_or(VerbError::NoAccount)?;
-        let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (_, device) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         let now_micros = self.config.clock.now_micros();
         let fleet_record = self
             .state

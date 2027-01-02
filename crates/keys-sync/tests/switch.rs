@@ -24,8 +24,8 @@ use keys_sync::host::{KeyError, VaultKey};
 use keys_sync::state_file::{Loaded, Proof, load};
 use keys_sync::{
     AccountPhase, ContentHash, CopiesSkipped, CopyOpener, CopyOpens, DocId, FirstCopyRefused,
-    IndexedVault, MergeStatus, MoveWord, NodeId, Phase, PublishStatus, RekeyedVault, Removal,
-    RoundEnd, SwitchOffRefused, SwitchOn, SwitchedOn, SwitchedOnVault, SyncHint, TakePart,
+    IndexedVault, MergeStatus, MoveWord, NodeId, NodePhase, Phase, PublishStatus, RekeyedVault,
+    Removal, RoundEnd, SwitchOffRefused, SwitchOn, SwitchedOn, SwitchedOnVault, SyncHint, TakePart,
     TakeUpRefused, VaultId, VaultSyncWanted, VerbError,
 };
 
@@ -66,6 +66,34 @@ async fn b_names(p: &Pair, v: &VaultId, fleet_vault: FleetVaultId) {
         }])
         .await
         .expect("desired");
+}
+
+/// While its node is bound again, a device is told to ask again: it isn't
+/// told it isn't enrolled, as its keys are only read with the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_whose_node_is_bound_again_is_to_ask_again() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let service = &p.b.service;
+    assert_eq!(once_read(|| service.switched_off()).await, Ok(vec![]));
+
+    let faults = p.b.faults();
+    faults.hang_bind.store(true, Ordering::SeqCst);
+    net.lose(p.b.node().expect("bound"));
+    until("the next node to be binding", || {
+        service.node_status().phase == NodePhase::Binding
+    })
+    .await;
+    assert_eq!(
+        service.switched_off().await,
+        Err(VerbError::FleetUnread),
+        "from the account as last read"
+    );
+    assert_eq!(service.switched_on().await, Err(VerbError::FleetUnread));
+
+    faults.hang_bind.store(false, Ordering::SeqCst);
+    until("the next node", || p.b.node().is_some()).await;
+    assert_eq!(once_read(|| service.switched_off()).await, Ok(vec![]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -29,6 +29,10 @@ pub const SAFETY_TICK: Duration = Duration::from_mins(5);
 pub const BACKOFF_INITIAL: Duration = Duration::from_secs(2);
 /// The longest retry delay.
 pub const BACKOFF_MAX: Duration = Duration::from_mins(5);
+/// How long a node has to last for its loss to be taken as a first one, and
+/// another bound at once. Longer than [`BACKOFF_MAX`], so that one that
+/// keeps being lost goes on being spaced out.
+pub const NODE_STEADY_AFTER: Duration = Duration::from_mins(10);
 /// How long network changes are gathered before the core acts on them.
 pub const NETWORK_DEBOUNCE: Duration = Duration::from_secs(3);
 /// How many merges one device's copies may cost in a burst.
@@ -193,6 +197,7 @@ pub struct Tunables {
     pub safety_tick: Duration,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
+    pub node_steady_after: Duration,
     pub network_debounce: Duration,
     pub derive_burst: u32,
     pub derive_refill: Duration,
@@ -248,6 +253,7 @@ impl Default for Tunables {
             safety_tick: SAFETY_TICK,
             backoff_initial: BACKOFF_INITIAL,
             backoff_max: BACKOFF_MAX,
+            node_steady_after: NODE_STEADY_AFTER,
             network_debounce: NETWORK_DEBOUNCE,
             derive_burst: DERIVE_BURST,
             derive_refill: DERIVE_REFILL,

@@ -208,7 +208,7 @@ impl<B: TransportBinder> Actor<B> {
         request: &TakeUpRequest,
     ) -> Result<SealedFactors, VerbError> {
         let (vault, sealed) = self.sealed_to_take_up(read, request, None)?;
-        let (_, me) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (_, me) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         if vault.had_by(&me.device_id())
             && let Some(password) = &sealed.password
         {
@@ -266,7 +266,7 @@ impl<B: TransportBinder> Actor<B> {
                 TakeUp::Rekey(_) => self.read_to_take_up()?,
             };
             self.sealed_to_take_up(&read, &request, None)?;
-            let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+            let (transport, _) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
             let synced_doc = if request.take_up == TakeUp::Rekey(MoveWord::Proof) {
                 self.synced_doc(&request.vault)
             } else {
@@ -444,7 +444,7 @@ impl<B: TransportBinder> Actor<B> {
         if let TakeUp::Rekey(MoveWord::User(vouch)) = request.take_up {
             // What that device sealed, and no other's; nor this one's own,
             // which is never offered.
-            let (_, me) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+            let (_, me) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
             return self
                 .secrets_by_sealer(read, vault, &request.vault_key, |mut opened| {
                     Iterator::find(&mut opened, |(sealer, _)| {
@@ -472,7 +472,7 @@ impl<B: TransportBinder> Actor<B> {
         let moved = self
             .indexed_elsewhere(&read, vault, doc)
             .ok_or(RekeyRefused::NotMovedOn)?;
-        let (_, me) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (_, me) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         // This device's own code is on the screen that asks for it.
         let from: Vec<_> = self.secrets_by_sealer(&read, moved, vault_key, |opened| {
             opened
@@ -537,8 +537,8 @@ impl<B: TransportBinder> Actor<B> {
         vault_key: &DeviceVaultKey,
         pick: impl FnOnce(&mut dyn Iterator<Item = (FleetDeviceId, OpenedSecrets)>) -> T,
     ) -> Result<T, VerbError> {
-        let (transport, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
-        self.enrolment_in(read).ok_or(VerbError::NotEnrolled)?;
+        let (transport, device) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
+        self.enrolment_in(read).ok_or_else(|| self.not_enrolled())?;
         let mut opened = vault.opened_by_sealer(&read.view.devices, &device, vault_key, |ticket| {
             transport.write_access(ticket)
         });

@@ -308,6 +308,8 @@ pub struct Faults {
     pub fail_set_entry_in_after: Mutex<Option<(DocId, usize)>>,
     /// Opens fail while set.
     pub fail_open: AtomicBool,
+    /// Binding a node waits while set.
+    pub hang_bind: AtomicBool,
     /// Creates and joins wait while set.
     pub hang_pairing: AtomicBool,
     /// Listings wait while set.
@@ -816,6 +818,7 @@ impl TransportBinder for FakeBinder {
             if faults.offline.load(Ordering::SeqCst) {
                 return Err(TransportError::Offline);
             }
+            hang_while(&faults.hang_bind).await;
             let node = NodeId(*blake3::hash(secret.expose()).as_bytes());
             {
                 let mut state = lock(&net.0);

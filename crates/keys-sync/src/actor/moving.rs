@@ -400,7 +400,7 @@ impl<B: TransportBinder> Actor<B> {
         let token = self.next_generation();
         let read = match self.enrolled() {
             Some(_) => self.read_for_move(request.removal_set()),
-            None => Err(VerbError::NotEnrolled),
+            None => Err(self.not_enrolled()),
         };
         let Some(account) = self.account.as_mut() else {
             return refuse(reply, VerbError::NoAccount);
@@ -419,7 +419,7 @@ impl<B: TransportBinder> Actor<B> {
             }
         }
         let Some(ctx) = self.move_ctx() else {
-            return refuse(reply, VerbError::NotEnrolled);
+            return refuse(reply, self.not_enrolled());
         };
         let old = match read {
             Ok(old) => old,

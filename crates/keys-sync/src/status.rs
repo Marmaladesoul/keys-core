@@ -27,7 +27,8 @@ pub enum WaitReason {
     NotEnrolled,
     /// The network can't be reached.
     Offline,
-    /// Binding the node failed.
+    /// Binding the node failed, or nodes keep being lost soon after they
+    /// are bound.
     BindFailed,
     /// Opening the vault's document failed.
     OpenFailed,
