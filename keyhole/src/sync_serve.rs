@@ -210,8 +210,8 @@ const PASSWORD_DIFFERS: &str = "took part (password differs)";
 /// reports a changed status.
 const TICK: Duration = Duration::from_millis(100);
 /// How long without a new read of the account counts as quiet: longer than
-/// the core leaves between two reads, so what arrived just after one has been
-/// read too.
+/// the core ever leaves between two reads, so what arrived just after one has
+/// been read too.
 const ACCOUNT_QUIET: Duration = FLEET_READ_INTERVAL.saturating_add(Duration::from_secs(1));
 /// How long a joiner waits for the creator's ticket.
 const TICKET_WAIT: Duration = Duration::from_secs(60);

@@ -6,7 +6,7 @@
 # A, B and C sync a throwaway keyfile vault, indexed in their account. B and
 # C each merge an edit of A's, so each writes in the account by itself a
 # while after it saves: B first, so that A has just read the account when
-# C's write reaches it. C is killed a second after its write. A holds the
+# C's write reaches it. C is killed a second after its write reaches A. A holds the
 # contents of all the account's entries all the same, and D, which joins
 # through A alone, reads the account in full and indexes a vault of its own.
 
@@ -20,15 +20,13 @@ CLAIM_WAIT_SECS=60
 # the 5 s the service leaves between two reads of the account in the long
 # run (FLEET_READ_INTERVAL).
 SAVES_APART_SECS=2
-# Long enough to publish a copy just saved.
-PUBLISH_SECS=10
 
 three_members
 
-# writes <name>: how many entries the run has written itself, in any
-# document.
-writes() {
-    grep -c "replica event: LocalInsert" "$WORK/$1.diag" || true
+# arrivals <name>: how many entries have reached the run from other devices,
+# in any document, whether or not it has their contents.
+arrivals() {
+    grep -c "replica event: RemoteInsert" "$WORK/$1.diag" || true
 }
 
 # ── B and C merge A's edit, and B saves first ───────────────────────────────
@@ -49,18 +47,15 @@ await b "^serve: saved$"
 sleep "$SAVES_APART_SECS"
 rm "$WORK/c.unsaved"
 await c "^serve: saved$"
-# Past the copy C publishes at once, so that its next write is the one it
-# makes by itself.
-sleep "$PUBLISH_SECS"
-before="$(writes c)"
 
 # ── A reads B's write; C writes, and goes off at once ───────────────────────
 never a "^fleet: copy up-to-date elsewhere=true$"
 SYNC_WAIT_SECS=$CLAIM_WAIT_SECS await a "^fleet: copy up-to-date elsewhere=true$"
+before="$(arrivals a)"
 waited=0
-until [ "$(writes c)" -gt "$before" ]; do
+until [ "$(arrivals a)" -gt "$before" ]; do
     if [ "$waited" -ge $((SYNC_WAIT_SECS * 10)) ]; then
-        echo "FAIL(setup): C never wrote in the account by itself"; dump; exit 1
+        echo "FAIL(setup): nothing C wrote reached A after B's write"; dump; exit 1
     fi
     sleep 0.1
     waited=$((waited + 1))
@@ -73,7 +68,7 @@ stop a
 stop b
 held="$("$KEYHOLE" fleet-missing-content "$A")"
 grep -qE "^missing-content: entries=[0-9]+ missing=0$" <<<"$held" \
-    || { echo "FAIL: A never fetched what C wrote before it went off"; echo "$held"; dump; exit 1; }
+    || { echo "FAIL: A hasn't what C wrote before it went off"; echo "$held"; dump; exit 1; }
 echo "ok: C went off right after its write, and A has it"
 
 # ── D joins through A, the others still off ─────────────────────────────────
