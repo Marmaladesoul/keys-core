@@ -1120,6 +1120,29 @@ impl From<FetchFailure> for SyncError {
     }
 }
 
+/// Why a join failed, for callers that act on the reason.
+#[derive(Debug)]
+pub(crate) enum JoinFailure {
+    /// No sync round succeeded before the deadline: no peer was reached, or
+    /// none reached holds the doc.
+    Unanswered(SyncError),
+    Failed(SyncError),
+}
+
+impl From<SyncError> for JoinFailure {
+    fn from(e: SyncError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<JoinFailure> for SyncError {
+    fn from(f: JoinFailure) -> Self {
+        match f {
+            JoinFailure::Unanswered(e) | JoinFailure::Failed(e) => e,
+        }
+    }
+}
+
 /// Why a write failed, for callers that act on the reason.
 #[derive(Debug)]
 pub(crate) enum PutFailure {
@@ -2385,7 +2408,7 @@ impl IrohNode {
         also: Vec<EndpointAddr>,
         policy: DownloadPolicy,
         deadline: Duration,
-    ) -> Result<(String, DocEvents)> {
+    ) -> std::result::Result<(String, DocEvents), JoinFailure> {
         let DocTicket { capability, nodes } = ticket
             .parse()
             .context("parse doc ticket")
@@ -2471,7 +2494,7 @@ impl IrohNode {
         policy: DownloadPolicy,
         nodes: Vec<EndpointAddr>,
         first_round_wait: Option<Duration>,
-    ) -> Result<(JoinedDoc, DocEvents)> {
+    ) -> std::result::Result<(JoinedDoc, DocEvents), JoinFailure> {
         doc.set_download_policy(policy.into_iroh())
             .await
             .context("set download policy")
@@ -2495,7 +2518,7 @@ impl IrohNode {
         doc: &Doc,
         nodes: Vec<EndpointAddr>,
         first_round_wait: Option<Duration>,
-    ) -> Result<DocEvents> {
+    ) -> std::result::Result<DocEvents, JoinFailure> {
         // Subscribed before the sync starts, so no round finishes unseen.
         let first_round = match first_round_wait {
             Some(deadline) => Some((deadline, subscribe_events(doc).await?)),
@@ -2516,12 +2539,12 @@ impl IrohNode {
 /// Wait up to `deadline` for a sync round to succeed. A failed round (a
 /// ticket peer that can't be reached, or that doesn't hold the doc) says
 /// nothing about the others, and its peer is re-dialled (see
-/// [`watch_redial`]), so the wait goes on; if none succeeds, the error
-/// names the last failure.
+/// [`watch_redial`]), so the wait goes on; if none succeeds, the join is
+/// unanswered, and the error names the last failure.
 async fn wait_for_first_round(
     events: &mut (impl Stream<Item = anyhow::Result<LiveEvent>> + Unpin),
     deadline: Duration,
-) -> Result<()> {
+) -> std::result::Result<(), JoinFailure> {
     let give_up_at = tokio::time::Instant::now() + deadline;
     let mut last_failure = None;
     loop {
@@ -2532,21 +2555,24 @@ async fn wait_for_first_round(
             },
             Ok(Some(Ok(_))) => {} // ignore non-sync events while waiting
             Ok(Some(Err(e))) => {
-                return Err(SyncError::from(e.context("sync stream")));
+                return Err(SyncError::from(e.context("sync stream")).into());
             }
             Ok(None) => {
                 return Err(SyncError::Generic(
                     "doc event stream ended before initial sync".into(),
-                ));
+                )
+                .into());
             }
             Err(_) => {
                 let after = deadline.as_secs();
-                return Err(SyncError::Generic(match last_failure {
-                    Some(reason) => format!(
-                        "initial sync timed out after {after}s; the last round failed: {reason}"
-                    ),
-                    None => format!("initial sync timed out after {after}s"),
-                }));
+                return Err(JoinFailure::Unanswered(SyncError::Generic(
+                    match last_failure {
+                        Some(reason) => format!(
+                            "initial sync timed out after {after}s; the last round failed: {reason}"
+                        ),
+                        None => format!("initial sync timed out after {after}s"),
+                    },
+                )));
             }
         }
     }
@@ -3432,6 +3458,9 @@ mod tests {
             .await
             .expect_err("no round succeeded");
         assert_eq!(started.elapsed(), FIRST_ROUND_DEADLINE);
+        let JoinFailure::Unanswered(err) = err else {
+            panic!("not taken as unanswered: {err:?}");
+        };
         assert!(err.to_string().contains("NotFound"), "{err}");
     }
 
@@ -3440,7 +3469,21 @@ mod tests {
         let err = wait_for_first_round(&mut then_open(Vec::new()), FIRST_ROUND_DEADLINE)
             .await
             .expect_err("no round finished");
+        let JoinFailure::Unanswered(err) = err else {
+            panic!("not taken as unanswered: {err:?}");
+        };
         assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    /// The doc's events ending is no peer's silence: waiting for one to come
+    /// back wouldn't help.
+    #[tokio::test(start_paused = true)]
+    async fn a_join_whose_events_end_is_not_unanswered() {
+        let mut events = n0_future::stream::empty();
+        let err = wait_for_first_round(&mut events, FIRST_ROUND_DEADLINE)
+            .await
+            .expect_err("no round finished");
+        assert!(matches!(err, JoinFailure::Failed(_)), "{err:?}");
     }
 
     /// The doc a [`TestWatch`] stands for. No doc has this id.

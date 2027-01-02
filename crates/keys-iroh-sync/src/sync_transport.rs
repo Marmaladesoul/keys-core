@@ -38,7 +38,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::node::{
     BLOB_GC_INTERVAL, BindFailure, DocEvents, FETCH_BLOB_DEADLINE, FIRST_ROUND_DEADLINE,
-    FetchFailure, FetchReach, IrohNode, Network, NodeDirs, Opened, PutFailure, RoundOutcome,
+    FetchFailure, FetchReach, IrohNode, JoinFailure, Network, NodeDirs, Opened, PutFailure,
+    RoundOutcome,
 };
 use crate::policy::DownloadPolicy;
 
@@ -269,7 +270,15 @@ impl IrohTransport {
             .node
             .join_doc_events(ticket.to_string(), also, download_nothing(), deadline)
             .await
-            .map_err(|e| self.failed("joining a doc", &e))?;
+            .map_err(|failure| match failure {
+                JoinFailure::Unanswered(e) if !self.is_gone() => {
+                    tracing::debug!(error = %e, "a join nobody answered");
+                    TransportError::ContentUnavailable
+                }
+                JoinFailure::Unanswered(e) | JoinFailure::Failed(e) => {
+                    self.failed("joining a doc", &e)
+                }
+            })?;
         self.pump(namespace, Some(events)).await?;
         Ok(DocId(*namespace.as_bytes()))
     }
