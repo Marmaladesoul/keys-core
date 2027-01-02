@@ -2182,7 +2182,7 @@ dependencies = [
 [[package]]
 name = "iroh-docs"
 version = "0.101.0"
-source = "git+https://github.com/n0-computer/iroh-docs?rev=1aca659cb57e0cd5ae22f072584931b203c09761#1aca659cb57e0cd5ae22f072584931b203c09761"
+source = "git+https://github.com/Marmaladesoul/iroh-docs?rev=508350902fdaed34556d991e85ff27967f6ebecb#508350902fdaed34556d991e85ff27967f6ebecb"
 dependencies = [
  "anyhow",
  "async-channel",

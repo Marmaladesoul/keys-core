@@ -1443,9 +1443,9 @@ async fn a_new_peer_joins_through_a_fetch_only_peer_while_the_writer_is_offline(
             // This wait steps around a fault, which this test doesn't cover.
             // The newcomer can finish the join's round well before the
             // fetch-only peer notes its end, and until then that peer refuses
-            // another. iroh-docs goes on counting the refused dial as running,
-            // so a write made in that gap, before the two are gossip
-            // neighbours, isn't delivered until something else delivers it.
+            // another. iroh-docs doesn't repeat the refused dial, so a write
+            // made in that gap, before the two are gossip neighbours, isn't
+            // delivered until something else delivers it.
             // However the round ends for that peer, it then accepts a new one.
             let _ = tokio::time::timeout(
                 MESH_MEETING_WAIT,
