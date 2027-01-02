@@ -30,6 +30,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use chrono::SubsecRound;
 use keepass_core::CompositeKey;
 use keepass_core::format::{KdfParams, Version};
 use keepass_core::kdbx::{HeaderRead, Kdbx, Unlocked};
@@ -152,6 +153,9 @@ pub struct MergeStats {
     /// so it would otherwise be an invisible `Applied`-with-zero-counts. (The
     /// name predates the fold.)
     pub history_pruned: usize,
+    /// Whether the vault's own settings (name, recycle bin, history caps, …)
+    /// took a value from the other copy.
+    pub settings_updated: bool,
 }
 
 /// Outcome of a successful
@@ -186,7 +190,7 @@ pub enum ParkConflictsResult {
         parked: ParkedConflictsSummary,
         /// Whether the merged local state now differs from what the
         /// ingested file holds (by content digest — the convergence
-        /// oracle). `true` ⇒ the local side carries content the disk
+        /// oracle — and the vault settings). `true` ⇒ the local side carries content the disk
         /// peer lacks, and — the file peer having no other transport —
         /// the client should write the projection back. `false` ⇒ the
         /// ingest was one-way (disk already holds everything local
@@ -987,7 +991,7 @@ pub(crate) fn swap_entry_in_tree(
 ///
 /// **Write-back contract:** a client saves the KDBX from the advanced
 /// projection on `Applied { needs_write_back: true }` — and ONLY then. A
-/// digest-equal ingest (`needs_write_back: false`) means the disk file
+/// ingest of a file equal by digest and by settings (`needs_write_back: false`) means the disk file
 /// already holds everything local does; rewriting it churns the file's
 /// mtime for every other watcher, and between two rewrite-on-ingest
 /// clients (two clients sharing a vault over syncthing/rsync) would
@@ -1423,7 +1427,7 @@ fn ingest_kdbx_as_owner(
     let settled = outcome.conflicted.is_empty() && outcome.left_for_peer.is_empty();
 
     // Loop-safety discriminator: only an advanced local side (a non-empty
-    // `auto_merged`, `added`, `deleted`, `moved`, or `history_pruned`) is
+    // `auto_merged`, `added`, `deleted`, `moved`, `history_pruned` or `meta_updated`) is
     // something to save. A held conflict advanced nothing → NoChange → no save
     // → no re-push → the loop never starts. The badge reads the owner rows
     // directly, so `conflicted` does NOT make this `Applied`. A propagated
@@ -1442,7 +1446,8 @@ fn ingest_kdbx_as_owner(
         && outcome.groups_updated.is_empty()
         && outcome.groups_moved.is_empty()
         && outcome.groups_deleted.is_empty()
-        && outcome.history_pruned.is_empty());
+        && outcome.history_pruned.is_empty()
+        && !outcome.meta_updated);
     if !local_advanced {
         // Nothing came in, but the vault FILE may still hold less than the
         // mirror: an older copy put back underneath it (a sync tool or a
@@ -1469,7 +1474,8 @@ fn ingest_kdbx_as_owner(
             leave_out(&mut local_vault.root, &outcome.conflicted);
             leave_out(&mut remote_vault.root, &outcome.conflicted);
             shortfall.held_in_part = crate::ingest::held_in_part(&local_vault, &remote_vault);
-            let lacks_more = copies_differ(&local_vault, &remote_vault)?;
+            let lacks_more = copies_differ(&local_vault, &remote_vault)?
+                || lacks_settings(&remote_vault.meta, &local_vault.meta);
             if clean && lacks_more {
                 result = ParkConflictsResult::Applied {
                     applied: MergeStats::default(),
@@ -1495,6 +1501,7 @@ fn ingest_kdbx_as_owner(
         groups_moved: outcome.groups_moved.len(),
         groups_deleted: outcome.groups_deleted.len(),
         history_pruned: outcome.history_pruned.len(),
+        settings_updated: outcome.meta_updated,
     };
     let parked = parked_summary(&outcome.conflicted);
 
@@ -1518,7 +1525,9 @@ fn ingest_kdbx_as_owner(
             .iter()
             .any(|id| outcome.landed_from_held.contains(id));
         (
-            copies_differ(&local_vault, &remote_vault)? || only_copy,
+            copies_differ(&local_vault, &remote_vault)?
+                || only_copy
+                || lacks_settings(&remote_vault.meta, &local_vault.meta),
             FileShortfall { held_in_part },
         )
     } else {
@@ -1548,6 +1557,25 @@ fn parked_summary(conflicted: &[uuid::Uuid]) -> ParkedConflictsSummary {
         entries_with_parked_conflict: conflicted.iter().map(uuid::Uuid::to_string).collect(),
         ..Default::default()
     }
+}
+
+/// Would merging `mirror`'s vault settings into `file`'s change them? The
+/// convergence digest leaves most of them out (name, history caps, …). Dates
+/// are compared to the second, all that a file holds.
+fn lacks_settings(file: &keepass_core::model::Meta, mirror: &keepass_core::model::Meta) -> bool {
+    let mut merged = file.clone();
+    keepass_merge::merge_meta_scalars(&mut merged, mirror);
+    for date in [
+        &mut merged.database_name_changed,
+        &mut merged.database_description_changed,
+        &mut merged.default_username_changed,
+        &mut merged.recycle_bin_changed,
+        &mut merged.settings_changed,
+        &mut merged.master_key_changed,
+    ] {
+        *date = date.map(|at| at.trunc_subsecs(0));
+    }
+    merged != *file
 }
 
 /// Do two copies of the vault hold different content, by the convergence digest?

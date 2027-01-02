@@ -1030,6 +1030,31 @@ impl Engine {
         Ok(())
     }
 
+    /// The tail of a re-key, after `save_inner` has written the file, projected
+    /// at `seq_at_start`, and recorded it: take up the dates the re-key put in
+    /// that file's `meta`. Left out of the mirror, they'd come in with the next
+    /// copy of the file it reads, and it would owe the file a write for what
+    /// came from it. The watermark moves past them only if nothing else has
+    /// changed the mirror since the projection, as in
+    /// [`Self::settle_new_file`].
+    pub(crate) fn record_rekey_stamps(
+        &mut self,
+        meta: &keepass_core::model::Meta,
+        seq_at_start: i64,
+    ) -> Result<(), EngineError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let still_holds = crate::PersistenceState::read(&tx)?.mutation_seq == seq_at_start;
+        crate::meta::write_rekey_stamps(&tx, meta)?;
+        if still_holds {
+            let settled = crate::PersistenceState::read(&tx)?.mutation_seq;
+            write_persisted_seq(&tx, settled)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Mark the mirror as owing its file a write, for content the file turned
     /// out to lack though the mirror had been saved. In the watermark, so that
     /// it outlives this engine, and an ingest refuses to replace the mirror
