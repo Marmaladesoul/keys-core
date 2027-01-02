@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use keys_account::Roster;
 use keys_account::fleet::{
-    AccountFull, CurrentPassword, FleetRecord, HeadHash, PersonId, SwitchIntent,
+    AccountFull, CurrentPassword, FleetRecord, HeadHash, PersonId, RecoveryChangeId, SwitchIntent,
     SwitchIntentRefused,
 };
 use keys_account::friendship::FriendshipPlace;
@@ -911,9 +911,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// ([`VerbError::MoveInFlight`]). A replacement cut short is held in
     /// memory only: after a restart, asking again plans another new
     /// document (the first stays closed in the store), unless the old
-    /// document already names the first, which this device then follows;
-    /// the old identity key's tombstones are then never written to the old
-    /// document.
+    /// document already names the first, which this device then follows (a
+    /// new recovery code the old one didn't sign, once its user says yes
+    /// here too: [`Self::follow_new_recovery_code`]); the old identity key's
+    /// tombstones are then never written to the old document.
     ///
     /// # Errors
     /// As [`Self::remove_device`] (with [`VerbError::FleetUnread`] until
@@ -930,6 +931,35 @@ impl<B: TransportBinder> SyncService<B> {
         request: LostOrStolen,
     ) -> Result<FleetMove, RemoveDeviceError> {
         self.run_move(Asked::LostOrStolen(Box::new(request))).await
+    }
+
+    /// The user's `yes` on this device to a new recovery code the old one
+    /// didn't sign, the one [`crate::AccountStatus::new_recovery_code`] asked
+    /// about when they answered, and no other: this device
+    /// then follows it as it does any move, which
+    /// [`crate::AccountStatus::moved`] reports. A user-present act. The yes
+    /// is kept until the process ends, and asked for again after that.
+    ///
+    /// Returning `Ok` is not having followed: that waits for a read that
+    /// missed nothing and for a device that has the new document open, which
+    /// the one that made the change has only once it named the move. Another
+    /// replacement of the account's keys may still outrank the change.
+    ///
+    /// # Errors
+    /// [`RemovalRefused::MovedOn`](keys_account::fleet::RemovalRefused::MovedOn)
+    /// if no change that waits here and keeps this device is the one `yes` is
+    /// to (read the status again); [`VerbError::FleetUnread`] before the account's first read (ask
+    /// again); [`VerbError::NodeUnavailable`], [`VerbError::NoAccount`],
+    /// [`VerbError::NotEnrolled`] or [`VerbError::ShutDown`].
+    pub async fn follow_new_recovery_code(
+        &self,
+        yes: RecoveryChangeId,
+    ) -> Result<(), RemoveDeviceError> {
+        let (reply, answer) = oneshot::channel();
+        self.inputs
+            .send(Input::FollowNewRecoveryCode { yes, reply })
+            .map_err(|_| VerbError::ShutDown)?;
+        answer.await.unwrap_or(Err(VerbError::ShutDown.into()))
     }
 
     async fn run_move(&self, request: Asked) -> Result<FleetMove, RemoveDeviceError> {

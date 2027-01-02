@@ -78,7 +78,8 @@ use std::sync::Arc;
 use keys_account::fleet::{
     self, CodeAuthority, FleetRecord, FleetView, FollowedSuccessor, LeftOutVault, LostOrStolenPlan,
     MAX_FLEET_TICKET_BYTES, MovedFrom, NewAccount, NewFleet, NewRecovery, NotTheOldDocument,
-    RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
+    RecoveryChangeId, RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover,
+    SuccessorRefused, VaultId,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_account::{DeviceEnrolment, WriteAccess, next_sequence};
@@ -93,7 +94,7 @@ use crate::backup::{AccountKeysReplacement, BackupKey, code_link_generation};
 #[cfg(doc)]
 use crate::fleet::FleetReplacementAuthority;
 use crate::fleet::{FleetKey, SealedFleetEntry, vault_id};
-use crate::new_recovery_code::{CheckedRecoveryCode, NewRecoveryCodeYes};
+use crate::new_recovery_code::{CheckedRecoveryCode, NewRecoveryCodeAsks};
 use crate::pairing::{PairingAccountKeys, kem_public_or};
 use crate::vault_secrets::new_factors;
 
@@ -1028,28 +1029,42 @@ impl FleetSuccession {
             .into())
     }
 
+    /// The new recovery code this read asks this device's (`me`) user about,
+    /// if one waits for a yes and nothing outranks it.
+    #[must_use]
+    pub fn new_recovery_code_asks(&self, me: Arc<DeviceSyncKeys>) -> Option<NewRecoveryCodeAsks> {
+        self.view
+            .recovery_change_asks(&me.inner.device_id())
+            .map(Into::into)
+    }
+
     /// As [`Self::follow`], and following a change of the account's recovery
     /// code too, for a caller that stores the new recovery key
     /// ([`FollowedFleet::new_recovery`]). One the old code signed is
     /// followed locked or not, without a `yes`. One it didn't waits for the
-    /// user's `yes` to it here. Any other replacement of the account's keys
-    /// outranks it, and is followed without one; Remove Device doesn't, and
-    /// waits behind it.
+    /// user's `yes` to it here: the [`NewRecoveryCodeAsks::change`] they were
+    /// asked about ([`Self::new_recovery_code_asks`]). Any other replacement
+    /// of the account's keys outranks it, and is followed without one; Remove
+    /// Device doesn't, and waits behind it.
     ///
     /// # Errors
-    /// As [`Self::follow`], and [`AccountFfiError::FleetSuccessorNeedsYes`]
+    /// As [`Self::follow`]; [`AccountFfiError::InvalidKeyLength`] for a `yes`
+    /// that isn't a change; and [`AccountFfiError::FleetSuccessorNeedsYes`]
     /// if a change waits for a yes and `yes` isn't to one waiting here: ask,
     /// and until then stay, syncing nothing.
     pub fn follow_move(
         &self,
         accepted_epoch: u64,
         me: Arc<DeviceSyncKeys>,
-        yes: Option<Arc<NewRecoveryCodeYes>>,
+        yes: Option<Vec<u8>>,
     ) -> Result<FollowedFleet, AccountFfiError> {
-        let yes = yes.as_deref().map(NewRecoveryCodeYes::inner);
+        let yes = yes
+            .map(|change| key32(&change))
+            .transpose()?
+            .map(RecoveryChangeId::of);
         Ok(self
             .view
-            .open_move(accepted_epoch, &me.inner, yes, write_access)?
+            .open_move(accepted_epoch, &me.inner, yes.as_ref(), write_access)?
             .into())
     }
 

@@ -40,6 +40,7 @@ pub mod enrolment;
 pub mod fleet;
 pub mod friendship;
 pub mod recovery_code;
+mod short_code;
 mod signature;
 pub mod statement;
 mod ticket;

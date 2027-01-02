@@ -116,7 +116,7 @@ pub use merge::{
     IconDeltaFfi, ResolutionFfi, SettledPartFfi,
 };
 pub use new_recovery_code::{
-    CheckedRecoveryCode, NewRecoveryCode, NewRecoveryCodeError, NewRecoveryCodeYes,
+    CheckedRecoveryCode, NewRecoveryCode, NewRecoveryCodeAsks, NewRecoveryCodeError,
 };
 #[cfg(feature = "pairing-test-clock")]
 pub use pairing::PairingTestClock;

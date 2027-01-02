@@ -37,13 +37,12 @@ use keys_ffi::keys_iroh_sync::{DownloadPolicy, write_ticket_document};
 use keys_ffi::{
     AccountFfiError, CheckedRecoveryCode, DeviceVaultKey, FleetKey, FleetReadResult,
     FleetRecordInput, FleetRemovalPlan, FleetRemovalRace, FollowedFleet, NewRecoveryCode,
-    NewRecoveryCodeError, NewRecoveryCodeYes, PairingAccountKeys, RekeyedVaultInput,
-    SealedFleetBatch, generate_keyfile, generate_pairing_account,
+    PairingAccountKeys, RekeyedVaultInput, SealedFleetBatch, generate_keyfile,
+    generate_pairing_account,
 };
 
 use crate::account::{
-    ACCOUNT_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE, describe_check, read,
-    write_secret,
+    ACCOUNT_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE, read, write_secret,
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, signed_epoch_records, unhex};
 use crate::account_pair::{
@@ -1122,6 +1121,12 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
         removed.join(",")
     );
     let view = new.read(&me).await?;
+    if options.new_recovery_code.is_some() {
+        println!(
+            "{who}: shows the new recovery code's characters={}",
+            new_account.new_recovery_code_characters()
+        );
+    }
     store_fleet(dir, &new, plan.epoch())?;
     print_view(who, &view, &names, &me_id);
     let serving = RemoveOptions {
@@ -1338,9 +1343,9 @@ pub struct FollowOptions<'a> {
     pub locked: bool,
     /// Vaults, by name, that the new document no longer has.
     pub written_off: &'a [String],
-    /// The file the new recovery code is on, as the user types it here: the
-    /// yes to a change of the code.
-    pub new_recovery_code: Option<&'a Path>,
+    /// The user says yes to the change of the recovery code this device asks
+    /// about.
+    pub yes: bool,
     /// Waits to be asked about a change of the recovery code rather than for
     /// a move it can follow, and stays.
     pub asks: bool,
@@ -1357,7 +1362,7 @@ pub async fn follow(dir: &Path, options: &FollowOptions<'_>) -> Result<()> {
         serving,
         locked,
         written_off,
-        new_recovery_code,
+        yes,
         asks,
     } = *options;
     let names = Names::load(dir)?;
@@ -1367,14 +1372,11 @@ pub async fn follow(dir: &Path, options: &FollowOptions<'_>) -> Result<()> {
     let accepted = read_epoch(dir)?;
     let mut old = Fleet::open(dir)?;
     rejoin_old(&me, &old, rendezvous).await?;
-    // The device making the new code has written it down by now.
-    let yes = new_recovery_code
-        .map(|paper| say_yes(dir, who, paper))
-        .transpose()?
-        .flatten();
     let follow = |view: &FleetReadResult| {
+        let asked = || view.succession.new_recovery_code_asks(me.sync_keys.clone());
+        let change = yes.then(asked).flatten().map(|asks| asks.change);
         view.succession
-            .follow_move(accepted, me.sync_keys.clone(), yes.clone())
+            .follow_move(accepted, me.sync_keys.clone(), change)
     };
     if asks {
         let view = read_until(&me, &mut old, &names, "a new recovery code", |view| {
@@ -1382,6 +1384,7 @@ pub async fn follow(dir: &Path, options: &FollowOptions<'_>) -> Result<()> {
         })
         .await?;
         print_view(who, &view, &names, me.device_id());
+        print_characters_asked(who, &me, &view);
         println!("{who}: asks about a new recovery code, and stays");
         store_fleet(dir, &old, accepted)?;
         return finish_as(&me, rendezvous, serving, STAYED).await;
@@ -1390,13 +1393,14 @@ pub async fn follow(dir: &Path, options: &FollowOptions<'_>) -> Result<()> {
     // written together, and sync across one by one. A change that waited for
     // the user's yes removes nobody in the old document.
     let old_read = read_until(&me, &mut old, &names, "a successor it opens", |view| {
-        (yes.is_some() || !view.removed.is_empty()) && follow(view).is_ok()
+        (yes || !view.removed.is_empty()) && follow(view).is_ok()
     })
     .await?;
     print_view(who, &old_read, &names, me.device_id());
     if locked {
         println!("{who}: locked");
     }
+    print_characters_asked(who, &me, &old_read);
     let followed = follow(&old_read)?;
     let ticket = String::from_utf8(followed.ticket.clone())?;
     let doc = me.node.join_doc(ticket, nothing_downloaded()).await?;
@@ -1473,16 +1477,10 @@ pub async fn follow(dir: &Path, options: &FollowOptions<'_>) -> Result<()> {
     finish(&me, rendezvous, serving).await
 }
 
-/// The user's yes on `who`'s device by the code on `paper`: `None`, said so,
-/// if it isn't a new one.
-fn say_yes(dir: &Path, who: &str, paper: &Path) -> Result<Option<Arc<NewRecoveryCodeYes>>> {
-    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    match NewRecoveryCodeYes::by_new_code(account, crate::backup::read_code(paper)?) {
-        Ok(yes) => Ok(Some(yes)),
-        Err(NewRecoveryCodeError::NotTheNewCode { check }) => {
-            println!("{who}: not a new recovery code: {}", describe_check(check));
-            Ok(None)
-        }
+/// Says the characters `view` asks `who`'s user to compare, if it asks.
+fn print_characters_asked(who: &str, me: &Device, view: &FleetReadResult) {
+    if let Some(asks) = view.succession.new_recovery_code_asks(me.sync_keys.clone()) {
+        println!("{who}: new recovery code characters={}", asks.characters);
     }
 }
 

@@ -135,7 +135,10 @@ use keys_pairing::{AccountPublicKeys, DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
 use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
-use super::replacement::{AccountReplacement, RecoveryChangeYes, SealedAccountKeys};
+use super::replacement::{
+    AccountReplacement, RecoveryChangeCharacters, RecoveryChangeId, ReplacementRank,
+    SealedAccountKeys,
+};
 use super::secrets::{EpochBinding, EpochChecks, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::enrolment::DeviceEnrolment;
@@ -1048,6 +1051,18 @@ impl std::fmt::Debug for FollowedSuccessor {
     }
 }
 
+/// A change of the recovery key asking this device's user for a yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryChangeAsks {
+    /// The change asked about: of several waiting, the highest-ranked. What
+    /// the user's yes names.
+    pub change: RecoveryChangeId,
+    /// What they compare with the device they made it on.
+    pub characters: RecoveryChangeCharacters,
+    /// Whether it keeps this device.
+    pub keeps_me: bool,
+}
+
 impl FleetView {
     /// The current devices that have said nothing of themselves in this
     /// document, ascending. Each says what it is as it follows the account
@@ -1151,14 +1166,14 @@ impl FleetView {
         &self,
         accepted_epoch: u64,
         me: &DeviceSyncKeys,
-        yes: Option<&RecoveryChangeYes>,
+        yes: Option<&RecoveryChangeId>,
         write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
     ) -> Result<FollowedSuccessor, SuccessorRefused> {
         let replacing = match self.replacing.as_deref() {
             Some(waiting) if waiting.needs_yes() => {
                 let said_yes = self
                     .waiting_changes()
-                    .filter(|change| yes.is_some_and(|yes| yes.is_to(change)));
+                    .filter(|change| change.change_id().as_ref() == yes);
                 Some(highest_replacement(said_yes).ok_or(SuccessorRefused::NeedsYes)?)
             }
             replacing => replacing.cloned(),
@@ -1214,6 +1229,52 @@ impl FleetView {
         self.account_records.iter().find_map(|record| match record {
             FleetRecord::BackupKey(binding) => Some(&**binding),
             _ => None,
+        })
+    }
+
+    /// The question this document has for the user of the device `me`: a
+    /// change of the recovery key that waits for a yes, and nothing that
+    /// outranks it.
+    #[must_use]
+    pub fn recovery_change_asks(&self, me: &DeviceId) -> Option<RecoveryChangeAsks> {
+        let asked = (self.replacing.as_ref()).filter(|change| change.needs_yes())?;
+        let change = asked.change_id()?;
+        Some(RecoveryChangeAsks {
+            change,
+            characters: change.characters(),
+            keeps_me: asked.names(me),
+        })
+    }
+
+    /// Whether `yes`, said on the device `me`, answers the question
+    /// ([`Self::recovery_change_asks`]): it is to a change waiting here that
+    /// keeps this device, the one asked about or one asked about before a
+    /// higher-ranked one came.
+    #[must_use]
+    pub fn is_answered(&self, me: &DeviceId, yes: &RecoveryChangeId) -> bool {
+        self.recovery_change_asks(me).is_some()
+            && self
+                .waiting_changes()
+                .any(|change| change.change_id().as_ref() == Some(yes) && change.names(me))
+    }
+
+    /// Whether a replacement of rank `rank`, to the document `doc_id` under
+    /// `key`, comes too late: another that ranks as high or higher has moved
+    /// the account on already. One the old identity key signed is outranked
+    /// by the recovery key's, and a change of the recovery key waiting for a
+    /// yes by either's ordinary one. Changes that wait have moved nobody on,
+    /// and the yes tells them apart, so one doesn't stop another.
+    #[must_use]
+    pub fn moved_on_past(
+        &self,
+        rank: ReplacementRank,
+        key: &FleetKey,
+        doc_id: &[u8; DOC_ID_BYTES],
+    ) -> bool {
+        self.replacing.as_deref().is_some_and(|other| {
+            !other.successor().names(key, doc_id)
+                && (other.rank() > rank
+                    || (other.rank() == rank && rank != ReplacementRank::NeedsYes))
         })
     }
 

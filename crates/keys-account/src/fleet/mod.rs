@@ -80,8 +80,8 @@ pub use people::{
 pub use read::{
     AccountAnchor, DeviceWord, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused,
     FleetSetting, FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState,
-    NotThatPerson, OpenedPassword, OpenedSecrets, PeopleIndex, PersonState, Refusal, RemovedPerson,
-    SpentInvite, SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
+    NotThatPerson, OpenedPassword, OpenedSecrets, PeopleIndex, PersonState, RecoveryChangeAsks,
+    Refusal, RemovedPerson, SpentInvite, SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, LeftDocument,
@@ -95,7 +95,8 @@ pub use removal::{
 };
 pub use replacement::{
     AccountReplacement, ChangeSigner, CodeAuthority, MAX_SURVIVORS, REPLACEMENT_EPOCH,
-    RecoveryChangeYes, ReplacementAuthority, ReplacementRank, ReplacementSigner, SealedAccountKeys,
+    RecoveryChangeCharacters, RecoveryChangeId, ReplacementAuthority, ReplacementRank,
+    ReplacementSigner, SealedAccountKeys,
 };
 pub use secrets::{
     EpochBinding, EpochChecks, HeldSecrets, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets,

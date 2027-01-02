@@ -42,7 +42,7 @@
 //! again under the new recovery key. One the recovery key being replaced
 //! signed ranks and counts as any other it signed. One only the old identity
 //! key signed waits for the user's word on each device
-//! ([`AccountReplacement::needs_yes`], [`RecoveryChangeYes`]), as every
+//! ([`AccountReplacement::needs_yes`], [`RecoveryChangeId`]), as every
 //! device holds that key and the change ends the one thing that outranks it:
 //! until then a device holds where it is, and the change removes nobody. It
 //! ranks below an ordinary replacement that key signed, so a user who says no
@@ -77,6 +77,10 @@
 //! sealed field an envelope of an account's stored
 //! form ([`SEALED_ACCOUNT_KEYS_BYTES`] long).
 
+use std::fmt;
+
+use crate::recovery_code::write_groups;
+use crate::short_code::{CHARACTERS, short_code};
 use crate::signature::Signature;
 use keys_pairing::backup::GENERATION_BYTES;
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES, KemPublic, KeyId};
@@ -326,30 +330,50 @@ impl ReplacementRank {
     }
 }
 
-/// The user's word, given on this device, that a change of the recovery key
-/// is their own: the new recovery code, typed here. The new recovery key
-/// signed the whole change, so the code proves which change is meant, and a
-/// change made by anyone without it can't be said yes to. This is the one
-/// place that decides what a yes has to prove.
+/// Which change of the recovery key: the new recovery key. That key signs the
+/// whole change, so nobody without the new code can make another by this id.
+/// The user's yes on a device is to one of these, and counts for no other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecoveryChangeYes {
-    recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES],
-}
+pub struct RecoveryChangeId([u8; RECOVERY_PUBLIC_KEY_BYTES]);
 
-impl RecoveryChangeYes {
-    /// A yes by the new recovery code, as typed on this device.
+impl RecoveryChangeId {
+    /// The change to the recovery key `new_recovery`.
     #[must_use]
-    pub fn by_new_code(typed: &RecoverySecret) -> Self {
-        Self {
-            recovery: typed.public_key(),
-        }
+    pub fn of(new_recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES]) -> Self {
+        Self(new_recovery)
     }
 
-    /// Whether it says yes to `change`, already found authorised
-    /// ([`AccountReplacement::is_authorised`]).
+    /// The new recovery key.
     #[must_use]
-    pub fn is_to(&self, change: &AccountReplacement) -> bool {
-        change.new_recovery() == Some(self.recovery)
+    pub fn as_bytes(&self) -> &[u8; RECOVERY_PUBLIC_KEY_BYTES] {
+        &self.0
+    }
+
+    /// What the user compares before saying yes.
+    #[must_use]
+    pub fn characters(&self) -> RecoveryChangeCharacters {
+        RecoveryChangeCharacters(short_code(CHARACTERS_LABEL, &[&self.0]))
+    }
+}
+
+/// What the characters are a hash of, before the new recovery key. A change
+/// to it changes every change's characters.
+const CHARACTERS_LABEL: &[u8] = b"keys recovery change v1";
+
+/// Twelve characters that say which change of the recovery key a device asks
+/// about, shown there and on the device that made it, as `XXXX-XXXX-XXXX`.
+///
+/// Not a secret. They prove something only beside the device that made the
+/// change: every device asked shows the same ones, whoever made it. They are
+/// made from the new recovery key alone, which that device holds itself:
+/// anything it read in the account's documents, another device of the
+/// account could have written there to choose what it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryChangeCharacters([u8; CHARACTERS]);
+
+impl fmt::Display for RecoveryChangeCharacters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&write_groups(&self.0))
     }
 }
 
@@ -791,6 +815,12 @@ impl AccountReplacement {
         self.authorisation.new_recovery()
     }
 
+    /// Which change of the recovery key it is, if it is one.
+    #[must_use]
+    pub fn change_id(&self) -> Option<RecoveryChangeId> {
+        self.new_recovery().map(RecoveryChangeId)
+    }
+
     /// Where it ranks among the replacements leaving its document.
     #[must_use]
     pub fn rank(&self) -> ReplacementRank {
@@ -798,7 +828,7 @@ impl AccountReplacement {
     }
 
     /// Whether a device follows it only on the user's yes there
-    /// ([`RecoveryChangeYes`]), and it removes nobody until then: a change
+    /// ([`RecoveryChangeId`]), and it removes nobody until then: a change
     /// of the recovery key that the one it replaces didn't sign.
     #[must_use]
     pub fn needs_yes(&self) -> bool {

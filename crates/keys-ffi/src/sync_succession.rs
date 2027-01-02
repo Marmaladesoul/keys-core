@@ -64,10 +64,12 @@
 //!
 //! **A new recovery code** ([`SyncService::change_recovery_code`]) is the
 //! same again, with a new code the user has typed back
-//! ([`CheckedRecoveryCode`]) beside the old one: the move carries the new
-//! recovery key, to name the account with and store beside the new identity,
-//! and the backup key that starts again under the new code. Every other
-//! device that stays follows it by itself.
+//! ([`CheckedRecoveryCode`]), and the old one if they have it: the move
+//! carries the new recovery key, to name the account with and store beside
+//! the new identity, and the backup key that starts again under the new code.
+//! Every other device that stays follows it by itself if the old code signed
+//! it, and otherwise once its user says yes there, having compared its
+//! characters ([`SyncService::follow_new_recovery_code`]).
 //!
 //! **Following a key replacement** works as any follow, locked or not; the
 //! move names the new identity. Once the app is unlocked, the replacement
@@ -86,12 +88,12 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::{DeviceId, RemovalRefused};
+use keys_account::fleet::{DeviceId, RecoveryChangeId, RemovalRefused};
 use keys_pairing::RecoverySecret;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_sync as ks;
 
-use crate::account::id32;
+use crate::account::{id32, key32};
 use crate::backup::{AccountKeysReplacement, BackupKey, code_link_generation};
 use crate::fleet::{FleetKey, vault_id};
 use crate::new_recovery_code::CheckedRecoveryCode;
@@ -541,8 +543,10 @@ impl SyncService {
     /// typed back, replacing the account's keys (`account`) with the ones
     /// made with it ([`CheckedRecoveryCode::new_account`], kept by the client
     /// before calling) as [`Self::lost_or_stolen`] does, `survivors`,
-    /// `my_enrolment` and `rekeyed` as there. `old_code`, which the user
-    /// typed, signs it, so every other device that stays follows by itself.
+    /// `my_enrolment` and `rekeyed` as there. With `old_code`, which the user
+    /// typed, every other device that stays follows by itself. Without it
+    /// (`None`) the key being replaced signs the change, and each of them
+    /// asks its user first ([`crate::SyncAccountStatus::new_recovery_code`]).
     /// A user-present act: `account` is the account's keys.
     ///
     /// What [`Self::lost_or_stolen`] leaves out, this does, and everyone the
@@ -554,8 +558,10 @@ impl SyncService {
     /// store the backup key, name the move, then store the rest. Asked again
     /// within this run it finishes the same change. After a restart, type
     /// the new code again ([`CheckedRecoveryCode::again`] with the keys
-    /// kept), unless a move is waiting: the change had got far enough, and
-    /// this device follows it as the others do.
+    /// kept), unless the change had got far enough for this device to follow
+    /// it as the others do: a move is waiting, or, without the old code, this
+    /// device is asked about its own change, which it knows by the new keys
+    /// it kept ([`crate::NewRecoveryCodeAsks::change`]) and says yes to.
     ///
     /// # Errors
     /// As [`Self::lost_or_stolen`], but never for a backup key;
@@ -565,18 +571,48 @@ impl SyncService {
         &self,
         survivors: Vec<Vec<u8>>,
         account: Arc<PairingAccountKeys>,
-        old_code: String,
+        old_code: Option<String>,
         new_code: Arc<CheckedRecoveryCode>,
         my_enrolment: Vec<u8>,
         rekeyed: Vec<SyncRekeyedVault>,
     ) -> Result<SyncFleetMove, SyncVerbError> {
         let by = ks::KeysReplacedBy::NewCode {
-            old: accounts_recovery_secret(&account, old_code)?,
+            old: old_code
+                .map(|code| accounts_recovery_secret(&account, code))
+                .transpose()?,
             new: Arc::clone(new_code.secret()),
         };
         let new_account = new_code.new_account();
         self.replace_keys(by, survivors, account, new_account, my_enrolment, rekeyed)
             .await
+    }
+
+    /// The user's yes, on this device, to the new recovery code
+    /// [`crate::SyncAccountStatus::new_recovery_code`] was asking about on
+    /// their screen, by its [`crate::NewRecoveryCodeAsks::change`], and to no
+    /// other: this device then follows the change, and hands over its move as
+    /// any other.
+    /// `Ok` is the yes taken, not yet the move: that comes once a device
+    /// already on the new document is online (if the one that made the change
+    /// stopped before its move was named, once it says yes too), and
+    /// another replacement of the account's keys may still outrank the
+    /// change. Kept until the process ends; after that the status asks again.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::RemovalRefused`] with
+    /// [`SyncRemovalRefused::MovedOn`] if that change doesn't wait here any
+    /// more, or doesn't keep this device (read the status again);
+    /// [`SyncVerbError::InvalidId`];
+    /// [`SyncVerbError::FleetUnread`] before the account's first read (ask
+    /// again); [`SyncVerbError::NodeUnavailable`],
+    /// [`SyncVerbError::NoAccount`], [`SyncVerbError::NotEnrolled`] or
+    /// [`SyncVerbError::ShutDown`].
+    pub async fn follow_new_recovery_code(&self, change: Vec<u8>) -> Result<(), SyncVerbError> {
+        let change = key32(&change).map_err(|_| SyncVerbError::InvalidId {
+            kind: SyncIdKind::Account,
+        })?;
+        let yes = RecoveryChangeId::of(change);
+        Ok(self.inner.follow_new_recovery_code(yes).await?)
     }
 
     /// Forgets the account on this device: unnames it, deletes the fleet

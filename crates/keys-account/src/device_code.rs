@@ -4,10 +4,9 @@
 //! A device's name is no use for that, since any device of the account can
 //! rename any other, and the rest of what the account says about a device is
 //! that device's own word. Its id is the account's, so the code is made from
-//! the id: the first 60 bits of `SHA-256(label || device id)`, both parts of
-//! fixed length, as twelve characters of the recovery code's alphabet in
-//! three groups of four ([`crate::recovery_code`]: no lookalikes, and read
-//! back in any case, with or without its dashes).
+//! the id: the first 60 bits of `SHA-256(label || device id)`, as characters
+//! of the recovery code's alphabet in three groups of four (no lookalikes),
+//! read back in any case, with or without its dashes.
 //!
 //! It isn't a secret, but a device shows only its own code, and nothing
 //! shows the one expected: a code on the screen that asks for it proves
@@ -19,17 +18,10 @@
 
 use std::fmt;
 
-use sha2::{Digest, Sha256};
-
 use crate::fleet::DeviceId;
-use crate::recovery_code::{
-    BITS_PER_CHARACTER, GROUP_LENGTH, is_separator, symbol, symbol_value, write_groups,
-};
+use crate::recovery_code::{is_separator, symbol_value, write_groups};
+use crate::short_code::{CHARACTERS, short_code};
 
-/// Groups in a device code.
-const GROUPS: usize = 3;
-/// Characters in a device code, separators aside.
-const CHARACTERS: usize = GROUPS * GROUP_LENGTH;
 /// What the hash is of, before the id. A change to it changes every
 /// device's code.
 const LABEL: &[u8] = b"keys device code v1";
@@ -42,17 +34,7 @@ impl DeviceCode {
     /// The code of the device `id`. Show it only on that device.
     #[must_use]
     pub fn of(id: &DeviceId) -> Self {
-        let digest = Sha256::new()
-            .chain_update(LABEL)
-            .chain_update(id.as_bytes())
-            .finalize();
-        let mut first = [0; size_of::<u128>()];
-        first.copy_from_slice(&digest[..size_of::<u128>()]);
-        let bits = u128::from_be_bytes(first);
-        let top = u128::BITS as usize;
-        Self(std::array::from_fn(|index| {
-            symbol(bits >> (top - (index + 1) * BITS_PER_CHARACTER))
-        }))
+        Self(short_code(LABEL, &[id.as_bytes()]))
     }
 
     /// The code the user typed; `None` if it isn't one: another length, or a

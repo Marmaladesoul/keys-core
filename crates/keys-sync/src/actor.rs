@@ -27,7 +27,7 @@ use std::time::Duration;
 use keys_account::fleet::{
     CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
     FleetVault, FleetView, HeadHash, Holding, IssuedInvite, LastCopy, PersonId, ReceivedInvite,
-    SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
+    RecoveryChangeId, SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
 };
 use keys_account::friendship::FriendshipPlace;
 use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders, WriteAccess};
@@ -216,6 +216,11 @@ pub(crate) enum Input<T> {
     Move {
         request: Box<Asked>,
         reply: RemovalReply,
+    },
+    /// The user's yes to a new recovery code waiting for one.
+    FollowNewRecoveryCode {
+        yes: RecoveryChangeId,
+        reply: oneshot::Sender<Result<(), RemoveDeviceError>>,
     },
     /// Puts a vault into the account's vault index.
     IndexVault {
@@ -944,6 +949,10 @@ struct AccountSlot {
     config: AccountConfig,
     /// The document the move taken up to get here left. In memory only.
     moved_from: Option<DocId>,
+    /// The user's yes to a new recovery code the old one didn't sign, until
+    /// its move is followed. In memory only: after a restart it is asked for
+    /// again.
+    yes: Option<RecoveryChangeId>,
     phase: FleetPhase,
     /// An open or a read is in flight.
     busy: bool,
@@ -1030,6 +1039,7 @@ impl AccountSlot {
         Self {
             config,
             moved_from: None,
+            yes: None,
             phase: FleetPhase::Closed,
             busy: false,
             dirty: true,
@@ -1583,6 +1593,9 @@ impl<B: TransportBinder> Actor<B> {
             Input::Move { reply, .. } => {
                 let _ = reply.send(Err(unavailable.into()));
             }
+            Input::FollowNewRecoveryCode { reply, .. } => {
+                let _ = reply.send(Err(unavailable.into()));
+            }
             Input::IndexVault { reply, .. } => {
                 let _ = reply.send(Err(unavailable.into()));
             }
@@ -1844,6 +1857,13 @@ impl<B: TransportBinder> Actor<B> {
                 reply,
             } => self.end_friendship(person, &account, reply),
             Input::Move { request, reply } => self.run_move(*request, reply),
+            Input::FollowNewRecoveryCode { yes, reply } => {
+                let answer = self.follow_new_recovery_code(yes);
+                // On the board before the answer, as the naming above is.
+                self.board
+                    .set_account(self.account_version, || self.account_status());
+                let _ = reply.send(answer);
+            }
             Input::IndexVault { request, reply } => self.index_vault(*request, reply),
             Input::IndexTicket {
                 request,
@@ -1954,6 +1974,8 @@ impl<B: TransportBinder> Actor<B> {
                 {
                     *slot = device;
                     self.mark_all_dirty();
+                    // What the account asks this device is read by its keys.
+                    self.account_version += 1;
                 }
                 answer_all(done);
             }
@@ -3475,6 +3497,12 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// What of the account's read, beside its roster, a vault's publishing
+    /// turns on: how the vaults stand in it, and whether it moves on.
+    fn standing_to_publish(&self) -> (BTreeSet<(FleetVaultId, DocId)>, bool) {
+        (self.standing_entries(), self.moving_on().is_some())
+    }
+
     fn fleet_read(
         &mut self,
         generation: u64,
@@ -3489,7 +3517,7 @@ impl<B: TransportBinder> Actor<B> {
         }
         let now_ms = self.now_ms();
         let tunables = self.config.tunables.clone();
-        let standing_before = self.standing_entries();
+        let standing_before = self.standing_to_publish();
         // A vault held because the last read missed entries is freed, or
         // moved on, only by what a later read says of it.
         let missed_before = self.complete_read().is_none();
@@ -3582,7 +3610,7 @@ impl<B: TransportBinder> Actor<B> {
         if self.roster.as_deref() != Some(&*roster) {
             self.roster = Some(roster);
             self.mark_all_dirty();
-        } else if first_read || missed_before || self.standing_entries() != standing_before {
+        } else if first_read || missed_before || self.standing_to_publish() != standing_before {
             self.mark_all_dirty();
         }
         self.follow_if_moved();
@@ -3835,6 +3863,7 @@ impl<B: TransportBinder> Actor<B> {
             problems: account.problems.iter().copied().collect(),
             last_read_ms: account.last_read_ms,
             moved: account.moving.ready().cloned(),
+            new_recovery_code: self.new_recovery_code_asks(),
             yet_to_follow: self.yet_to_follow(),
             no_longer_served_by: account.no_longer_served_by(self.config.tunables.not_served_after),
             friendships: self.friendship_statuses(),

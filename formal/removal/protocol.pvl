@@ -363,9 +363,9 @@ let LostWorld =
    attacker more than either alone, and an ordinary replacement to the same
    document too.
 
-   The user types only the new code they were given. How a replacement ranks
-   against others is the reader's rule and isn't here. The attacker seals the
-   new account keys itself, as it holds them all. *)
+   The user says yes only to the change they made, told by its characters. How
+   a replacement ranks against others is the reader's rule and isn't here. The
+   attacker seals the new account keys itself, as it holds them all. *)
 
 free skn: sigkey [private].
 

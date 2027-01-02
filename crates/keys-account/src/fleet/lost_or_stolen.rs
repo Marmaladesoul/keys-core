@@ -569,15 +569,7 @@ fn check_standing(
     survivors: &[DeviceId],
     new_fleet: &NewFleet<'_>,
 ) -> Result<(), RemovalRefused> {
-    // Any other replacement as high has moved the account on already. One
-    // the old identity key signed is outranked by the recovery key's, and a
-    // change of the recovery key waiting for a yes by either's ordinary one.
-    // Changes that wait have moved nobody on, and the yes tells them apart,
-    // so one doesn't stop another.
-    let moved_on = |r: &AccountReplacement| {
-        r.rank() > rank || (r.rank() == rank && rank != ReplacementRank::NeedsYes)
-    };
-    if own(old, new_fleet).is_none() && old.replacing.as_deref().is_some_and(moved_on) {
+    if old.moved_on_past(rank, new_fleet.key, &new_fleet.doc_id) {
         return Err(RemovalRefused::MovedOn);
     }
     let by_id = by.enrolment.device_id();

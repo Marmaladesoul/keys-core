@@ -16,11 +16,10 @@ use common::{
     tunables, until,
 };
 use keys_account::fleet::{
-    DeviceInfo, FleetRecord, FleetRefused, REPLACEMENT_EPOCH, RemovalRefused, ReplacementAuthority,
-    Tombstone,
+    DeviceInfo, FleetRecord, FleetRefused, REPLACEMENT_EPOCH, RecoveryChangeId, RemovalRefused,
+    ReplacementAuthority, Tombstone,
 };
-use keys_pairing::AccountKeys;
-use keys_pairing::FleetKey;
+use keys_pairing::{AccountKeys, FleetKey, RecoverySecret};
 use keys_sync::state_file::{Loaded, load, store};
 use keys_sync::{
     AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, KeysReplacedBy, LostOrStolen,
@@ -1307,6 +1306,40 @@ async fn lost_or_stolen_cut_short_finishes_on_the_same_new_document_when_asked_a
     .await;
 }
 
+/// A replacement the account keys signed, leaving out the device whose own
+/// was cut short, doesn't stop that one: the recovery code outranks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_cut_short_finishes_over_one_it_outranks() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, b) = (&fleet.peers[0], &fleet.peers[1]);
+    let new_account = replaced(&fleet);
+    lock(&a.faults().fail_set_entry_in).insert(fleet.doc);
+    assert!(matches!(
+        fleet.lost_or_stolen(0, &[1], &new_account, true).await,
+        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+    ));
+    replaced_once_read(&fleet, 2, &[], &replaced(&fleet), false).await;
+    until("a to read the other", || {
+        a.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.replacing.is_some())
+    })
+    .await;
+
+    lock(&a.faults().fail_set_entry_in).clear();
+    let moved = replaced_once_read(&fleet, 0, &[1], &new_account, true).await;
+    assert_eq!(
+        moved.new_identity(),
+        Some(new_account.public_keys().identity)
+    );
+    until("b to follow", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &moved))
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_code_the_old_one_signed_is_followed_and_named_with_its_recovery_key() {
     let net = FakeNet::default();
@@ -1315,7 +1348,7 @@ async fn a_new_code_the_old_one_signed_is_followed_and_named_with_its_recovery_k
     let (keys, new_code) = AccountKeys::generate().expect("rng");
     let (keys, recovery) = (Arc::new(keys), new_code.public_key());
     let signed = KeysReplacedBy::NewCode {
-        old: fleet.account.recovery_secret(),
+        old: Some(fleet.account.recovery_secret()),
         new: Arc::new(new_code),
     };
     let moved = fleet
@@ -1357,6 +1390,123 @@ async fn a_new_code_the_old_one_signed_is_followed_and_named_with_its_recovery_k
                         && r.view.epoch == Some(moved.epoch)
                         && r.view.devices.len() == 2
                 })
+        })
+        .await;
+    }
+}
+
+/// Device 0 changes the recovery code without the old one, keeping device 1:
+/// the move, the new keys and the new code.
+async fn changed_without_the_old_code(fleet: &Fleet) -> (FleetMove, Arc<RecoverySecret>) {
+    let (keys, new_code) = AccountKeys::generate().expect("rng");
+    let (keys, new_code) = (Arc::new(keys), Arc::new(new_code));
+    let signed = KeysReplacedBy::NewCode {
+        old: None,
+        new: Arc::clone(&new_code),
+    };
+    let moved = fleet
+        .replace_keys(0, &[1], &keys, signed)
+        .await
+        .expect("changed");
+    (moved, new_code)
+}
+
+/// Waits until `peer`'s user is asked about a new recovery code, which
+/// keeps this device if `keeps_me`.
+async fn asked(peer: &Peer, keeps_me: bool) {
+    until("the question", || {
+        (peer.service.account_status().new_recovery_code)
+            .is_some_and(|asks| asks.keeps_me == keeps_me)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_code_the_old_one_didnt_sign_is_followed_on_a_yes() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, b, c) = (&fleet.peers[0], &fleet.peers[1], &fleet.peers[2]);
+    let (moved, new_code) = changed_without_the_old_code(&fleet).await;
+    asked(b, true).await;
+    asked(c, false).await;
+    // The device that made it has given its answer.
+    assert_eq!(a.service.account_status().new_recovery_code, None);
+
+    let (_, another) = AccountKeys::generate().expect("rng");
+    for (peer, code) in [(b, &another), (c, &*new_code)] {
+        assert_eq!(
+            peer.service
+                .follow_new_recovery_code(RecoveryChangeId::of(code.public_key()))
+                .await,
+            Err(RemovalRefused::MovedOn.into())
+        );
+        assert!(waiting_move(peer).is_none());
+    }
+    asked(b, true).await;
+
+    let change = (b.service.account_status().new_recovery_code)
+        .expect("asked")
+        .change;
+    assert_eq!(*change.as_bytes(), new_code.public_key());
+    b.service
+        .follow_new_recovery_code(change)
+        .await
+        .expect("the yes");
+    assert_eq!(b.service.account_status().new_recovery_code, None);
+    until("b to follow", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &moved) && m.new_backup_key.is_some())
+    })
+    .await;
+    b.service
+        .set_account(Some(AccountConfig {
+            recovery: new_code.public_key(),
+            ..fleet.config_of(&moved)
+        }))
+        .await
+        .expect("named");
+    assert!(waiting_move(c).is_none());
+}
+
+/// A removal cut short can't finish once such a change waits, so it makes
+/// way for the question and for Lost or Stolen as its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_cut_short_makes_way_for_a_new_code_the_old_one_didnt_sign() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let b = &fleet.peers[1];
+    lock(&b.faults().fail_set_entry_in).insert(fleet.doc);
+    assert!(matches!(
+        fleet.remove(1, 2).await,
+        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+    ));
+    changed_without_the_old_code(&fleet).await;
+    asked(b, true).await;
+
+    lock(&b.faults().fail_set_entry_in).clear();
+    let new_account = replaced(&fleet);
+    let moved = replaced_once_read(&fleet, 1, &[0], &new_account, false).await;
+    assert_eq!(
+        moved.new_identity(),
+        Some(new_account.public_keys().identity)
+    );
+}
+
+/// The answer that isn't a yes: Lost or Stolen run on the device asked. It
+/// outranks the change, even where that waits to be named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_without_the_code_answers_a_new_code_the_old_one_didnt_sign() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, b, c) = (&fleet.peers[0], &fleet.peers[1], &fleet.peers[2]);
+    changed_without_the_old_code(&fleet).await;
+    asked(b, true).await;
+    asked(c, false).await;
+
+    let moved = replaced_once_read(&fleet, 1, &[0, 2], &replaced(&fleet), false).await;
+    assert_eq!(moved.new_recovery(), None);
+    for peer in [a, c] {
+        until("the others to follow it", || {
+            waiting_move(peer).is_some_and(|m| same_move(&m, &moved))
         })
         .await;
     }

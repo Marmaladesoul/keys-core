@@ -1890,10 +1890,10 @@ enum Command {
         /// name: the new document no longer has it.
         #[arg(long = "written-off")]
         written_off: Vec<String>,
-        /// A file holding the new recovery code, typed here: the user's yes
-        /// to a change of the code.
-        #[arg(long)]
-        new_recovery_code: Option<PathBuf>,
+        /// The user's yes to a change of the recovery code this device asks
+        /// about, its characters compared.
+        #[arg(long, conflicts_with = "asks")]
+        yes: bool,
         /// Wait to be asked about a change of the recovery code, and stay on
         /// the old document.
         #[arg(long)]
@@ -2134,10 +2134,17 @@ enum Command {
         /// replaced authorise the replacement.
         #[arg(long, requires = "lost_or_stolen")]
         recovery_code: Option<PathBuf>,
-        /// With `--recovery-code`: change the account's recovery code to a
-        /// new one, left in this file and typed back from it.
-        #[arg(long, requires = "recovery_code")]
+        /// With `--lost-or-stolen`: change the account's recovery code to a
+        /// new one, left in this file and typed back from it. Without
+        /// `--recovery-code`, every other device asks its user first.
+        #[arg(long, requires = "lost_or_stolen")]
         new_recovery_code: Option<PathBuf>,
+        /// Where the user puts the characters read off the device that made
+        /// the new recovery code this device asks about: what turns up in
+        /// this file while it asks is taken out of it, and the answer is yes
+        /// if it is the same characters.
+        #[arg(long)]
+        compare_new_code: Option<PathBuf>,
         /// Never fetch content the device whose directory this is wrote,
         /// as when only it served what it wrote and it is gone.
         #[arg(long)]
@@ -2511,7 +2518,7 @@ async fn main() -> Result<()> {
             serving,
             locked,
             written_off,
-            new_recovery_code,
+            yes,
             asks,
         } => {
             let options = account_removal::FollowOptions {
@@ -2519,7 +2526,7 @@ async fn main() -> Result<()> {
                 serving,
                 locked: *locked,
                 written_off,
-                new_recovery_code: new_recovery_code.as_deref(),
+                yes: *yes,
                 asks: *asks,
             };
             return account_removal::follow(dir, &options).await;
@@ -2603,6 +2610,7 @@ async fn main() -> Result<()> {
             leave_out,
             unjoined,
             hold_move,
+            compare_new_code,
             typed_password_env,
             change_password,
             rekey_password,
@@ -2704,6 +2712,7 @@ async fn main() -> Result<()> {
                 }),
                 unjoined,
                 hold_move,
+                compare_new_code,
                 vouch: vouch_for.zip(vouch_code),
                 typed_password: typed_password_env
                     .map(|var| read_password(&var))

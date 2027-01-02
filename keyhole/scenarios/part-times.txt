@@ -198,6 +198,7 @@ sync-lifecycle-lost-or-stolen-replacing.sh 133
 sync-lifecycle-lost-or-stolen-unserved.sh 223
 sync-lifecycle-lost-or-stolen.sh 117
 sync-lifecycle-merge-killed.sh 44
+sync-lifecycle-new-recovery-code-asks.sh 226
 sync-lifecycle-new-recovery-code.sh 141
 sync-lifecycle-put-back-password.sh 139
 sync-lifecycle-put-back-twice-at-once.sh 205

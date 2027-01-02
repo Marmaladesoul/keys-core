@@ -330,6 +330,9 @@ pub struct Serve {
     pub unjoined: bool,
     /// Name no move the service reports, only say which waits.
     pub hold_move: bool,
+    /// Where the user puts the characters read off the device that made a new
+    /// recovery code, to answer this device's question about it.
+    pub compare_new_code: Option<PathBuf>,
     /// Take up a re-key whose move isn't proven to this device on the user's
     /// word, for this device, with the code typed.
     pub vouch: Option<(PathBuf, String)>,
@@ -796,6 +799,7 @@ async fn serve_until_stopped(
     let mut rekeying = Rekeying::default();
     let mut switching = Switching::default();
     let mut awaited_keys = None;
+    let mut last_asked = None;
     let mut held_move = None;
     let mut first_copy = FirstCopy::default();
     let mut changing = Changing::default();
@@ -828,6 +832,7 @@ async fn serve_until_stopped(
         if let Some(open) = &session {
             report_held(open, &mut last_held)?;
         }
+        last_asked = sync_succession::answer_new_code(serve, service, last_asked).await?;
         // A device takes its part again after naming a move, and asks again
         // for a re-key a read of the old document refused: the new one may
         // index the vault at an epoch it can take up.

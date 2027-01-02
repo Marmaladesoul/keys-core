@@ -14,14 +14,14 @@
 # and not with the old. The old code means nothing any more: it runs no Lost
 # or Stolen, and the new one sets the backup key up.
 #
-# Without the old code, only the account's keys sign the change. Bob's user
-# types the new code there, which is the yes, and he follows. Dave's hasn't,
-# so Dave is asked and stays: Carol is still in the account as he has it, and
+# Without the old code, only the account's keys sign the change. Bob asks
+# about it with the characters Alice shows, his user says yes, and he
+# follows. Dave's hasn't, so Dave is asked and stays: Carol is still in the account as he has it, and
 # the old code still opens his backups.
 #
-# And while both wait, the old code outranks the change: the account's own
-# old code is no yes to it, and Dave, whose user has that code, runs Lost or
-# Stolen with it instead, which Bob follows without being asked.
+# And while both wait, the old code outranks the change: Dave, whose user has
+# that code, runs Lost or Stolen with it instead, which Bob follows without
+# being asked.
 
 set -euo pipefail
 source "$(dirname "$0")/account-common.inc"
@@ -97,20 +97,23 @@ ROOM="$WORK/asks"
 NEW="$WORK/asks-new-code"
 run account-removal-setup "$ROOM" --shared-keyfile "$KEYFILE"
 expect "setup: done"
-# Bob's user types the new code once Alice's run has it written down.
-replace_keys asks alice - "--new-recovery-code $NEW" \
-    "bob:--new-recovery-code $NEW" dave:--asks
+replace_keys asks alice - "--new-recovery-code $NEW" bob:--yes dave:--asks
 
 out asks alice
 expect "alice: new recovery code typed back"
 expect "alice: replaced the account keys epoch=1 removed=carol"
 expect "alice: done"
+characters="$(sed -n "s/^alice: shows the new recovery code's characters=//p" <<<"$OUT")"
+[[ "$characters" =~ ^[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}$ ]] \
+    || { echo "FAIL: Alice shows no characters:"; echo "$OUT"; exit 1; }
 out asks bob
+expect "bob: new recovery code characters=$characters"
 expect "bob: followed epoch=1"
 expect "bob: follows a new recovery code"
 expect "bob: took up the account keys"
 expect "bob: backup-key renewed"
 out asks dave
+expect "dave: new recovery code characters=$characters"
 expect "dave: asks about a new recovery code, and stays"
 refute_re "^dave: followed"
 refute_re "^dave: removed"
@@ -137,10 +140,8 @@ ROOM="$WORK/outranked"
 NEW="$WORK/outranked-new-code"
 run account-removal-setup "$ROOM" --shared-keyfile "$KEYFILE"
 expect "setup: done"
-replace_keys waiting alice - "--new-recovery-code $NEW" \
-    "bob:--asks --new-recovery-code $ROOM/recovery-code" dave:--asks
+replace_keys waiting alice - "--new-recovery-code $NEW" bob:--asks dave:--asks
 out waiting bob
-expect "bob: not a new recovery code: not-this-account"
 expect "bob: asks about a new recovery code, and stays"
 out waiting dave
 expect "dave: asks about a new recovery code, and stays"
@@ -160,4 +161,4 @@ cmp -s "$ROOM/dave/account.keys" "$ROOM/bob/account.keys" \
 backed_up outranked bob 1 yes
 echo "ok: the old code outranks a change that waits"
 
-echo "PASS: the account's recovery code is changed by typing the new one back; with the old code every device kept follows by itself, and without it each stays where it is, the old code standing, until its user types the new one; backups then open with the new code and not the old"
+echo "PASS: the account's recovery code is changed by typing the new one back; with the old code every device kept follows by itself, and without it each stays where it is, the old code standing, until its user says yes to that change; backups then open with the new code and not the old"
