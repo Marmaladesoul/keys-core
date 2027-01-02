@@ -170,7 +170,10 @@ impl PairingAccountKeys {
     /// another has yet to follow
     /// ([`crate::SyncAccountStatus::yet_to_follow`]). Nothing here says which
     /// device that is, or whether the code was ever changed: on a device that
-    /// only followed, they would vouch for somebody else's change.
+    /// only followed, they would vouch for somebody else's change. So a client
+    /// that remembers having made one remembers its recovery key
+    /// ([`crate::PairingAccountPublicKeys::recovery`]), and shows these only
+    /// while the account's is still that one.
     #[must_use]
     pub fn new_recovery_code_characters(&self) -> String {
         RecoveryChangeId::of(self.inner.recovery_public_key())
@@ -182,16 +185,22 @@ impl PairingAccountKeys {
 /// A new recovery code the old one didn't sign, waiting for this device's
 /// user: of several waiting, the highest-ranked.
 ///
-/// Ask whether `characters` are the ones on the device they made the new
-/// code on, and say to compare with that device only: every device asked
-/// shows the same ones, whoever made the change. A user who made no new code,
+/// Ask whether all twelve `characters` are the ones on the device they made
+/// the new code on, and say to compare with that device only: every device
+/// asked shows the same ones, whoever made the change. A user who made no new code,
 /// or sees others there, answers no, which is Lost or Stolen.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NewRecoveryCodeAsks {
-    /// Which change this is: what a yes hands back. It is the new recovery
-    /// key ([`crate::PairingAccountPublicKeys::recovery`]), so a device that
-    /// kept the new account keys of a change it made, and stopped before
-    /// moving, knows its own by it and says yes without asking.
+    /// Which change this is. A yes hands back the one that was on the screen,
+    /// never one read from the status again: another may have come since.
+    ///
+    /// It is the new recovery key
+    /// ([`crate::PairingAccountPublicKeys::recovery`]). A device that kept the
+    /// new account keys of a change it made, and stopped before moving, says
+    /// yes with their recovery key, without asking its user, whichever change
+    /// this is. Refused as
+    /// [`MovedOn`](crate::SyncRemovalRefused::MovedOn), its own isn't waiting,
+    /// and this one is somebody else's.
     pub change: Vec<u8>,
     /// `XXXX-XXXX-XXXX`. Not a secret.
     pub characters: String,

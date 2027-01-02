@@ -588,9 +588,10 @@ impl SyncService {
     }
 
     /// The user's yes, on this device, to the new recovery code
-    /// [`crate::SyncAccountStatus::new_recovery_code`] asked about when they
-    /// answered, by its [`crate::NewRecoveryCodeAsks::change`], and to no
-    /// other: this device then follows the change, and hands over its move as any other.
+    /// [`crate::SyncAccountStatus::new_recovery_code`] was asking about on
+    /// their screen, by its [`crate::NewRecoveryCodeAsks::change`], and to no
+    /// other: this device then follows the change, and hands over its move as
+    /// any other.
     /// `Ok` is the yes taken, not yet the move: that comes once a device
     /// already on the new document is online (if the one that made the change
     /// stopped before its move was named, once it says yes too), and
