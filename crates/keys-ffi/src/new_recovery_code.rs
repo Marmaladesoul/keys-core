@@ -13,7 +13,7 @@
 //! lost device holds too, so each other device asks its user first
 //! ([`NewRecoveryCodeAsks`]), showing twelve characters to compare with those
 //! on the device that made the change
-//! ([`FleetSuccession::new_recovery_code_characters`](crate::FleetSuccession::new_recovery_code_characters)).
+//! ([`PairingAccountKeys::new_recovery_code_characters`]).
 //! Their yes hands back which change was asked about, and counts for no
 //! other. Until then the old code stands on that device and outranks the
 //! change
@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::RecoveryChangeAsks;
+use keys_account::fleet::{RecoveryChangeAsks, RecoveryChangeId};
 use keys_account::{RecoveryCodeError, check_recovery_code};
 use keys_pairing::{AccountKeys, RecoverySecret};
 use zeroize::Zeroizing;
@@ -156,6 +156,26 @@ impl CheckedRecoveryCode {
     #[must_use]
     pub fn new_account(&self) -> Arc<PairingAccountKeys> {
         Arc::clone(&self.inner.account)
+    }
+}
+
+#[uniffi::export]
+impl PairingAccountKeys {
+    /// The characters the account's other devices are asked with about the
+    /// change to this account's recovery code, when the old one didn't sign
+    /// it ([`NewRecoveryCodeAsks::characters`]). The same for as long as the
+    /// account keeps that code.
+    ///
+    /// Show them only on the device that made the change, for as long as
+    /// another has yet to follow
+    /// ([`crate::SyncAccountStatus::yet_to_follow`]). Nothing here says which
+    /// device that is, or whether the code was ever changed: on a device that
+    /// only followed, they would vouch for somebody else's change.
+    #[must_use]
+    pub fn new_recovery_code_characters(&self) -> String {
+        RecoveryChangeId::of(self.inner.recovery_public_key())
+            .characters()
+            .to_string()
     }
 }
 

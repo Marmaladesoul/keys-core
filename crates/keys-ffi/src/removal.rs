@@ -1038,28 +1038,6 @@ impl FleetSuccession {
             .map(Into::into)
     }
 
-    /// On the device that made a new recovery code, from a read of the
-    /// document it moved the account to: the characters its other devices
-    /// are asked with ([`NewRecoveryCodeAsks::characters`]), to show for as
-    /// long as one of them may still ask
-    /// ([`crate::SyncAccountStatus::yet_to_follow`]). `recovery` is the
-    /// account's recovery key, the new one. `None` before any move. A later
-    /// move, such as removing a device, ends this: the characters are then
-    /// of no change a device asks about.
-    ///
-    /// # Errors
-    /// [`AccountFfiError::InvalidKeyLength`].
-    pub fn new_recovery_code_characters(
-        &self,
-        recovery: Vec<u8>,
-    ) -> Result<Option<String>, AccountFfiError> {
-        let recovery = key32(&recovery)?;
-        Ok(self
-            .view
-            .recovery_change_characters(recovery)
-            .map(|characters| characters.to_string()))
-    }
-
     /// As [`Self::follow`], and following a change of the account's recovery
     /// code too, for a caller that stores the new recovery key
     /// ([`FollowedFleet::new_recovery`]). One the old code signed is

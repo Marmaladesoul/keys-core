@@ -92,6 +92,8 @@ start c
 await c "$ASKS$characters$"
 compares c "$characters"
 await c "^serve: took up the account keys epoch=1 from=sealed$"
+# A device that only followed doesn't vouch for the change.
+for who in b c; do never "$who" "^serve: shows the new recovery code"; done
 for who in a b c; do
     await "$who" "^serve: backup-key renewed$"
     await "$who" "^serve: named move epoch=1 doc=$new_doc$"

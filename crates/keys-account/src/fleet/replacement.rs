@@ -349,25 +349,25 @@ impl RecoveryChangeId {
         &self.0
     }
 
-    /// What the user compares before saying yes, for the change that leaves
-    /// the fleet document `left`.
+    /// What the user compares before saying yes.
     #[must_use]
-    pub fn characters(&self, left: &[u8; DOC_ID_BYTES]) -> RecoveryChangeCharacters {
-        RecoveryChangeCharacters(short_code(CHARACTERS_LABEL, &[left, &self.0]))
+    pub fn characters(&self) -> RecoveryChangeCharacters {
+        RecoveryChangeCharacters(short_code(CHARACTERS_LABEL, &[&self.0]))
     }
 }
 
-/// What the characters are a hash of, before the document left and the new
-/// recovery key. A change to it changes every change's characters.
+/// What the characters are a hash of, before the new recovery key. A change
+/// to it changes every change's characters.
 const CHARACTERS_LABEL: &[u8] = b"keys recovery change v1";
 
 /// Twelve characters that say which change of the recovery key a device asks
 /// about, shown there and on the device that made it, as `XXXX-XXXX-XXXX`.
 ///
 /// Not a secret. They prove something only beside the device that made the
-/// change: every device asked shows the same ones, whoever made it. The
-/// document left is in them so that looking for another change with the same
-/// ones starts again for each account.
+/// change: every device asked shows the same ones, whoever made it. They are
+/// made from the new recovery key alone, which that device holds itself:
+/// anything it read in the account's documents, another device of the
+/// account could have written there to choose what it shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryChangeCharacters([u8; CHARACTERS]);
 

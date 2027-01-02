@@ -1241,23 +1241,9 @@ impl FleetView {
         let change = asked.change_id()?;
         Some(RecoveryChangeAsks {
             change,
-            characters: change.characters(&self.doc_id),
+            characters: change.characters(),
             keeps_me: asked.names(me),
         })
-    }
-
-    /// The characters of the change that brought the account into this
-    /// document under its recovery key `recovery`: what the device that made
-    /// it shows beside those asked about it
-    /// ([`RecoveryChangeAsks::characters`]). `None` in a document no move
-    /// made. This doesn't tell a change of the recovery key from another
-    /// move.
-    #[must_use]
-    pub fn recovery_change_characters(
-        &self,
-        recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES],
-    ) -> Option<RecoveryChangeCharacters> {
-        (self.previous.as_ref()).map(|left| RecoveryChangeId::of(recovery).characters(left))
     }
 
     /// Whether `yes`, said on the device `me`, answers the question

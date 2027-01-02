@@ -208,7 +208,7 @@ fn a_yes_to_one_change_reaches_no_other() {
         .recovery_change_asks(&w.bob.id())
         .expect("asks");
     assert_eq!(Some(asks.change), twin.change_id());
-    let alices_characters = yes_to(&code).characters(&OLD_DOC);
+    let alices_characters = yes_to(&code).characters();
     assert_ne!(asks.characters, alices_characters);
 
     let yes = yes_to(&code);
@@ -219,44 +219,29 @@ fn a_yes_to_one_change_reaches_no_other() {
     assert!(w.open(&old, &w.bob, Some(&thiefs)).is_ok());
 }
 
-/// The device that made the change shows, from its new document alone, what
-/// the others are asked with.
+/// The device that made the change shows, by the new account keys it holds,
+/// what the others are asked with.
 #[test]
 fn a_change_has_the_same_characters_where_it_was_made_and_where_it_is_asked_about() {
     let w = World::new();
     let (keys, code) = new_recovery();
-    let (old, new) = w.changed(&keys, &code, None);
-    let old_view = w.read_old(&old).view;
-    let asks = old_view.recovery_change_asks(&w.bob.id()).expect("asks");
+    let (old, _) = w.changed(&keys, &code, None);
+    let view = w.read_old(&old).view;
+    let asks = view.recovery_change_asks(&w.bob.id()).expect("asks");
     assert!(asks.keeps_me);
-    let left_out = old_view.recovery_change_asks(&w.carol.id());
+    let made = RecoveryChangeId::of(keys.recovery_public_key());
+    assert_eq!(asks.characters, made.characters());
+    let left_out = view.recovery_change_asks(&w.carol.id());
     assert!(left_out.is_some_and(|asks| !asks.keeps_me));
-
-    let anchor = AccountAnchor {
-        identity: keys.identity_public_key(),
-        recovery: code.public_key(),
-    };
-    let new_view = read_fleet(&anchor, &w.new_key, &NEW_DOC, Vec::new(), new).view;
-    assert_eq!(
-        new_view.recovery_change_characters(code.public_key()),
-        Some(asks.characters)
-    );
-    // No move made the account's first document.
-    assert_eq!(old_view.recovery_change_characters(code.public_key()), None);
 }
 
 /// Worked out by a separate implementation (Python's `hashlib`): every
 /// client must show the same ones.
 #[test]
 fn a_change_has_the_same_characters_everywhere() {
-    let characters = |new, left| {
-        RecoveryChangeId::of([new; 32])
-            .characters(&[left; 32])
-            .to_string()
-    };
-    assert_eq!(characters(2, 1), "K602-H76S-F0PR");
-    // The document left counts.
-    assert_eq!(characters(1, 2), "VC85-0Y7E-J7P1");
+    let characters = |key| RecoveryChangeId::of([key; 32]).characters().to_string();
+    assert_eq!(characters(1), "3ZHH-WNJ8-HASH");
+    assert_eq!(characters(2), "4WEH-AHZH-ZZGR");
 }
 
 /// Carol knows the change's document and key, as a device it keeps does. She

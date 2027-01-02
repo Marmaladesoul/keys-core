@@ -1122,10 +1122,10 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     );
     let view = new.read(&me).await?;
     if options.new_recovery_code.is_some() {
-        let characters = (view.succession)
-            .new_recovery_code_characters(new.recovery.clone())?
-            .context("the new document names none it left")?;
-        println!("{who}: shows the new recovery code's characters={characters}");
+        println!(
+            "{who}: shows the new recovery code's characters={}",
+            new_account.new_recovery_code_characters()
+        );
     }
     store_fleet(dir, &new, plan.epoch())?;
     print_view(who, &view, &names, &me_id);

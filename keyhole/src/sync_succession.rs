@@ -75,6 +75,8 @@ use crate::sync_serve::{RemoveDevice, Serve};
 /// The account keys Lost or Stolen replaces the account's with, kept from
 /// before the call until the move is named.
 const NEW_ACCOUNT_FILE: &str = "account.keys.new";
+/// Where account keys taken up came from, if this device ran the replacement.
+const KEPT: &str = "kept";
 
 /// What a client deletes to leave an account: the account's keys and this
 /// device's.
@@ -634,7 +636,7 @@ fn take_up_account_keys(service: &SyncService, dir: &Path, waiting: &AwaitedKeys
         return Ok(false);
     };
     let (keys, from) = match kept_new_account(dir, &waiting.identity)? {
-        Some(kept) => (kept, "kept"),
+        Some(kept) => (kept, KEPT),
         None => match view.succession.take_up_account_keys(
             me,
             DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?,
@@ -655,11 +657,12 @@ fn take_up_account_keys(service: &SyncService, dir: &Path, waiting: &AwaitedKeys
         _ => {}
     }
     store_move(dir, &waiting.moved.fleet_key, &waiting.moved.doc_id)?;
-    if let Some(recovery) = &waiting.moved.new_recovery {
-        let characters = (view.succession)
-            .new_recovery_code_characters(recovery.clone())?
-            .context("a move whose new document names none it left")?;
-        println!("serve: shows the new recovery code's characters={characters}");
+    // Only the device that made the change shows them.
+    if from == KEPT && waiting.moved.new_recovery.is_some() {
+        println!(
+            "serve: shows the new recovery code's characters={}",
+            keys.new_recovery_code_characters()
+        );
     }
     println!(
         "serve: took up the account keys epoch={} from={from}",
