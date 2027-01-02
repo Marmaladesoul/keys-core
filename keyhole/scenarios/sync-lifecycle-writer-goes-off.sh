@@ -41,6 +41,9 @@ as a; "$KEYHOLE" create-entry "$VA" "Made on A" $(keyfile) >/dev/null
 serve a "$A" "$VA"
 await b "^activity: Merged( |$)"
 await c "^activity: Merged( |$)"
+# A device counts the time to its write from a full read of the account after
+# its save, so each has one before the first save.
+all_quiet
 rm "$WORK/b.unsaved"
 await b "^serve: saved$"
 sleep "$SAVES_APART_SECS"
