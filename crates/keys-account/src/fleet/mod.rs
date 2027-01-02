@@ -57,8 +57,8 @@ use crate::statement::{DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, 
 pub use carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 pub use friendship_link::FriendshipLink;
 pub use index::{
-    FIRST_VAULT_EPOCH, Heads, HeldVault, IndexRefused, TakenPart, moved_off, plan_index,
-    plan_take_part,
+    FIRST_VAULT_EPOCH, Heads, HeldVault, HoldingOwed, IndexRefused, TakenPart, moved_off,
+    plan_holding_again, plan_index, plan_take_part,
 };
 pub use intent::{DeviceSwitch, SwitchIntent};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};

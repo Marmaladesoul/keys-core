@@ -24,8 +24,8 @@ use keys_sync::host::{KeyError, VaultKey};
 use keys_sync::state_file::{Loaded, Proof, load};
 use keys_sync::{
     AccountPhase, ContentHash, CopiesSkipped, CopyOpener, CopyOpens, DocId, FirstCopyRefused,
-    IndexedVault, MergeStatus, MoveWord, NodeId, Phase, PublishStatus, RekeyedVault, Removal,
-    RoundEnd, SwitchOffRefused, SwitchOn, SwitchedOn, SwitchedOnVault, SyncHint, TakePart,
+    IndexedVault, MergeStatus, MoveWord, NodeId, NodePhase, Phase, PublishStatus, RekeyedVault,
+    Removal, RoundEnd, SwitchOffRefused, SwitchOn, SwitchedOn, SwitchedOnVault, SyncHint, TakePart,
     TakeUpRefused, VaultId, VaultSyncWanted, VerbError,
 };
 
@@ -66,6 +66,34 @@ async fn b_names(p: &Pair, v: &VaultId, fleet_vault: FleetVaultId) {
         }])
         .await
         .expect("desired");
+}
+
+/// While its node is bound again, a device is told to ask again: it isn't
+/// told it isn't enrolled, as its keys are only read with the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_whose_node_is_bound_again_is_to_ask_again() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let service = &p.b.service;
+    assert_eq!(once_read(|| service.switched_off()).await, Ok(vec![]));
+
+    let faults = p.b.faults();
+    faults.hang_bind.store(true, Ordering::SeqCst);
+    net.lose(p.b.node().expect("bound"));
+    until("the next node to be binding", || {
+        service.node_status().phase == NodePhase::Binding
+    })
+    .await;
+    assert_eq!(
+        service.switched_off().await,
+        Err(VerbError::FleetUnread),
+        "from the account as last read"
+    );
+    assert_eq!(service.switched_on().await, Err(VerbError::FleetUnread));
+
+    faults.hang_bind.store(false, Ordering::SeqCst);
+    until("the next node", || p.b.node().is_some()).await;
+    assert_eq!(once_read(|| service.switched_off()).await, Ok(vec![]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -767,6 +795,45 @@ async fn a_device_switched_on_with_no_copy_takes_the_newest_copy_that_opens() {
     password_agrees(&p.b, &v).await;
     until("b to merge a's copy and publish", || {
         p.b.status(&v).publish == PublishStatus::Current
+    })
+    .await;
+}
+
+/// b takes its part before it has a copy, so its holding names none. Once it
+/// has kept its first copy it says so, without taking part again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_copy_is_said_without_taking_part_again() {
+    let net = FakeNet::default();
+    let tuned = Tunables {
+        claim_after: Duration::from_millis(50),
+        claim_interval: Duration::from_millis(50),
+        ..tunables()
+    };
+    let (p, v, _) = b_with_no_copy(&net, tuned, Heads::Accepted).await;
+    once_read(|| {
+        p.b.service.take_part(TakePart {
+            vault_key: p.db.vault_key(),
+        })
+    })
+    .await
+    .expect("takes part");
+    // The copies b's holding names, as a reads it.
+    let named = || {
+        let read = p.a.service.account_status().read?;
+        let vault = read.view.vaults.first()?.clone();
+        let mut holdings = vault.holdings.into_iter();
+        let (_, holding) = holdings.find(|(device, _)| *device == p.db.fleet_id())?;
+        Some((holding.own_head, holding.peer_heads))
+    };
+    until("a to read b's holding", || named().is_some()).await;
+    assert_eq!(named(), Some((None, Vec::new())), "b has no copy yet");
+
+    let first = (p.b.service.first_copy(v.clone(), opener(all_but_c)).await).expect("a first copy");
+    p.b.files.set(&v, &first.copy);
+    let _engine = p.b.unlock(&v).await;
+    let of_a = (p.da.fleet_id(), ContentHash::of(&first.copy).0);
+    until("a to read that b has its copy", || {
+        named().is_some_and(|(_, peers)| peers.contains(&of_a))
     })
     .await;
 }

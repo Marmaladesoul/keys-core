@@ -29,6 +29,10 @@ pub const SAFETY_TICK: Duration = Duration::from_mins(5);
 pub const BACKOFF_INITIAL: Duration = Duration::from_secs(2);
 /// The longest retry delay.
 pub const BACKOFF_MAX: Duration = Duration::from_mins(5);
+/// How long a node has to last for its loss to be taken as a first one, and
+/// another bound at once. Longer than [`BACKOFF_MAX`], so that one that
+/// keeps being lost goes on being spaced out.
+pub const NODE_STEADY_AFTER: Duration = Duration::from_mins(10);
 /// How long network changes are gathered before the core acts on them.
 pub const NETWORK_DEBOUNCE: Duration = Duration::from_secs(3);
 /// How many merges one device's copies may cost in a burst.
@@ -114,6 +118,13 @@ pub const ENDED_FRIENDSHIP_SERVE_WINDOW: Duration = Duration::from_hours(30 * 24
 /// holds it before the core gives up and removes nothing. A device online
 /// with this one fetches it within a fleet read, a few seconds.
 pub const RELEASE_SEEN_DEADLINE: Duration = Duration::from_secs(60);
+/// How long after this device's vault file comes to hold another device's
+/// copy the core says so in the account, so that one write covers several
+/// quick saves.
+pub const CLAIM_AFTER: Duration = Duration::from_secs(30);
+/// The least time between two such writes for one vault: each goes to every
+/// device of the account, however long someone keeps editing.
+pub const CLAIM_INTERVAL: Duration = Duration::from_mins(10);
 /// How long the core waits before asking a device again whether it holds a
 /// release, after the device couldn't be reached or stopped answering.
 pub const RELEASE_ASK_RETRY: Duration = Duration::from_secs(2);
@@ -186,6 +197,7 @@ pub struct Tunables {
     pub safety_tick: Duration,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
+    pub node_steady_after: Duration,
     pub network_debounce: Duration,
     pub derive_burst: u32,
     pub derive_refill: Duration,
@@ -206,6 +218,8 @@ pub struct Tunables {
     pub ended_friendship_serve_window: Duration,
     pub release_seen_deadline: Duration,
     pub release_ask_retry: Duration,
+    pub claim_after: Duration,
+    pub claim_interval: Duration,
     /// Each known fleet writer's, in [`ALLOWANCE_UNIT_BYTES`].
     pub fleet_writer_allowance: Rate,
     /// The fleet's unknown writers', together.
@@ -239,6 +253,7 @@ impl Default for Tunables {
             safety_tick: SAFETY_TICK,
             backoff_initial: BACKOFF_INITIAL,
             backoff_max: BACKOFF_MAX,
+            node_steady_after: NODE_STEADY_AFTER,
             network_debounce: NETWORK_DEBOUNCE,
             derive_burst: DERIVE_BURST,
             derive_refill: DERIVE_REFILL,
@@ -259,6 +274,8 @@ impl Default for Tunables {
             ended_friendship_serve_window: ENDED_FRIENDSHIP_SERVE_WINDOW,
             release_seen_deadline: RELEASE_SEEN_DEADLINE,
             release_ask_retry: RELEASE_ASK_RETRY,
+            claim_after: CLAIM_AFTER,
+            claim_interval: CLAIM_INTERVAL,
             fleet_writer_allowance: FLEET_WRITER_ALLOWANCE,
             fleet_others_allowance: FLEET_OTHERS_ALLOWANCE,
             friendship_friend_allowance: FRIENDSHIP_FRIEND_ALLOWANCE,

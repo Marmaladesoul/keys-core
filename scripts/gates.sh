@@ -61,17 +61,18 @@ KEEPASS_CORE_URL="https://github.com/Marmaladesoul/keepass-core"
 CRATES_IO_SOURCE="registry+https://github.com/rust-lang/crates.io-index"
 KEEPASS_CORE_BRANCH="main"
 
-# iroh-docs is pinned (root Cargo.toml [patch]) to an unreleased upstream commit
-# carrying its #117/#118 fixes, so it too comes from git until a release carries
-# them. The pin gate verifies the locked rev is on this branch's history. Remove
-# this and the iroh-docs arm of the pin gate once iroh-docs publishes a release
-# that carries both fixes.
-IROH_DOCS_URL="https://github.com/n0-computer/iroh-docs"
-IROH_DOCS_BRANCH="main"
-# The exact commit Cargo.toml's [patch] pins (iroh-docs#117/#118). The gate
-# accepts only this rev, so the exception can't silently widen to another git
-# commit; bump it here together with the [patch] when the pin moves.
-IROH_DOCS_REV="1aca659cb57e0cd5ae22f072584931b203c09761"
+# iroh-docs is pinned (root Cargo.toml [patch]) to a commit of our fork, which
+# carries four unreleased fixes: #117 and #118 from upstream's main, and the
+# open pull requests #111 and #114. So it too comes from git until a release
+# carries them. The pin gate verifies the locked rev is on this branch's
+# history. Remove this and the iroh-docs arm of the pin gate once iroh-docs
+# publishes a release that carries all four.
+IROH_DOCS_URL="https://github.com/Marmaladesoul/iroh-docs"
+IROH_DOCS_BRANCH="carried-fixes"
+# The exact commit Cargo.toml's [patch] pins. The gate accepts only this rev,
+# so the exception can't silently widen to another git commit; bump it here
+# together with the [patch] when the pin moves.
+IROH_DOCS_REV="508350902fdaed34556d991e85ff27967f6ebecb"
 
 # The sibling keepass-core checkout the vault tests fall back to when
 # KEYS_TEST_FIXTURES_DIR is unset (see crates/keys-ffi/tests/common/mod.rs).
@@ -373,8 +374,8 @@ gate_keepass_pin() {
     done
     locked="$(sort -u <<<"$locked" | sed '/^$/d')"
 
-    # iroh-docs is the one other git crate allowed, pinned to an unreleased
-    # upstream commit for its #117/#118 fixes. Check and strip its row, then the
+    # iroh-docs is the one other git crate allowed, pinned to a commit of our
+    # fork for four unreleased fixes. Check and strip its row, then the
     # rest must be exactly keepass-core/-merge.
     local iroh_rows iroh_sources iroh_rev
     iroh_rows="$(grep '^iroh-docs ' <<<"$locked" || true)"

@@ -1174,8 +1174,6 @@ async fn a_join_cut_short_before_its_link_is_taken_up_after_a_relaunch() {
         .set_account(Some(config(&bob.account, &bob.key, bob.fleet)))
         .await
         .expect("account");
-    // Until the node is up, any verb answers `NotEnrolled`.
-    until("the node to bind", || relaunched.node().is_some()).await;
     // The session is run again, so she is verified again too.
     let join = || asked(|| service.join_friendship(alice_id, bob.account.keys(), place.clone()));
     assert_eq!(join().await, Err(FriendshipRefused::VerifyAgain.into()));
@@ -1785,10 +1783,17 @@ async fn another_account_is_given_none_of_the_friendships() {
 
 /// A client that couldn't store a move to a new recovery code names the
 /// document it left again, and keeps what it remembers of its friendships.
+/// The new document has nobody in it, as everyone is to be verified again, so
+/// they are kept only while the move is recent: no window, as other tests
+/// have, would forget them at the first read there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_recovery_code_not_stored_leaves_the_friendships() {
     let net = FakeNet::default();
-    let f = befriended(&net, tunables()).await;
+    let tuned = Tunables {
+        previous_doc_serve_window: Duration::from_secs(3600),
+        ..tunables()
+    };
+    let f = befriended(&net, tuned).await;
     let alice = &f.alice;
     let (keys, new_code) = AccountKeys::generate().expect("rng");
     let (keys, new_code) = (Arc::new(keys), Arc::new(new_code));
@@ -1829,6 +1834,12 @@ async fn a_new_recovery_code_not_stored_leaves_the_friendships() {
             .expect("named");
         let known = state_of(&alice.a).fleet.expect("fleet").friendships;
         assert!(known.contains_key(&f.bob_id));
+        // What reading the new one forgot would be on disk once the old one
+        // is named, and looked for before reading that links it again.
+        until("the document named to be read", || {
+            alice.a.service.account_status().read.is_some()
+        })
+        .await;
     }
 }
 

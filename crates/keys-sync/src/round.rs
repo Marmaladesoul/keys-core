@@ -626,6 +626,10 @@ pub(crate) struct RoundReport {
     pub(crate) memo: RoundMemo,
     /// The merges that ran, in order.
     pub(crate) merges: Vec<Merge>,
+    /// The present copies of the account's own devices that this round left
+    /// unread as merged already: each device, its head's sequence and the
+    /// copy it names.
+    pub(crate) present: Vec<(DeviceId, u64, ContentHash)>,
     /// The attach whose engine ran them.
     pub(crate) attachment: Option<u64>,
     pub(crate) merged_at_ms: Option<u64>,
@@ -669,6 +673,7 @@ impl RoundReport {
         Self {
             memo,
             merges: Vec::new(),
+            present: Vec::new(),
             attachment: None,
             merged_at_ms: None,
             raised: Vec::new(),
@@ -1364,6 +1369,9 @@ async fn pull<T: Transport>(
             || report.memo.parked.get(&device) == Some(&head.sequence)
         {
             // Merged already (or an older head put back).
+            if from.account.is_none() && last == Some(head.sequence) {
+                report.present.push((device, head.sequence, copy_hash));
+            }
             continue;
         }
         match report.memo.kdf_pending.get(&device) {

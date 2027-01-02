@@ -175,12 +175,12 @@ pub enum VerbError {
     /// with no one.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
-    /// The account's fleet document hasn't been read enough yet (nothing
-    /// read since it was named, the latest read missed entries, a fleet
-    /// write of this device's isn't in it yet, or, to take up a vault
-    /// switched on here, no peer has synced it with this device since the
-    /// node started or the network changed), so what the verb needs from
-    /// it can't be told. Ask again once it has been read;
+    /// The account's fleet document hasn't been read enough yet (nothing read
+    /// since it was named, the latest read missed entries, the node is still
+    /// being started, a fleet write of this device's isn't in it yet, or, to
+    /// take up a vault switched on here, no peer has synced it with this
+    /// device since the node started or the network changed), so what the
+    /// verb needs from it can't be told. Ask again once it has been read;
     /// [`SyncService::remove`] is not the answer to this.
     #[error("the fleet document hasn't been read enough yet")]
     FleetUnread,
@@ -1039,7 +1039,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// id the list names), one this device is letting go, and one that
     /// moved meanwhile; a client keeping an id for such a vault offers to
     /// index it again. Call it once the app is unlocked: at each unlock,
-    /// and after naming a move.
+    /// and after naming a move. In between, the core keeps the holding in
+    /// step with the copies the vault file comes to hold, by itself.
     ///
     /// # Errors
     /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],

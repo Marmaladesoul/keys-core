@@ -397,7 +397,9 @@ impl<B: TransportBinder> Actor<B> {
         let planned = (|| {
             let transport = self.fleet_writer()?;
             let read = self.read_to_move_from(RemovalSet::Nobody)?;
-            let me = self.enrolment_in(&read).ok_or(VerbError::NotEnrolled)?;
+            let me = self
+                .enrolment_in(&read)
+                .ok_or_else(|| self.not_enrolled())?;
             // Each held vault still synced on the document its ticket is
             // for, and indexed there as the list names it.
             let mut local: BTreeMap<FleetVaultId, VaultId> = BTreeMap::new();
@@ -520,7 +522,7 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// The node, if this device can write to the fleet document now.
-    fn fleet_writer(&self) -> Result<Arc<B::Transport>, VerbError> {
+    pub(super) fn fleet_writer(&self) -> Result<Arc<B::Transport>, VerbError> {
         if let Some(reason) = self.node_unavailable() {
             return Err(VerbError::NodeUnavailable(reason));
         }
@@ -528,7 +530,7 @@ impl<B: TransportBinder> Actor<B> {
             return Err(refused);
         }
         self.account.as_ref().ok_or(VerbError::NoAccount)?;
-        let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (transport, _) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         Ok(transport)
     }
 
@@ -598,9 +600,9 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// What this device has of `vault`'s copies, for its holding: its own
-    /// copy, and what it has merged from each current device in this run
+    /// copy, and what its vault file holds of each current device's
     /// (nothing claimed while a merge waits for the engine's save).
-    fn heads(&self, vault: &VaultId) -> Heads {
+    pub(super) fn heads(&self, vault: &VaultId) -> Heads {
         let status = self.vault_status(vault);
         let replaced = self.file_replaced(vault);
         let vouched = self.state.vaults.get(vault).and_then(|r| r.vouched);
@@ -621,7 +623,7 @@ impl<B: TransportBinder> Actor<B> {
 
     /// Whether `vault`'s file was replaced, and may lack what this device
     /// said before that it had merged.
-    fn file_replaced(&self, vault: &VaultId) -> bool {
+    pub(super) fn file_replaced(&self, vault: &VaultId) -> bool {
         let record = self.state.vaults.get(vault);
         record.is_some_and(|record| record.file_replaced)
     }

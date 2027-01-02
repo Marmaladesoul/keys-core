@@ -1031,7 +1031,7 @@ impl<B: TransportBinder> Actor<B> {
         person: &PersonId,
     ) -> Result<(Arc<B::Transport>, Option<FriendshipPlace>), VerbError> {
         let account = self.account.as_ref().ok_or(VerbError::NoAccount)?;
-        let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (transport, _) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         if let Some(refused) = self.fleet_write_refused() {
             return Err(refused);
         }
@@ -1212,7 +1212,7 @@ impl<B: TransportBinder> Actor<B> {
         account: &AccountKeys,
         place: &FriendshipPlace,
     ) -> Result<(Arc<B::Transport>, SealedFleetWrite), VerbError> {
-        let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (_, device) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         let link = FriendshipLink::sign(account, &device, &person, place.clone())
             .map_err(|_| VerbError::Unsealable)?;
         self.seal_for_friends(&AccountRecord::FriendshipLink(link))
@@ -1225,7 +1225,7 @@ impl<B: TransportBinder> Actor<B> {
         if let Some(refused) = self.fleet_write_refused() {
             return Err(refused);
         }
-        let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let (transport, _) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
         Ok((transport, self.seal_fleet(record)?))
     }
 
@@ -1266,7 +1266,7 @@ impl<B: TransportBinder> Actor<B> {
             return;
         }
         let Some((transport, _)) = self.bound() else {
-            let _ = reply.send(Err(VerbError::NotEnrolled));
+            let _ = reply.send(Err(self.not_enrolled()));
             return;
         };
         // Read with the fleet document, which has been read. Until that shows
@@ -1359,7 +1359,7 @@ impl<B: TransportBinder> Actor<B> {
     /// a device list written from less could leave a device out.
     fn ready_to_tend(&self) -> Result<IdentityKey, VerbError> {
         let account = self.account.as_ref().ok_or(VerbError::NoAccount)?;
-        self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        self.enrolled().ok_or_else(|| self.not_enrolled())?;
         match self.account_unsettled() {
             Some(unsettled) => Err(unsettled),
             None => Ok(account.config.identity),
@@ -1401,7 +1401,7 @@ impl<B: TransportBinder> Actor<B> {
             Ok(read.view.word_on(&person))
         });
         let write = word_of.and_then(|word_of| {
-            let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+            let (transport, _) = self.enrolled().ok_or_else(|| self.not_enrolled())?;
             let removals = (PersonRemoved::sign(account, &person, &word_of).into_iter())
                 .map(|removal| self.seal_for_friends(&AccountRecord::PersonRemoved(removal)))
                 .map(|write| write.map(|(_, removal)| removal))

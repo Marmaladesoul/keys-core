@@ -582,8 +582,9 @@ fn park_conflicts_held_entry_group_rename_adopts_and_stays_loop_safe() {
 /// icon is unreferenced (hold-open keeps local's icon) and the save-time GC
 /// would strip it, so it must NOT count as a real change. If it did, every
 /// merge would re-save with different bytes → push → peer merges → push →
-/// forever. Asserts the reconcile is a no-op, the badge is set, local's
-/// icon is kept, and a re-reconcile stays a no-op (idempotent).
+/// forever. Asserts the reconcile takes no content, the badge is set, local's
+/// icon is kept, and a re-reconcile of the same file, phantom icon and all, is
+/// a no-op.
 #[test]
 fn park_conflicts_holds_icon_conflict_loop_safe() {
     let mut f = fixture();
@@ -621,16 +622,23 @@ fn park_conflicts_holds_icon_conflict_loop_safe() {
     let bytes = external.save_to_bytes().expect("save");
     std::fs::write(&f.kdbx_path, &bytes).expect("write");
 
-    // A held icon conflict changes nothing locally (hold-open keeps
-    // local_icon; the peer's pool icon is a phantom the save-GC strips) →
-    // loop-safe `NoChange`, not `Applied`.
+    // A held icon conflict takes no content (hold-open keeps local_icon; the
+    // peer's pool icon is a phantom the save-GC strips). Adding an icon does
+    // stamp the file's `settings_changed`, and that date is taken, once.
     let result = f
         .engine
         .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
         .expect("reconcile");
-    assert!(
-        matches!(result, ParkConflictsResult::NoChange),
-        "a held icon conflict must be a no-op (loop-safe), got {result:?}",
+    let ParkConflictsResult::Applied { applied, .. } = &result else {
+        panic!("the file's newer settings date must be reported, got {result:?}");
+    };
+    assert!(applied.settings_updated, "got {applied:?}");
+    let mut content = applied.clone();
+    content.settings_updated = false;
+    assert_eq!(
+        content,
+        keys_engine::MergeStats::default(),
+        "a held icon conflict must take no content",
     );
 
     // Badge set; local icon kept.
@@ -646,8 +654,8 @@ fn park_conflicts_holds_icon_conflict_loop_safe() {
         after.icon,
     );
 
-    // Idempotent: a second reconcile with no further disk change is still a
-    // no-op and the badge persists — the loop is dead.
+    // A second reconcile with no further disk change is a no-op and the badge
+    // persists — the loop is dead.
     let again = f
         .engine
         .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())

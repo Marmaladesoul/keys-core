@@ -82,6 +82,8 @@ await c "^trusted: opened device-keys$"
 await d "^new: joined fleet$"
 await c "^serve: account paired$"
 await d "^serve: account paired$"
+# It joins the vault's document after that, which needs C.
+await d "^serve: doc "
 stop c
 stop d
 never c "^trusted: sent opening$"
