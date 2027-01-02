@@ -216,9 +216,10 @@ const NOT_HOSTED_GIVE_UP_AFTER: Duration = Duration::from_mins(5);
 /// it, and a peer that hasn't refuses a new dial as already syncing.
 /// iroh-docs reports no such refusal and doesn't dial again, so the write
 /// would wait for the pair's next round. Nothing tells this side when the
-/// peer has noted it, so the wait is a guess: about twice the longest gap measured, 258 ms, between two
-/// nodes whose round had run over a relay while the new dial took a direct
-/// path. A peer that takes longer still refuses the dial.
+/// peer has noted it, so the wait is a guess: about twice the longest gap
+/// measured, 258 ms, between two nodes whose round had run over a relay
+/// while the new dial took a direct path. A peer that takes longer still
+/// refuses the dial.
 const ROUND_SETTLE_DELAY: Duration = Duration::from_millis(500);
 
 /// How long such a dial waits at most, however many rounds end meanwhile: a
@@ -4006,27 +4007,30 @@ mod tests {
         }
 
         /// Whether an entry the peer writes now reaches the node in time, with
-        /// the peer dialling again each time it is refused.
+        /// the peer dialling until it does.
         async fn peers_write_crosses(&self) -> bool {
             let author = self
                 .replica
                 .import_author(iroh_docs::Author::from_bytes(&[7; 32]))
                 .await
                 .expect("author");
-            let content = b"1";
+            let (key, content) = (b"from the peer", b"1");
             self.replica
                 .insert_local(
                     self.namespace,
                     author,
-                    b"from the peer".to_vec().into(),
+                    key.to_vec().into(),
                     iroh_blobs::Hash::new(content),
                     content.len() as u64,
                 )
                 .await
                 .expect("write");
             tokio::time::timeout(AFTER_REFUSAL_WAIT, async {
-                loop {
-                    let round = iroh_docs::net::connect_and_sync(
+                // The node's store, not the round's outcome: a round the node
+                // dialled may have carried it first.
+                while !holds_entry(&self.node, self.namespace, key).await {
+                    // Refused or failed, it is dialled again.
+                    let _ = iroh_docs::net::connect_and_sync(
                         &self.peer,
                         &self.replica,
                         self.namespace,
@@ -4034,9 +4038,6 @@ mod tests {
                         None,
                     )
                     .await;
-                    if round.is_ok_and(|round| round.outcome.num_sent > 0) {
-                        break;
-                    }
                     tokio::time::sleep(ROUND_SETTLE_DELAY).await;
                 }
             })
@@ -4084,9 +4085,9 @@ mod tests {
     }
 
     /// A write made just as a round ends reaches a peer that hasn't noted the
-    /// end yet. Dialled at once, the peer refuses, iroh-docs counts the
-    /// refused dial as running from then on, and with no gossip between the
-    /// two the write never arrives.
+    /// end yet. Dialled at once, the peer refuses, iroh-docs doesn't dial
+    /// again, and with no gossip between the two the write waits for a round
+    /// that nothing here starts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_write_as_a_round_ends_reaches_a_peer_slow_to_note_the_end() {
         let (blob_dir, doc_dir) = (
