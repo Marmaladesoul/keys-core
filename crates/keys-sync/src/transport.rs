@@ -215,7 +215,8 @@ pub enum TransportError {
     /// The ticket doesn't describe a document.
     #[error("not a document ticket")]
     InvalidTicket,
-    /// No peer served the content in time.
+    /// No peer served the content in time, or answered a join for its
+    /// document.
     #[error("the content didn't arrive")]
     ContentUnavailable,
     /// The content is larger than the fetch's cap.
@@ -394,13 +395,13 @@ pub trait Transport: Send + Sync + 'static {
 
     /// Joins the document a ticket describes, with nothing downloaded by
     /// default, and returns its id once a first sync round has succeeded;
-    /// fails if none does in time (a failed round, such as a dial of an
-    /// offline ticket peer, doesn't count). It dials `also` as well as the
-    /// ticket's peers: a ticket names only the nodes of the device that made
-    /// it. Only the ticket's peers decide whether there is a round to wait
-    /// for: a ticket naming only this node, for a document it holds, has
-    /// none, whatever is in `also`, and its join returns once the document
-    /// syncs.
+    /// [`TransportError::ContentUnavailable`] if none does in time (a failed
+    /// round, such as a dial of an offline ticket peer, doesn't count). It
+    /// dials `also` as well as the ticket's peers: a ticket names only the
+    /// nodes of the device that made it. Only the ticket's peers decide
+    /// whether there is a round to wait for: a ticket naming only this node,
+    /// for a document it holds, has none, whatever is in `also`, and its join
+    /// returns once the document syncs.
     fn join_doc(
         &self,
         ticket: String,

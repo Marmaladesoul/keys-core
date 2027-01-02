@@ -500,7 +500,9 @@ impl SyncService {
     /// [`SyncVerbError::FleetUnread`] (ask again);
     /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::NodeUnavailable`],
-    /// [`SyncVerbError::PairingInFlight`], or a join's.
+    /// [`SyncVerbError::PairingInFlight`], or a join's
+    /// ([`crate::SyncTransportFailure::ContentUnavailable`] if no device that
+    /// has the vault answered in time: ask again later).
     pub async fn take_up_switch_on(
         &self,
         vault_id: String,

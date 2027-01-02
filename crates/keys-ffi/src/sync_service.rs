@@ -565,6 +565,9 @@ pub enum SyncTransportFailure {
     NodeLost,
     DocMissing,
     InvalidTicket,
+    /// No other device served the content in time, or answered a join for
+    /// its document: most likely they're off, so asking again later can
+    /// work.
     ContentUnavailable,
     ContentTooLarge,
     NewerEntryExists,
