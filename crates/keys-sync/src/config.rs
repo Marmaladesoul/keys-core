@@ -95,8 +95,15 @@ pub const FRIENDSHIP_READ_DEADLINE: Duration = Duration::from_secs(300);
 /// entries there are, going through them takes at most a quarter of the time.
 pub const LISTING_REST_FACTOR: u32 = 3;
 /// The least time from the start of one read of the fleet document to the
-/// next, however often it changes.
+/// next in the long run, however often it changes. Also the least from one
+/// read of a friendship's document to the next.
 pub const FLEET_READ_INTERVAL: Duration = Duration::from_secs(5);
+/// How many reads of the fleet document may follow one another without
+/// waiting for [`FLEET_READ_INTERVAL`]: only a read fetches what an entry
+/// holds, and the device that wrote it may go off a moment later. Enough for
+/// two devices that write together in an account of five: each write is read
+/// as it lands, and again as a round with each of the four others ends.
+pub const FLEET_READ_BURST: u32 = 2 * (1 + 4);
 /// How long following the account to a new fleet document reads it for
 /// the removal's records (and a removal reads back what it wrote there)
 /// before giving up until the old document's next read. The device that
@@ -212,6 +219,7 @@ pub struct Tunables {
     pub fleet_read_deadline: Duration,
     pub fleet_fetch_patience: Duration,
     pub friendship_read_deadline: Duration,
+    pub fleet_read_burst: u32,
     pub fleet_read_interval: Duration,
     pub fleet_follow_deadline: Duration,
     pub previous_doc_serve_window: Duration,
@@ -241,6 +249,15 @@ impl Tunables {
             refill: self.derive_refill,
         }
     }
+
+    /// How often the fleet document may be read.
+    #[must_use]
+    pub fn fleet_read_rate(&self) -> Rate {
+        Rate {
+            burst: u64::from(self.fleet_read_burst),
+            refill: self.fleet_read_interval,
+        }
+    }
 }
 
 impl Default for Tunables {
@@ -268,6 +285,7 @@ impl Default for Tunables {
             fleet_read_deadline: FLEET_READ_DEADLINE,
             fleet_fetch_patience: FLEET_FETCH_PATIENCE,
             friendship_read_deadline: FRIENDSHIP_READ_DEADLINE,
+            fleet_read_burst: FLEET_READ_BURST,
             fleet_read_interval: FLEET_READ_INTERVAL,
             fleet_follow_deadline: FLEET_FOLLOW_DEADLINE,
             previous_doc_serve_window: PREVIOUS_DOC_SERVE_WINDOW,

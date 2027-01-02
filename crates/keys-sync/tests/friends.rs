@@ -1032,6 +1032,7 @@ async fn a_new_device_is_not_told_nothing_is_owed_before_it_reads_itself() {
     let net = FakeNet::default();
     let f = befriended(&net, tunables()).await;
     let tuned = Tunables {
+        fleet_read_burst: 1,
         fleet_read_interval: Duration::from_millis(500),
         ..tunables()
     };

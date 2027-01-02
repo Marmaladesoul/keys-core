@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Pair, Peer, config, devices_seen, enrol, fleet_key, pair, tunables,
-    until, vault, wanted,
+    Account, Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, fleet_key, pair,
+    tunables, until, vault, wanted,
 };
 use keys_account::fleet::{
     AccountFull, ENTRIES_PER_PERSON, FleetRecord, IssuedInvite, MAX_ACCOUNT_VAULTS,
@@ -614,4 +614,20 @@ async fn an_entry_that_arrives_just_after_a_read_is_fetched_at_once() {
     restart_b_reading_seldom(&mut p, tunables()).await;
     let b_has_it = a_writes(&net, &p).await;
     until("b to fetch what a wrote", b_has_it).await;
+}
+
+/// However much is written, once the reads that may follow one another are
+/// spent the next waits for its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn once_the_burst_of_reads_is_spent_the_next_waits() {
+    let net = FakeNet::default();
+    let mut p = pair(&net, tunables()).await;
+    let one_read = Tunables {
+        fleet_read_burst: 1,
+        ..tunables()
+    };
+    restart_b_reading_seldom(&mut p, one_read).await;
+    let b_has_it = a_writes(&net, &p).await;
+    tokio::time::sleep(SETTLE).await;
+    assert!(!b_has_it(), "read again with no read left");
 }

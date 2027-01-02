@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 
 use crate::activity::{ActivityKind, SyncActivity};
 use crate::board::Board;
-use crate::budget::backoff;
+use crate::budget::{Budget, Rate, backoff};
 use crate::config::SyncConfig;
 use crate::engine::{
     IngestOutcome, KdfCostId, MirrorHeld, MirrorPoint, PersistenceTap, VaultEngine, Vouched,
@@ -963,9 +963,8 @@ struct AccountSlot {
     attempt: u32,
     /// When an incomplete or failed read is tried again.
     read_retry_at: Option<Instant>,
-    /// The earliest the next read starts, however often the document
-    /// changes.
-    read_not_before: Option<Instant>,
+    /// The reads that may still start, however often the document changes.
+    reads_left: Budget,
     /// The newest read, with the fleet key it was made with (which a
     /// later key given for the same document doesn't change).
     read: Option<(Arc<FleetRead>, Arc<FleetKey>)>,
@@ -1035,7 +1034,7 @@ impl AccountSlot {
         self.answers.no_longer_served_by(after, &devices)
     }
 
-    fn new(config: AccountConfig) -> Self {
+    fn new(config: AccountConfig, reads: Rate) -> Self {
         Self {
             config,
             moved_from: None,
@@ -1046,7 +1045,7 @@ impl AccountSlot {
             generation: 0,
             attempt: 0,
             read_retry_at: None,
-            read_not_before: None,
+            reads_left: Budget::new(reads, Instant::now()),
             read: None,
             read_generation: 0,
             missed: Missed::Nothing,
@@ -1069,6 +1068,12 @@ impl AccountSlot {
     /// Whether the latest read fetched and listed every entry in full.
     fn missed_nothing(&self) -> bool {
         self.missed == Missed::Nothing && !self.overflowed.any()
+    }
+
+    /// Whether the document is to be read again: it may have changed, or an
+    /// incomplete or failed read is to be tried again by `now`.
+    fn wants_read(&self, now: Instant) -> bool {
+        self.dirty || self.read_retry_at.is_some_and(|at| at <= now)
     }
 
     /// When to try again after a failed open or read, backing off further
@@ -2294,7 +2299,8 @@ impl<B: TransportBinder> Actor<B> {
                 } else if self.state.fleet.as_ref().map(|f| f.doc) != Some(config.doc) {
                     self.start_fleet_record(config.doc, another);
                 }
-                let mut slot = AccountSlot::new(config.clone());
+                let mut slot =
+                    AccountSlot::new(config.clone(), self.config.tunables.fleet_read_rate());
                 slot.moved_from = taken_up.map(|(_, from)| from);
                 slot.generation = self.next_generation();
                 self.account = Some(slot);
@@ -3111,8 +3117,9 @@ impl<B: TransportBinder> Actor<B> {
             if let Some(at) = account.read_retry_at {
                 consider(at);
             }
-            if account.dirty
-                && let Some(at) = account.read_not_before
+            if account.wants_read(now)
+                && let Some(at) =
+                    (account.reads_left).next_refill(self.config.tunables.fleet_read_rate())
             {
                 consider(at);
             }
@@ -3303,23 +3310,20 @@ impl<B: TransportBinder> Actor<B> {
         let Some((transport, _)) = self.bound() else {
             return;
         };
+        let reads = self.config.tunables.fleet_read_rate();
         let Some(account) = self.account.as_mut() else {
             return;
         };
         if account.busy {
             return;
         }
+        let read_due = account.wants_read(now) && account.reads_left.available(reads, now);
         match account.phase {
             FleetPhase::Closed => self.start_fleet_open(transport),
             FleetPhase::Waiting { retry_at } if retry_at <= now => {
                 self.start_fleet_open(transport);
             }
-            FleetPhase::Open
-                if (account.dirty || account.read_retry_at.is_some_and(|at| at <= now))
-                    && account.read_not_before.is_none_or(|at| at <= now) =>
-            {
-                self.start_fleet_read(transport, now);
-            }
+            FleetPhase::Open if read_due => self.start_fleet_read(transport, now),
             FleetPhase::Open
             | FleetPhase::Opening
             | FleetPhase::Missing
@@ -3427,7 +3431,7 @@ impl<B: TransportBinder> Actor<B> {
             tunables.fleet_read_deadline,
         );
         let patience = tunables.fleet_fetch_patience;
-        let interval = tunables.fleet_read_interval;
+        let reads = tunables.fleet_read_rate();
         let Some(account) = self.account.as_mut() else {
             return;
         };
@@ -3443,7 +3447,7 @@ impl<B: TransportBinder> Actor<B> {
         account.busy = true;
         account.dirty = false;
         account.read_retry_at = None;
-        account.read_not_before = Some(now + interval);
+        account.reads_left.take(reads, now);
         let first = account
             .waited_for
             .iter()
