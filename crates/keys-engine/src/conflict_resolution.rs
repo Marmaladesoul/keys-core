@@ -271,6 +271,8 @@ fn emit_resolved(engine: &Engine, outcome: &MergeOutcome) {
         // History-tombstone reconciliation rides the eager `apply_merge` on this
         // path, so there's no separate count to surface.
         history_pruned: 0,
+        // Nor for the settings it merges.
+        settings_updated: false,
     };
     engine.emit(ChangeEvent::ExternalChangeMerged { applied });
 }

@@ -582,7 +582,7 @@ pub(crate) fn save_rekeyed(
     new_key: &CompositeKey,
     temp_dir: Option<&Path>,
 ) -> Result<VouchedFile, EngineError> {
-    let (written, _seq_at_start) = save_inner(
+    let (written, seq_at_start) = save_inner(
         engine,
         path,
         kdbx,
@@ -591,6 +591,9 @@ pub(crate) fn save_rekeyed(
         Some(new_key),
         Destination::VaultFile,
     )?;
+    engine
+        .record_rekey_stamps(&kdbx.vault().meta, seq_at_start)
+        .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;
     Ok(written)
 }
 
@@ -815,8 +818,8 @@ fn save_inner(
     //     decrypt only under `new_key`. Applied *after* `replace_vault`
     //     so the `master_key_changed` / `settings_changed` meta stamps
     //     `rekey` writes land on the vault that actually gets
-    //     serialised (the mirror picks them up on its next ingest from
-    //     disk). The inner-stream key that protects field values is
+    //     serialised ([`save_rekeyed`] records them in the mirror once it
+    //     is written). The inner-stream key that protects field values is
     //     untouched — it's independent of the master key — so projected
     //     protected fields survive the rotation unchanged.
     if let Some(new_key) = rekey {
