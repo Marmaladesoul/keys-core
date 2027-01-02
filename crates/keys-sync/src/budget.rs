@@ -39,8 +39,9 @@ pub struct Rate {
 /// What is left of a [`Rate`]: a burst, refilled one at a time. Merges a
 /// device's copies may cost (a device whose copies keep failing runs dry
 /// and waits, rather than making this device derive a key for every copy
-/// it writes), or the KiB a writer's fetched values may (one that writes
-/// without end runs dry, and its entries wait). In memory only.
+/// it writes), the KiB a writer's fetched values may (one that writes
+/// without end runs dry, and its entries wait), or the reads of the
+/// account's document. In memory only.
 #[derive(Debug, Clone)]
 pub(crate) struct Budget {
     tokens: u64,

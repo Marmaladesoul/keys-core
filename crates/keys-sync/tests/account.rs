@@ -7,9 +7,11 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Peer, config, devices_seen, enrol, fleet_key, until, vault, wanted,
+    Account, Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, fleet_key, pair,
+    tunables, until, vault, wanted,
 };
 use keys_account::fleet::{
     AccountFull, ENTRIES_PER_PERSON, FleetRecord, IssuedInvite, MAX_ACCOUNT_VAULTS,
@@ -20,8 +22,8 @@ use keys_pairing::hybrid::{KeyId, KeyRole};
 use keys_pairing::{Invite, PairingAddress};
 use keys_sync::state_file::{Loaded, load};
 use keys_sync::{
-    AccountPhase, AccountProblem, AuthorId, DocId, MAX_FLEET_ENTRIES, NodePhase, Phase,
-    PublishStatus, VerbError, WaitReason,
+    AccountPhase, AccountProblem, AuthorId, DocId, MAX_FLEET_ENTRIES, NodeId, NodePhase, Phase,
+    PublishStatus, Tunables, VerbError, WaitReason,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -565,4 +567,67 @@ async fn a_full_account_refuses_only_the_invite_of_someone_new() {
     for removal in removals {
         assert_eq!(write(FleetRecord::PersonRemoved(removal)).await, Ok(()));
     }
+}
+
+/// Longer than any test here runs: no read waits this out.
+const NEVER: Duration = Duration::from_secs(600);
+
+/// Starts b again as `tuned`, with long-run reads of the account so far
+/// apart that none comes only because of the clock, and waits for its first.
+async fn restart_b_reading_seldom(p: &mut Pair, tuned: Tunables) {
+    p.b.service.shutdown().await;
+    p.b = p.b.relaunch_tuned(Tunables {
+        fleet_read_interval: NEVER,
+        safety_tick: NEVER,
+        ..tuned
+    });
+    p.b.service.set_desired(Vec::new()).await.expect("desired");
+    p.b.service
+        .set_account(Some(config(&p.account, &p.key, p.fleet)))
+        .await
+        .expect("account");
+    until("b to read the account", || {
+        p.b.service.account_status().last_read_ms.is_some()
+    })
+    .await;
+}
+
+/// Has a write to the account, and gives whether b's own store holds what it
+/// wrote.
+async fn a_writes(net: &FakeNet, p: &Pair) -> impl Fn() -> bool + use<> {
+    let before = net.hashes_by(p.fleet, p.da.author);
+    enrol(&p.a, &p.da).await;
+    let written = (net.hashes_by(p.fleet, p.da.author).into_iter())
+        .find(|hash| !before.contains(hash))
+        .expect("a new entry");
+    let (net, b) = (net.clone(), NodeId(p.db.enrolment.endpoint_id()));
+    move || net.holds(b, written)
+}
+
+/// The device that wrote an entry may go off at any moment, so one that
+/// arrives just after a read is fetched without waiting out the time between
+/// two reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_that_arrives_just_after_a_read_is_fetched_at_once() {
+    let net = FakeNet::default();
+    let mut p = pair(&net, tunables()).await;
+    restart_b_reading_seldom(&mut p, tunables()).await;
+    let b_has_it = a_writes(&net, &p).await;
+    until("b to fetch what a wrote", b_has_it).await;
+}
+
+/// However much is written, once the reads that may follow one another are
+/// spent the next waits for its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn once_the_burst_of_reads_is_spent_the_next_waits() {
+    let net = FakeNet::default();
+    let mut p = pair(&net, tunables()).await;
+    let one_read = Tunables {
+        fleet_read_burst: 1,
+        ..tunables()
+    };
+    restart_b_reading_seldom(&mut p, one_read).await;
+    let b_has_it = a_writes(&net, &p).await;
+    tokio::time::sleep(SETTLE).await;
+    assert!(!b_has_it(), "read again with no read left");
 }
