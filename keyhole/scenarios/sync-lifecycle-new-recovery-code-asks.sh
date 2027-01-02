@@ -5,12 +5,12 @@
 #
 # A, B and C sync one throwaway keyfile vault; C is off. A makes a new code
 # and changes to it, keeping B and C and re-keying the vault, without typing
-# the old one. A is killed before it takes the move up. B asks for the new
-# code, publishes nothing and isn't moved; the old code typed there is
-# refused, and so is one of another account's. A, started again, asks too, and
-# with the new code carries on with the keys it kept. Then the new code typed
-# on B takes it along. C, started only then, asks, and follows. An edit
-# crosses under the new code.
+# the old one. A is killed before it takes the move up. B asks about the new
+# code, publishes nothing and isn't moved; other characters than the ones it
+# asks with are no yes. A, started again, finds the change is its own by the
+# keys it kept, carries on, and shows the characters. With those, B's user
+# says yes, and B follows. C, started only then, asks with the same ones, and
+# follows. An edit crosses under the new code.
 #
 # Then C makes such a change that nobody at A or B asked for. A answers with
 # Lost or Stolen, without a code, keeping B: B, asked and never answered,
@@ -20,12 +20,12 @@ set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
 
 NEW_CODE="$WORK/new-code"
-ASKS="^serve: asks for a new recovery code keeps-this-device=true$"
+ASKS="^serve: asks about a new recovery code keeps-this-device=true characters="
 
 start() {
     local who="$1"; shift
     as "$who"
-    serve "$who" "$WORK/device-$who" "$WORK/$who.kdbx" --type-new-code "$WORK/$who.typed" "$@"
+    serve "$who" "$WORK/device-$who" "$WORK/$who.kdbx" --compare-new-code "$WORK/$who.read-off" "$@"
 }
 
 # How long after A is killed it is started again. B goes on dialling where A
@@ -50,10 +50,11 @@ wait_until_gone() {
     while [ $((SECONDS - killed_at)) -lt "$GONE_SECS" ]; do sleep 1; done
 }
 
-# typed <name> <code file>: the user types that code where <name> asks.
-typed() {
-    cp "$2" "$WORK/$1.typing"
-    mv "$WORK/$1.typing" "$WORK/$1.typed"
+# compares <name> <characters>: the user compares those, read off another
+# device, with the ones <name> asks with, and answers.
+compares() {
+    printf '%s\n' "$2" >"$WORK/$1.reading"
+    mv "$WORK/$1.reading" "$WORK/$1.read-off"
 }
 
 three_members
@@ -66,33 +67,30 @@ await a "^serve: lost or stolen epoch=1 with-code=false$"
 await a "^serve: move waits doc="
 new_doc="$(grep -E "^serve: move waits doc=" "$WORK/a.out" | tail -n 1 | sed 's/.*doc=//')"
 await b "$ASKS"
-never a "^serve: asks for a new recovery code"
+never a "^serve: asks about a new recovery code"
 killed a
 await_status b "publish=AwaitingFleetRead"
-echo "ok: B asks for the new code, and publishes nothing"
+echo "ok: B asks about the new code, and publishes nothing"
 
-# ── a wrong code is no yes ──────────────────────────────────────────────────
-typed b "$A/recovery-code"
-await b "^serve: new recovery code refused \(NotTheNewCode"
-run account-removal-setup "$WORK/others" --shared-keyfile "$WORK/old.keyfile"
-typed b "$WORK/others/recovery-code"
-await b "^serve: new recovery code refused \(RemovalRefused.*NotTheRecoveryKey"
+# ── other characters are no yes ─────────────────────────────────────────────
+compares b "0000-0000-0000"
+await b "^serve: other characters, so no yes$"
 never b "^serve: named move"
-echo "ok: B takes no other code for the new one"
+echo "ok: B takes no other characters for the ones it asks with"
 
-# ── A, started again, asks too; then B says yes, and C once both have moved ─
+# ── A, started again, goes on; then B says yes, and C once both have moved ──
 wait_until_gone
 start a
-await a "$ASKS"
-typed a "$NEW_CODE"
+await a "^serve: the new recovery code is its own$"
 await a "^serve: took up the account keys epoch=1 from=kept$"
+characters="$(sed -n "s/^serve: shows the new recovery code's characters=//p" "$WORK/a.out")"
 never b "^serve: named move"
-typed b "$NEW_CODE"
-await b "^serve: new recovery code accepted$"
+compares b "$characters"
+await b "^serve: said yes to the new recovery code$"
 await b "^serve: took up the account keys epoch=1 from=sealed$"
 start c
-await c "$ASKS"
-typed c "$NEW_CODE"
+await c "$ASKS$characters$"
+compares c "$characters"
 await c "^serve: took up the account keys epoch=1 from=sealed$"
 for who in a b c; do
     await "$who" "^serve: backup-key renewed$"
@@ -117,9 +115,9 @@ for who in a b c; do await "$who" "^fleet: indexed epoch=2 ready=3 released=0$";
 stop a
 stop b
 stop c
-for who in a b c; do never "$who" "^serve: asks for a new recovery code"; done
+for who in a b c; do never "$who" "^serve: asks about a new recovery code"; done
 as c; on_disk "$VC" "Added on A under the new code"
-echo "ok: the new code typed on each takes it along, and an edit crosses"
+echo "ok: a yes on each takes it along, and an edit crosses"
 
 # ── a change nobody at A or B made: A answers it with Lost or Stolen ────────
 start b
@@ -141,7 +139,7 @@ stop a
 stop b
 stop c
 for who in a b; do
-    never "$who" "^serve: new recovery code accepted$"
+    never "$who" "^serve: said yes to the new recovery code$"
     never "$who" "^serve: follows a new recovery code$"
 done
 cmp -s "$A/fleet.doc" "$B/fleet.doc" || { echo "FAIL: A and B are in different documents"; exit 1; }

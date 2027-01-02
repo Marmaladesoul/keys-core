@@ -16,8 +16,8 @@ use common::{
     tunables, until,
 };
 use keys_account::fleet::{
-    DeviceInfo, FleetRecord, FleetRefused, REPLACEMENT_EPOCH, RecoveryChangeAsks,
-    RecoveryChangeYes, RemovalRefused, ReplacementAuthority, Tombstone,
+    DeviceInfo, FleetRecord, FleetRefused, REPLACEMENT_EPOCH, RecoveryChangeId, RemovalRefused,
+    ReplacementAuthority, Tombstone,
 };
 use keys_pairing::{AccountKeys, FleetKey, RecoverySecret};
 use keys_sync::state_file::{Loaded, load, store};
@@ -1415,7 +1415,8 @@ async fn changed_without_the_old_code(fleet: &Fleet) -> (FleetMove, Arc<Recovery
 /// keeps this device if `keeps_me`.
 async fn asked(peer: &Peer, keeps_me: bool) {
     until("the question", || {
-        peer.service.account_status().new_recovery_code == Some(RecoveryChangeAsks { keeps_me })
+        (peer.service.account_status().new_recovery_code)
+            .is_some_and(|asks| asks.keeps_me == keeps_me)
     })
     .await;
 }
@@ -1435,16 +1436,20 @@ async fn a_new_code_the_old_one_didnt_sign_is_followed_on_a_yes() {
     for (peer, code) in [(b, &another), (c, &*new_code)] {
         assert_eq!(
             peer.service
-                .follow_new_recovery_code(RecoveryChangeYes::by_new_code(code))
+                .follow_new_recovery_code(RecoveryChangeId::of(code.public_key()))
                 .await,
-            Err(RemovalRefused::NotTheRecoveryKey.into())
+            Err(RemovalRefused::MovedOn.into())
         );
         assert!(waiting_move(peer).is_none());
     }
     asked(b, true).await;
 
+    let change = (b.service.account_status().new_recovery_code)
+        .expect("asked")
+        .change;
+    assert_eq!(*change.as_bytes(), new_code.public_key());
     b.service
-        .follow_new_recovery_code(RecoveryChangeYes::by_new_code(&new_code))
+        .follow_new_recovery_code(change)
         .await
         .expect("the yes");
     assert_eq!(b.service.account_status().new_recovery_code, None);

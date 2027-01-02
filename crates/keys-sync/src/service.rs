@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use keys_account::Roster;
 use keys_account::fleet::{
-    AccountFull, CurrentPassword, FleetRecord, HeadHash, PersonId, RecoveryChangeYes, SwitchIntent,
+    AccountFull, CurrentPassword, FleetRecord, HeadHash, PersonId, RecoveryChangeId, SwitchIntent,
     SwitchIntentRefused,
 };
 use keys_account::friendship::FriendshipPlace;
@@ -934,7 +934,8 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// The user's `yes` on this device to a new recovery code the old one
-    /// didn't sign ([`crate::AccountStatus::new_recovery_code`]): this device
+    /// didn't sign, the one [`crate::AccountStatus::new_recovery_code`] asked
+    /// about when they answered, and no other: this device
     /// then follows it as it does any move, which
     /// [`crate::AccountStatus::moved`] reports. A user-present act. The yes
     /// is kept until the process ends, and asked for again after that.
@@ -945,14 +946,14 @@ impl<B: TransportBinder> SyncService<B> {
     /// replacement of the account's keys may still outrank the change.
     ///
     /// # Errors
-    /// [`RemovalRefused::NotTheRecoveryKey`](keys_account::fleet::RemovalRefused::NotTheRecoveryKey)
+    /// [`RemovalRefused::MovedOn`](keys_account::fleet::RemovalRefused::MovedOn)
     /// if no change that waits here and keeps this device is the one `yes` is
-    /// to; [`VerbError::FleetUnread`] before the account's first read (ask
+    /// to (read the status again); [`VerbError::FleetUnread`] before the account's first read (ask
     /// again); [`VerbError::NodeUnavailable`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`] or [`VerbError::ShutDown`].
     pub async fn follow_new_recovery_code(
         &self,
-        yes: RecoveryChangeYes,
+        yes: RecoveryChangeId,
     ) -> Result<(), RemoveDeviceError> {
         let (reply, answer) = oneshot::channel();
         self.inputs

@@ -56,7 +56,7 @@ impl World {
         &self,
         old: &[FleetEntry],
         me: &Device,
-        yes: Option<&RecoveryChangeYes>,
+        yes: Option<&RecoveryChangeId>,
     ) -> Result<FollowedSuccessor, SuccessorRefused> {
         self.read_old(old)
             .view
@@ -100,6 +100,11 @@ fn by_account_key<'a>(
 fn new_recovery() -> (AccountKeys, RecoverySecret) {
     let code = RecoverySecret::generate().expect("rng");
     (AccountKeys::replaced_under(&code).expect("rng"), code)
+}
+
+/// The yes to the change to `code`.
+fn yes_to(code: &RecoverySecret) -> RecoveryChangeId {
+    RecoveryChangeId::of(code.public_key())
 }
 
 /// Checks the device that opened `opened` ends up on the new document with
@@ -159,15 +164,17 @@ fn a_change_without_the_old_code_waits_for_a_yes_and_removes_nobody() {
     assert_eq!(view.removed, []);
     assert_eq!(view.devices.len(), 3);
 
-    let refused = |yes: Option<RecoveryChangeYes>| w.open(&old, &w.bob, yes.as_ref()).unwrap_err();
+    let refused = |yes: Option<RecoveryChangeId>| w.open(&old, &w.bob, yes.as_ref()).unwrap_err();
     assert_eq!(refused(None), SuccessorRefused::NeedsYes);
     for another in [&RecoverySecret::generate().expect("rng"), &w.recovery] {
-        assert_eq!(
-            refused(Some(RecoveryChangeYes::by_new_code(another))),
-            SuccessorRefused::NeedsYes
-        );
+        assert_eq!(refused(Some(yes_to(another))), SuccessorRefused::NeedsYes);
     }
-    let yes = RecoveryChangeYes::by_new_code(&code);
+    let yes = yes_to(&code);
+    assert_eq!(
+        view.recovery_change_asks(&w.bob.id())
+            .map(|asks| asks.change),
+        Some(yes)
+    );
     let opened = w.open(&old, &w.bob, Some(&yes)).expect("follows");
     assert_followed(&w, new, opened, &keys);
     // One it leaves out can't follow it even so.
@@ -179,9 +186,10 @@ fn a_change_without_the_old_code_waits_for_a_yes_and_removes_nobody() {
 
 /// Carol, holding the account's keys, copies the document, check and remover
 /// of Alice's change, so what Alice sealed fits hers too, and hers ranks
-/// higher. The code Alice's user types still reaches only Alice's.
+/// higher. The question is about hers, by other characters; a yes to Alice's
+/// still reaches only Alice's.
 #[test]
-fn a_yes_by_the_new_code_reaches_only_the_change_that_code_made() {
+fn a_yes_to_one_change_reaches_no_other() {
     let w = World::new();
     // The two have one check, so the higher new identity ranks higher.
     let mut recoveries = [new_recovery(), new_recovery()];
@@ -196,14 +204,59 @@ fn a_yes_by_the_new_code_reaches_only_the_change_that_code_made() {
     ));
     let highest = w.read_old(&old).view.replacing.expect("replaced");
     assert!(highest.is_same_as(&twin));
+    let asks = (w.read_old(&old).view)
+        .recovery_change_asks(&w.bob.id())
+        .expect("asks");
+    assert_eq!(Some(asks.change), twin.change_id());
+    let alices_characters = yes_to(&code).characters(&OLD_DOC);
+    assert_ne!(asks.characters, alices_characters);
 
-    let yes = RecoveryChangeYes::by_new_code(&code);
+    let yes = yes_to(&code);
     let opened = w.open(&old, &w.bob, Some(&yes)).expect("follows");
     assert_followed(&w, new, opened, &keys);
-    // The twin does open, for its own code: the sealing proves no maker.
-    let thiefs = RecoveryChangeYes::by_new_code(&thiefs_code);
+    // The twin does open, for a yes to it: the sealing proves no maker.
+    let thiefs = yes_to(&thiefs_code);
     assert!(w.open(&old, &w.bob, Some(&thiefs)).is_ok());
-    assert!(!yes.is_to(&twin));
+}
+
+/// The device that made the change shows, from its new document alone, what
+/// the others are asked with.
+#[test]
+fn a_change_has_the_same_characters_where_it_was_made_and_where_it_is_asked_about() {
+    let w = World::new();
+    let (keys, code) = new_recovery();
+    let (old, new) = w.changed(&keys, &code, None);
+    let old_view = w.read_old(&old).view;
+    let asks = old_view.recovery_change_asks(&w.bob.id()).expect("asks");
+    assert!(asks.keeps_me);
+    let left_out = old_view.recovery_change_asks(&w.carol.id());
+    assert!(left_out.is_some_and(|asks| !asks.keeps_me));
+
+    let anchor = AccountAnchor {
+        identity: keys.identity_public_key(),
+        recovery: code.public_key(),
+    };
+    let new_view = read_fleet(&anchor, &w.new_key, &NEW_DOC, Vec::new(), new).view;
+    assert_eq!(
+        new_view.recovery_change_characters(code.public_key()),
+        Some(asks.characters)
+    );
+    // No move made the account's first document.
+    assert_eq!(old_view.recovery_change_characters(code.public_key()), None);
+}
+
+/// Worked out by a separate implementation (Python's `hashlib`): every
+/// client must show the same ones.
+#[test]
+fn a_change_has_the_same_characters_everywhere() {
+    let characters = |new, left| {
+        RecoveryChangeId::of([new; 32])
+            .characters(&[left; 32])
+            .to_string()
+    };
+    assert_eq!(characters(2, 1), "K602-H76S-F0PR");
+    // The document left counts.
+    assert_eq!(characters(1, 2), "VC85-0Y7E-J7P1");
 }
 
 /// Carol knows the change's document and key, as a device it keeps does. She
@@ -257,7 +310,7 @@ fn a_yes_takes_only_what_that_changes_remover_sealed() {
         .open_move(
             0,
             w.bob.keys.sync_keys(),
-            Some(&RecoveryChangeYes::by_new_code(&code)),
+            Some(&yes_to(&code)),
             |ticket| match ticket {
                 CAROLS_TO_NEW_DOC => Some(access(&NEW_DOC)),
                 _ => write_access(ticket),
@@ -298,7 +351,7 @@ fn an_ordinary_replacement_outranks_a_change_that_waits() {
         .expect("plans past the change");
         old.extend(plan.old_doc.iter().map(|r| w.old(&w.bob, r)));
         // Even a yes doesn't bring the change back.
-        for yes in [None, Some(RecoveryChangeYes::by_new_code(&code))] {
+        for yes in [None, Some(yes_to(&code))] {
             let opened = w.open(&old, &w.alice, yes.as_ref()).expect("follows");
             assert_eq!(opened.doc_id, THIRD_DOC);
             assert_eq!(

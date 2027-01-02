@@ -10,9 +10,13 @@
 //!
 //! Signed by the old code, the change is followed by every other device by
 //! itself. Without the old code only the account's keys sign it, which a
-//! lost device holds too, so each other device asks its user first: the new
-//! code, typed there, is the yes ([`NewRecoveryCodeYes`]). Until then the old
-//! code stands on that device and outranks the change
+//! lost device holds too, so each other device asks its user first
+//! ([`NewRecoveryCodeAsks`]), showing twelve characters to compare with those
+//! on the device that made the change
+//! ([`FleetSuccession::new_recovery_code_characters`](crate::FleetSuccession::new_recovery_code_characters)).
+//! Their yes hands back which change was asked about, and counts for no
+//! other. Until then the old code stands on that device and outranks the
+//! change
 //! ([`FleetSuccession::follow_move`](crate::FleetSuccession::follow_move)).
 
 // uniffi exports take owned arguments.
@@ -20,8 +24,8 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::RecoveryChangeYes;
-use keys_account::{RecoveryCodeError, check_recovery_code, parse_recovery_code};
+use keys_account::fleet::RecoveryChangeAsks;
+use keys_account::{RecoveryCodeError, check_recovery_code};
 use keys_pairing::{AccountKeys, RecoverySecret};
 use zeroize::Zeroizing;
 
@@ -155,44 +159,35 @@ impl CheckedRecoveryCode {
     }
 }
 
-/// The user's yes, on this device, to a change of the recovery code that
-/// the old code didn't sign.
-#[derive(uniffi::Object)]
-pub struct NewRecoveryCodeYes {
-    inner: RecoveryChangeYes,
+/// A new recovery code the old one didn't sign, waiting for this device's
+/// user: of several waiting, the highest-ranked.
+///
+/// Ask whether `characters` are the ones on the device they made the new
+/// code on, and say to compare with that device only: every device asked
+/// shows the same ones, whoever made the change. A user who made no new code,
+/// or sees others there, answers no, which is Lost or Stolen.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NewRecoveryCodeAsks {
+    /// Which change this is: what a yes hands back. It is the new recovery
+    /// key ([`crate::PairingAccountPublicKeys::recovery`]), so a device that
+    /// kept the new account keys of a change it made, and stopped before
+    /// moving, knows its own by it and says yes without asking.
+    pub change: Vec<u8>,
+    /// `XXXX-XXXX-XXXX`. Not a secret.
+    pub characters: String,
+    /// Whether the change keeps this device. One that doesn't can't be
+    /// followed from here: add this device again from one that changed, or
+    /// answer with Lost or Stolen.
+    pub keeps_this_device: bool,
 }
 
-impl NewRecoveryCodeYes {
-    pub(crate) fn inner(&self) -> &RecoveryChangeYes {
-        &self.inner
-    }
-}
-
-#[uniffi::export]
-impl NewRecoveryCodeYes {
-    /// A yes by the new code, `typed` as the person wrote it down on the
-    /// device that made it. Whether the change waiting here is that code's
-    /// is checked when it is followed. `account` is the account's keys as
-    /// this device holds them, so the app is unlocked.
-    ///
-    /// # Errors
-    /// [`NewRecoveryCodeError::NotTheNewCode`] for a code that doesn't read,
-    /// or the one `account` has already.
-    #[uniffi::constructor]
-    pub fn by_new_code(
-        account: Arc<PairingAccountKeys>,
-        typed: String,
-    ) -> Result<Arc<Self>, NewRecoveryCodeError> {
-        let typed = Zeroizing::new(typed);
-        let secret = parse_recovery_code(&typed)?;
-        if secret.public_key() == account.inner.recovery_public_key() {
-            return Err(NewRecoveryCodeError::NotTheNewCode {
-                check: RecoveryCodeCheck::NotThisAccount,
-            });
+impl From<RecoveryChangeAsks> for NewRecoveryCodeAsks {
+    fn from(asks: RecoveryChangeAsks) -> Self {
+        Self {
+            change: asks.change.as_bytes().to_vec(),
+            characters: asks.characters.to_string(),
+            keeps_this_device: asks.keeps_me,
         }
-        Ok(Arc::new(Self {
-            inner: RecoveryChangeYes::by_new_code(&secret),
-        }))
     }
 }
 
@@ -243,20 +238,5 @@ mod tests {
             CheckedRecoveryCode::again(stored, other.recovery_code()).err(),
             Some(not_the_new_code(RecoveryCodeCheck::NotThisAccount))
         );
-    }
-
-    #[test]
-    fn the_code_the_account_has_is_no_yes() {
-        let (keys, secret) = AccountKeys::generate().expect("rng");
-        let account = Arc::new(PairingAccountKeys {
-            inner: Arc::new(keys),
-        });
-        let current = keys_account::recovery_code(&secret).to_string();
-        assert_eq!(
-            NewRecoveryCodeYes::by_new_code(account.clone(), current).err(),
-            Some(not_the_new_code(RecoveryCodeCheck::NotThisAccount))
-        );
-        let new = NewRecoveryCode::make().expect("rng");
-        assert!(NewRecoveryCodeYes::by_new_code(account, new.recovery_code()).is_ok());
     }
 }

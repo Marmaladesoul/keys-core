@@ -68,8 +68,8 @@
 //! carries the new recovery key, to name the account with and store beside
 //! the new identity, and the backup key that starts again under the new code.
 //! Every other device that stays follows it by itself if the old code signed
-//! it, and otherwise once its user types the new code there
-//! ([`SyncService::follow_new_recovery_code`]).
+//! it, and otherwise once its user says yes there, having compared its
+//! characters ([`SyncService::follow_new_recovery_code`]).
 //!
 //! **Following a key replacement** works as any follow, locked or not; the
 //! move names the new identity. Once the app is unlocked, the replacement
@@ -88,15 +88,15 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::{DeviceId, RemovalRefused};
+use keys_account::fleet::{DeviceId, RecoveryChangeId, RemovalRefused};
 use keys_pairing::RecoverySecret;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_sync as ks;
 
-use crate::account::id32;
+use crate::account::{id32, key32};
 use crate::backup::{AccountKeysReplacement, BackupKey, code_link_generation};
 use crate::fleet::{FleetKey, vault_id};
-use crate::new_recovery_code::{CheckedRecoveryCode, NewRecoveryCodeYes};
+use crate::new_recovery_code::CheckedRecoveryCode;
 use crate::pairing::PairingAccountKeys;
 use crate::removal::keyfile_key;
 use crate::sync_service::{SyncIdKind, SyncService, SyncVerbError};
@@ -282,9 +282,7 @@ pub enum SyncRemovalRefused {
     PasswordTooLong { vault_id: Vec<u8> },
     /// A re-keyed vault's chosen member isn't a remaining device.
     MemberNotCurrent { device_id: Vec<u8> },
-    /// Lost or Stolen: the recovery key isn't the account's. Of a code typed
-    /// to follow a new one: no change waiting here that keeps this device is
-    /// to that code.
+    /// Lost or Stolen: the recovery key isn't the account's.
     NotTheRecoveryKey,
     /// Lost or Stolen with the recovery code: the backup key given doesn't
     /// vouch for the account's keys as they stand (set it up again from the
@@ -562,7 +560,8 @@ impl SyncService {
     /// the new code again ([`CheckedRecoveryCode::again`] with the keys
     /// kept), unless the change had got far enough for this device to follow
     /// it as the others do: a move is waiting, or, without the old code, this
-    /// device asks for the new one too.
+    /// device is asked about its own change, which it knows by the new keys
+    /// it kept ([`crate::NewRecoveryCodeAsks::change`]) and says yes to.
     ///
     /// # Errors
     /// As [`Self::lost_or_stolen`], but never for a backup key;
@@ -589,27 +588,30 @@ impl SyncService {
     }
 
     /// The user's yes, on this device, to the new recovery code
-    /// [`crate::SyncAccountStatus::new_recovery_code`] asks about: this
-    /// device then follows the change, and hands over its move as any other.
-    /// `Ok` is the code accepted, not yet the move: that comes once a device
+    /// [`crate::SyncAccountStatus::new_recovery_code`] asked about when they
+    /// answered, by its [`crate::NewRecoveryCodeAsks::change`], and to no
+    /// other: this device then follows the change, and hands over its move as any other.
+    /// `Ok` is the yes taken, not yet the move: that comes once a device
     /// already on the new document is online (if the one that made the change
-    /// stopped before its move was named, the code is typed there too), and
+    /// stopped before its move was named, once it says yes too), and
     /// another replacement of the account's keys may still outrank the
     /// change. Kept until the process ends; after that the status asks again.
     ///
     /// # Errors
     /// [`SyncVerbError::RemovalRefused`] with
-    /// [`SyncRemovalRefused::NotTheRecoveryKey`] if the code typed is that of
-    /// no change that waits here and keeps this device (ask again);
+    /// [`SyncRemovalRefused::MovedOn`] if that change doesn't wait here any
+    /// more, or doesn't keep this device (read the status again);
+    /// [`SyncVerbError::InvalidId`];
     /// [`SyncVerbError::FleetUnread`] before the account's first read (ask
     /// again); [`SyncVerbError::NodeUnavailable`],
     /// [`SyncVerbError::NoAccount`], [`SyncVerbError::NotEnrolled`] or
     /// [`SyncVerbError::ShutDown`].
-    pub async fn follow_new_recovery_code(
-        &self,
-        yes: Arc<NewRecoveryCodeYes>,
-    ) -> Result<(), SyncVerbError> {
-        Ok(self.inner.follow_new_recovery_code(*yes.inner()).await?)
+    pub async fn follow_new_recovery_code(&self, change: Vec<u8>) -> Result<(), SyncVerbError> {
+        let change = key32(&change).map_err(|_| SyncVerbError::InvalidId {
+            kind: SyncIdKind::Account,
+        })?;
+        let yes = RecoveryChangeId::of(change);
+        Ok(self.inner.follow_new_recovery_code(yes).await?)
     }
 
     /// Forgets the account on this device: unnames it, deletes the fleet

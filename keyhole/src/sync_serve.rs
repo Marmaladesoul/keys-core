@@ -330,8 +330,9 @@ pub struct Serve {
     pub unjoined: bool,
     /// Name no move the service reports, only say which waits.
     pub hold_move: bool,
-    /// Where the user types a new recovery code this device asks for.
-    pub type_new_code: Option<PathBuf>,
+    /// Where the user puts the characters read off the device that made a new
+    /// recovery code, to answer this device's question about it.
+    pub compare_new_code: Option<PathBuf>,
     /// Take up a re-key whose move isn't proven to this device on the user's
     /// word, for this device, with the code typed.
     pub vouch: Option<(PathBuf, String)>,

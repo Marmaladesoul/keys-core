@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keys_account::fleet::{
-    FleetRead, RecoveryChangeAsks, RecoveryChangeYes, RemovalRefused, VaultId as FleetVaultId,
+    FleetRead, RecoveryChangeAsks, RecoveryChangeId, RemovalRefused, VaultId as FleetVaultId,
 };
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -761,19 +761,16 @@ impl<B: TransportBinder> Actor<B> {
     /// [`crate::SyncService::follow_new_recovery_code`]).
     pub(super) fn follow_new_recovery_code(
         &mut self,
-        yes: RecoveryChangeYes,
+        yes: RecoveryChangeId,
     ) -> Result<(), RemoveDeviceError> {
-        if let Some(reason) = self.node_unavailable() {
-            return Err(VerbError::NodeUnavailable(reason).into());
-        }
         let me = match self.enrolled() {
             Some((_, device)) => device.device_id(),
-            None => return Err(VerbError::NotEnrolled.into()),
+            None => return Err(self.not_enrolled().into()),
         };
         let account = self.account.as_mut().ok_or(VerbError::NoAccount)?;
         let (read, _) = account.read.as_ref().ok_or(VerbError::FleetUnread)?;
         if !read.view.is_answered(&me, &yes) {
-            return Err(RemovalRefused::NotTheRecoveryKey.into());
+            return Err(RemovalRefused::MovedOn.into());
         }
         account.yes = Some(yes);
         self.account_version += 1;

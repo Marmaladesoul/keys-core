@@ -29,6 +29,6 @@ letfun moveProven(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: 
   (tag = kfTag(moveKey(fromKey, fromCap), moveFieldsBare(v, docOf(fromCap), newDoc, e))).
 
 (* The user's word, on a device, for a change of the recovery key the old
-   one didn't sign: the new code typed there, so the change must name that
-   code's key. *)
-letfun saidYes(named: spkey, typed: spkey) = (named = typed).
+   one didn't sign: a yes to the change they compared with the one they made,
+   so it must name the same new recovery key. *)
+letfun saidYes(named: spkey, made: spkey) = (named = made).

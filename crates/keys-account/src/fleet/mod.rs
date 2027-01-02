@@ -95,7 +95,8 @@ pub use removal::{
 };
 pub use replacement::{
     AccountReplacement, ChangeSigner, CodeAuthority, MAX_SURVIVORS, REPLACEMENT_EPOCH,
-    RecoveryChangeYes, ReplacementAuthority, ReplacementRank, ReplacementSigner, SealedAccountKeys,
+    RecoveryChangeCharacters, RecoveryChangeId, ReplacementAuthority, ReplacementRank,
+    ReplacementSigner, SealedAccountKeys,
 };
 pub use secrets::{
     EpochBinding, EpochChecks, HeldSecrets, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets,

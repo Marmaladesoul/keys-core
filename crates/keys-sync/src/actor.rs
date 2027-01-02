@@ -27,7 +27,7 @@ use std::time::Duration;
 use keys_account::fleet::{
     CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
     FleetVault, FleetView, HeadHash, Holding, IssuedInvite, LastCopy, PersonId, ReceivedInvite,
-    RecoveryChangeYes, SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
+    RecoveryChangeId, SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
 };
 use keys_account::friendship::FriendshipPlace;
 use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders, WriteAccess};
@@ -219,7 +219,7 @@ pub(crate) enum Input<T> {
     },
     /// The user's yes to a new recovery code waiting for one.
     FollowNewRecoveryCode {
-        yes: RecoveryChangeYes,
+        yes: RecoveryChangeId,
         reply: oneshot::Sender<Result<(), RemoveDeviceError>>,
     },
     /// Puts a vault into the account's vault index.
@@ -952,7 +952,7 @@ struct AccountSlot {
     /// The user's yes to a new recovery code the old one didn't sign, until
     /// its move is followed. In memory only: after a restart it is asked for
     /// again.
-    yes: Option<RecoveryChangeYes>,
+    yes: Option<RecoveryChangeId>,
     phase: FleetPhase,
     /// An open or a read is in flight.
     busy: bool,

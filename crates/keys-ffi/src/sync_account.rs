@@ -20,6 +20,7 @@ use keys_sync as ks;
 
 use crate::account::{key32, signing_key};
 use crate::fleet::{FleetKey, FleetReadResult, FleetRecordInput};
+use crate::new_recovery_code::NewRecoveryCodeAsks;
 use crate::sync_service::{SyncIdKind, SyncService, SyncVerbError, doc_id};
 use crate::sync_succession::SyncFleetMove;
 
@@ -112,25 +113,16 @@ pub struct SyncAccountStatus {
     /// each other from being told.
     pub no_longer_served_by: Vec<Vec<u8>>,
     /// A new recovery code the old one didn't sign waits for this device's
-    /// user: ask for the new code, and answer with
+    /// user: ask as [`NewRecoveryCodeAsks`] says, and answer a yes with
     /// [`SyncService::follow_new_recovery_code`]. Until this device has moved
     /// it publishes nothing to the vaults the account indexes; for a user who
     /// didn't change the code, the answer is Lost or Stolen
     /// ([`SyncService::lost_or_stolen`]), with the recovery code or without.
-    /// `None` once the code is given, though the move may be yet to come, and
+    /// `None` once the yes is given, though the move may be yet to come, and
     /// while a move of this device's own is under way or cut short, making
     /// the change included.
     #[uniffi(default = None)]
-    pub new_recovery_code: Option<SyncNewRecoveryCodeAsks>,
-}
-
-/// A new recovery code waiting for this device's user.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct SyncNewRecoveryCodeAsks {
-    /// Whether the change keeps this device. One that doesn't can't be
-    /// followed from here, whatever is typed: add this device again from
-    /// one that changed, or answer with Lost or Stolen.
-    pub keeps_this_device: bool,
+    pub new_recovery_code: Option<NewRecoveryCodeAsks>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -205,11 +197,7 @@ impl SyncService {
                 .into_iter()
                 .map(|node| node.0.to_vec())
                 .collect(),
-            new_recovery_code: status
-                .new_recovery_code
-                .map(|asks| SyncNewRecoveryCodeAsks {
-                    keeps_this_device: asks.keeps_me,
-                }),
+            new_recovery_code: status.new_recovery_code.map(Into::into),
         }
     }
 

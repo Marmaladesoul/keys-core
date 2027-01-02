@@ -27,9 +27,11 @@
 //! it makes the new one, leaves it in that file and types it back from there
 //! before calling, and the new account keys are the ones made with it. A run
 //! asked again reads the code back from the file. Without the old code, every
-//! other device, and this one if it stopped before naming the move, asks for
-//! the new one (`serve: asks for a new recovery code`): `--type-new-code`
-//! names the file it is typed in.
+//! other device, and this one if it stopped before naming the move, asks
+//! about it (`serve: asks about a new recovery code`), with its characters.
+//! The run that made it says yes to its own; elsewhere `--compare-new-code`
+//! names the file the user puts the characters in that they read off the
+//! device that made it, which shows them once it has moved.
 //!
 //! Every run takes up a move the service reports, as a client does: a
 //! move run here, or one another device ran that the service followed on
@@ -57,7 +59,7 @@ use std::sync::Arc;
 
 use keys_ffi::{
     CheckedRecoveryCode, DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetVaultHere,
-    NewRecoveryCodeYes, PairingAccountKeys, SyncAccount, SyncFleetMove, SyncNewRecoveryCodeAsks,
+    NewRecoveryCodeAsks, PairingAccountKeys, PairingAccountPublicKeys, SyncAccount, SyncFleetMove,
     SyncRekeyedVault, SyncRemovalRefused, SyncService, SyncVerbError,
 };
 
@@ -491,39 +493,52 @@ pub fn print_held_move(service: &SyncService, last: &mut Option<Vec<u8>>) {
 }
 
 /// Says what a new recovery code waiting for this device's user asks, when
-/// that isn't `last`, and answers it with what the user has typed since, as
-/// a client does from its own prompt. Returns what it asks.
+/// that isn't `last`, and answers it as a client does: yes unasked to the
+/// change this device made itself, stopped before it moved; otherwise once
+/// the characters the user has read off the device that made the change turn
+/// up, yes if they are the ones asked with. Returns what it asks.
 pub async fn answer_new_code(
     serve: &Serve,
     service: &SyncService,
-    last: Option<SyncNewRecoveryCodeAsks>,
-) -> Result<Option<SyncNewRecoveryCodeAsks>> {
-    let asks = service.account_status().new_recovery_code;
-    if let Some(asks) = asks.as_ref().filter(|asks| Some(*asks) != last.as_ref()) {
+    last: Option<NewRecoveryCodeAsks>,
+) -> Result<Option<NewRecoveryCodeAsks>> {
+    let Some(asks) = service.account_status().new_recovery_code else {
+        return Ok(None);
+    };
+    if last.as_ref() != Some(&asks) {
         println!(
-            "serve: asks for a new recovery code keeps-this-device={}",
-            asks.keeps_this_device
+            "serve: asks about a new recovery code keeps-this-device={} characters={}",
+            asks.keeps_this_device, asks.characters
         );
     }
-    let typed = (serve.type_new_code.as_ref()).filter(|typed| asks.is_some() && typed.exists());
-    let Some(typed) = typed else {
-        return Ok(asks);
-    };
-    let code = crate::backup::read_code(typed)?;
-    fs::remove_file(typed).context("taking the typed code")?;
-    let account = PairingAccountKeys::from_stored(read(&serve.device, ACCOUNT_FILE)?)?;
-    let answered = match NewRecoveryCodeYes::by_new_code(account, code) {
-        Ok(yes) => service.follow_new_recovery_code(yes).await,
-        Err(error) => {
-            println!("serve: new recovery code refused ({error:?})");
-            return Ok(asks);
+    if kept_new_keys(&serve.device)?.is_some_and(|kept| kept.recovery == asks.change) {
+        println!("serve: the new recovery code is its own");
+    } else {
+        let Some(read_off) = (serve.compare_new_code.as_ref()).filter(|file| file.exists()) else {
+            return Ok(Some(asks));
+        };
+        let characters = fs::read_to_string(read_off).context("the characters read off")?;
+        fs::remove_file(read_off).context("taking the characters read off")?;
+        if characters.trim() != asks.characters {
+            println!("serve: other characters, so no yes");
+            return Ok(Some(asks));
         }
-    };
-    match answered {
-        Ok(()) => println!("serve: new recovery code accepted"),
+    }
+    match service.follow_new_recovery_code(asks.change.clone()).await {
+        Ok(()) => println!("serve: said yes to the new recovery code"),
         Err(error) => println!("serve: new recovery code refused ({error:?})"),
     }
-    Ok(asks)
+    Ok(Some(asks))
+}
+
+/// The public half of the account keys this device kept for a replacement it
+/// began and hasn't taken up.
+fn kept_new_keys(dir: &Path) -> Result<Option<PairingAccountPublicKeys>> {
+    if !dir.join(NEW_ACCOUNT_FILE).exists() {
+        return Ok(None);
+    }
+    let kept = PairingAccountKeys::from_stored(read(dir, NEW_ACCOUNT_FILE)?)?;
+    Ok(Some(kept.public_keys()))
 }
 
 /// Takes up the move the service reports, if one waits: names its fleet
@@ -640,6 +655,12 @@ fn take_up_account_keys(service: &SyncService, dir: &Path, waiting: &AwaitedKeys
         _ => {}
     }
     store_move(dir, &waiting.moved.fleet_key, &waiting.moved.doc_id)?;
+    if let Some(recovery) = &waiting.moved.new_recovery {
+        let characters = (view.succession)
+            .new_recovery_code_characters(recovery.clone())?
+            .context("a move whose new document names none it left")?;
+        println!("serve: shows the new recovery code's characters={characters}");
+    }
     println!(
         "serve: took up the account keys epoch={} from={from}",
         waiting.moved.epoch
